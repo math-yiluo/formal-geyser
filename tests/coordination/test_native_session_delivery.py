@@ -44,7 +44,7 @@ for line in sys.stdin:
     msg=json.loads(line)
     with log.open('a',encoding='utf-8') as stream: stream.write(json.dumps(msg)+'\n')
     method=msg.get('method'); p=msg.get('params',{})
-    if method=='initialize': emit({'id':msg['id'],'result':{'userAgent':'codex-cli/0.160.0'}})
+    if method=='initialize': emit({'id':msg['id'],'result':{'userAgent':'codex-cli/0.167.2'}})
     elif method in ('thread/start','thread/resume'):
         thread=p.get('threadId','original')
         emit({'id':msg['id'],'result':{'thread':{'id':thread},'model':'fake'}})

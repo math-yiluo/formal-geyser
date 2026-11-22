@@ -77,7 +77,6 @@ def test_unchanged_content_is_not_reread_and_removed_files_stop_counting(tmp_pat
 
 
 def test_a_restart_serves_the_saved_count_and_counts_only_new_sources(tmp_path, monkeypatch):
-    # The pilot's first count after a restart read all 5,017 Lean files and took over 30 s.
     publish(tmp_path, "a" * 40, {"A.lean": b"a\n", "B.lean": b"b\n\n"})
     first = LibraryMetrics(tmp_path, clock=lambda: 7.0).count()
     reads = recording_reads(monkeypatch)
@@ -129,6 +128,80 @@ def test_counts_fall_on_the_hour():
     assert seconds_to_next_hour(on_the_hour - 30) == pytest.approx(30)
     assert seconds_to_next_hour(on_the_hour) == pytest.approx(3600)
     assert seconds_to_next_hour(on_the_hour + 0.5) == pytest.approx(3599.5)
+
+
+class _Counted:
+    """A stand-in LibraryMetrics whose count names the navigation's commit as it stands."""
+
+    def __init__(self, views, clock):
+        self.views, self.clock, self.error, self.counts = views, clock, "", []
+        self._latest = {"commit": None}
+
+    def latest(self):
+        return self._latest
+
+    def refresh(self):
+        self.counts.append(self.clock[0])
+        self._latest = {"commit": self.views[-1] if self.views else None}
+
+
+async def _run_counter(metrics, published, refresh_view, clock, events, steps):
+    """keep_counted with a clock that each sleep advances; `events` maps a sleep's number to a
+    function run after it."""
+    import asyncio
+
+    calls = []
+
+    async def sleep(seconds):
+        calls.append(seconds)
+        clock[0] += seconds
+        if len(calls) in events:
+            events[len(calls)]()
+        if len(calls) >= steps:
+            raise asyncio.CancelledError
+
+    async def latest_publication():
+        return published[-1] if published else None
+
+    with pytest.raises(asyncio.CancelledError):
+        await library_metrics.keep_counted(metrics, latest_publication, refresh_view,
+                                           clock=lambda: clock[0], sleep=sleep, check_seconds=60)
+
+
+async def test_a_publication_is_counted_within_a_minute_and_each_hour_still_is():
+    clock = [datetime(2026, 11, 13, 10, 35, 9).timestamp()]
+    published, views, moved = [], [], []
+    metrics = _Counted(views, clock)
+
+    async def refresh_view():
+        moved.append(published[-1])
+        views.append(published[-1])
+    at = {}
+    events = {3: lambda: (published.append("b" * 40), at.setdefault("b", clock[0]))}
+    await _run_counter(metrics, published, refresh_view, clock, events, steps=200)
+    # The publication's navigation moved once, and it was counted within a minute.
+    assert moved == ["b" * 40]
+    assert 0 <= metrics.counts[0] - at["b"] <= 60 and metrics.latest()["commit"] == "b" * 40
+    # Every later count falls on the hour.
+    later = metrics.counts[1:]
+    assert len(later) >= 3
+    assert all(datetime.fromtimestamp(moment).minute == 0 and datetime.fromtimestamp(moment).second == 0
+               for moment in later)
+
+
+async def test_a_navigation_that_cannot_move_is_retried_on_the_hour_not_each_minute():
+    clock = [datetime(2026, 11, 13, 10, 35, 9).timestamp()]
+    published, views, attempts = [], [], []
+    metrics = _Counted(views, clock)
+
+    async def refresh_view():
+        attempts.append(clock[0])
+        raise RuntimeError("the repository is not readable")
+    events = {2: lambda: published.append("c" * 40)}
+    await _run_counter(metrics, published, refresh_view, clock, events, steps=120)
+    # One attempt for the publication, then one each hour: the minute checks do not repeat it.
+    assert 2 <= len(attempts) <= 3
+    assert all(datetime.fromtimestamp(moment).minute == 0 for moment in attempts[1:])
 
 
 def stats_when_counted(client):

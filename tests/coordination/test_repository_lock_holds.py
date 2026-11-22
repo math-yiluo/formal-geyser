@@ -1,9 +1,4 @@
-"""Worker checkouts do not wait behind long repository work that needs no lock.
-
-In the Linux pilot the Integrator pruned an old integration checkout under the repository
-lock: its walk and snapshot took over 30 seconds while other threads kept the interpreter
-busy, and a worker checkout waiting for the lock failed after its claim.
-"""
+"""Worker checkouts do not wait behind long repository work that needs no lock."""
 import os
 import shutil
 import time
@@ -49,8 +44,8 @@ def test_preparing_and_freezing_read_the_checkout_without_the_repository_lock(st
     base = repository.initialize(blobs, manifest(blobs, {"Old.lean": b"def y := 0", "Old.md": b"Zero."}))["head"]
     monkeypatch.setattr(repository_module, "LOCK_SECONDS", 0.2)
     observed = []
-    # The walks of the checkout and the reads of immutable objects: seconds each on a busy
-    # interpreter, for a Library of a thousand files.
+    # The walks of the checkout and the reads of immutable objects, which can take seconds each
+    # on a busy interpreter for a large Library.
     for name in ("_entries", "_complete_prepare", "_check_partial_checkout", "_working_bytes", "_snapshot"):
         def checked(self, *args, _name=name, _original=getattr(RepositoryStore, name), **kwargs):
             observed.append((_name, lock_is_free(repository)))

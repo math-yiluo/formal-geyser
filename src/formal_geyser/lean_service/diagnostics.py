@@ -1,7 +1,6 @@
 """Where the Lean service spends its time, for an operator looking at a slow service.
 
-The service's event loop serves every check and stalled for 10 to 30 s in the Linux pilot. CPU
-by thread and code (coordination.cpu_profile) shows what is busy; where the event loop's thread
+CPU by thread and code (coordination.cpu_profile) shows what is busy; where the event loop's thread
 is, sampled by wall-clock time, also shows what it waits in when it is not running Python.
 """
 from __future__ import annotations

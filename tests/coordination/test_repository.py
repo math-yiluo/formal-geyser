@@ -409,3 +409,44 @@ def test_prepare_resumes_an_owned_interrupted_checkout_or_merge(store, tmp_path,
     frozen = restarted.finalize(work, blobs)
     assert contents(blobs, frozen["snapshot"]) == {"original": b"base", "added": b"candidate"}
     assert restarted.head() == base
+
+
+def test_a_vendored_package_is_kept_on_a_branch_of_its_own_that_is_made_once(store, tmp_path):
+    repository, blobs = store
+    head = repository.initialize(blobs, manifest(blobs, {"Main.lean": b"-- library\n"}))["head"]
+    files = {"Extra/A.lean": b"import Extra.B\n", "Extra/B.lean": b"", "LICENSE": b"License.\n"}
+    record = "Vendored package Extra\n"
+    commit = repository.store_package(blobs, "Extra", manifest(blobs, files), record)
+    assert repository.package_commits() == {"Extra": commit}
+    assert contents(blobs, repository.snapshot(commit, blobs)) == files
+    # The Library's branch and its tree hold nothing of it.
+    assert repository.head() == head
+    assert list(contents(blobs, repository.snapshot(head, blobs))) == ["Main.lean"]
+    # The same files are the same commit, also after a restart; other files are refused.
+    assert RepositoryStore(repository.state_dir).store_package(blobs, "Extra", manifest(blobs, files), record) == commit
+    with pytest.raises(RepositoryError, match="already keeps other files"):
+        repository.store_package(blobs, "Extra", manifest(blobs, {**files, "Extra/B.lean": b"\n"}), record)
+    with pytest.raises(RepositoryError, match="already keeps other files"):
+        repository.store_package(blobs, "Extra", manifest(blobs, files), "Another record\n")
+    # A publication moves the Library's branch and no other.
+    frozen = freeze(store, tmp_path, "one", {"Main.lean": b"-- changed\n"}, head)
+    assert repository.publish(frozen["commit"], head)["published"] is True
+    assert repository.package_commits() == {"Extra": commit} and repository.head() == frozen["commit"]
+    for name in ("", "../x", "a/b", "has space", "x" * 65):
+        with pytest.raises(RepositoryError, match="package name"):
+            repository.store_package(blobs, name, manifest(blobs, files), record)
+    with pytest.raises(RepositoryError, match="at least one file"):
+        repository.store_package(blobs, "Empty", manifest(blobs, {}), record)
+    # What the store will take can be asked before anything depends on it: the Library's own path rules.
+    assert repository.check_package(blobs, manifest(blobs, files)) == 3
+    with pytest.raises(RepositoryError, match="case collisions"):
+        repository.check_package(blobs, manifest(blobs, {"Extra/A.lean": b"", "extra/B.lean": b""}))
+    # A pin with every root it may name still has a record that is taken.
+    long = "Vendored package Extra\n" + "\n".join("Extra." + "M" * 230 + str(index) for index in range(2000))
+    assert repository.store_package(blobs, "Long", manifest(blobs, files), long) != commit
+    # A repository whose public branch is named like a package's is as it was: it lists none and keeps none.
+    other = RepositoryStore(tmp_path / "other", branch="external/main")
+    other.initialize(blobs, manifest(blobs, {"Main.lean": b""}))
+    assert other.package_commits() == {}
+    with pytest.raises(RepositoryError, match="keeps none"):
+        other.store_package(blobs, "Extra", manifest(blobs, files), record)

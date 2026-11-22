@@ -122,7 +122,8 @@ def test_packaged_guides_are_exact_native_and_scoped_files(tmp_path, plugin, rev
     assert set(reading["on_demand"]) == {f"{GUIDE_DIRECTORY}/{name}" for name in optional}
     assert set(reading) == {"on_demand", "instruction"}
     assert not any(sha in json.dumps(reading) for sha in versions.values())
-    assert sum(len(source[name]) for name in required) < (7500 if review else 4500)
+    # A reviewer also has the rule on what a candidate owes.
+    assert sum(len(source[name]) for name in required) < (8500 if review else 4500)
     for name, text in source.items():
         for target in re.findall(r"\]\(([^)]+\.md)\)", text):
             assert target in source, f"{name} links to an unavailable guide: {target}"
@@ -524,7 +525,7 @@ def test_worker_turn_and_resume_contracts_distinguish_runtime_state_from_task_re
     assert "never satisfies or waives formal requirements" in operations
     assert "do not list actions each turn" in operations
     assert "`unknown` has no inferred human authority" in operations
-    # Workers wrote 8-character IDs into messages and notes, then could not inspect them.
+    # A shortened ID in a message or note cannot be inspected.
     assert "Write task and artifact IDs in full (all 36 characters) in messages, journals and handoffs" in operations
     # An original publisher may revise its task from a message turn; executors in their task turn.
     assert "An original publisher may also revise its task (`propose_revision`) in a message turn" in operations
@@ -535,14 +536,14 @@ def test_worker_guides_let_a_task_hold_several_candidates_and_keep_guide_rules_o
     guides = guide_texts(GeneralPlugin(), review=False)
     primer = " ".join(guides["worker.md"].split())
     operations = " ".join(guides["worker-operations.md"].split())
-    # Audit executors who corrected inside their task were rejected for not publishing child
-    # tasks, a rule the task's author had copied from this guide into the contract.
+    # An executor may correct inside its task without publishing child tasks, and a task's author
+    # does not copy standing guide rules into its contract.
     assert "A task may contain several reviewable units" in primer
     assert "Publish a separate task only for work your task does not cover" in primer
     assert "Split a task larger than one reviewable unit" not in primer
     assert "Correct an error in the published Library that your task covers" in operations
     assert "do not copy standing guide rules into a contract" in operations
-    # Revising an active task cost accepted candidates their place in an integration batch.
+    # Revising an active task costs accepted candidates their place in an integration batch.
     assert "including accepted ones awaiting integration" in operations
 
 
@@ -558,7 +559,7 @@ def test_review_guides_point_to_materialized_report_schema_and_example(tmp_path)
         assert (tmp_path / paths[name]).is_file()
     assert not {"final_semantic_schema", "final_semantic_example"} & paths.keys()
     assert "path:line" in lean_review and "path:start-end" in lean_review
-    # Reviewers cited imported modules, or several ranges in one location.
+    # A finding's location is one range of the candidate's primary pair, never an imported module.
     reference = " ".join((tmp_path / paths["semantic_review_guide"]).read_text(encoding="utf-8").split())
     schema = json.loads((tmp_path / paths["semantic_review_schema"]).read_text(encoding="utf-8"))
     rule = schema["$defs"]["CorrespondenceFinding"]["properties"]["lean_location"]["description"]

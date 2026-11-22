@@ -50,7 +50,7 @@ async def test_closed_peer_channel_delivers_once_without_new_send_rights(native_
             assert native_text(history["messages"][0]) == text
             denied = await callbacks["on_tool"]("taskhub_call", {"operation": "talk_send", "arguments": {
                 "recipient_id": sender["worker_id"], "message_id": "new-note", "text": "Not authorized."}}, "denied")
-            assert "error" not in denied  # Project contact no longer needs shared task membership.
+            assert "error" not in denied  # Project contact needs no shared task membership.
             return await super().run_turn(prompt, **callbacks)
 
     harness = ReadingHarness([ScriptedTurn([])])
@@ -197,7 +197,7 @@ async def test_invalid_saved_decision_is_committed_once_without_inference_replay
     independent = await command(case.hub, "worker.register")
     intent = await assignment_decision(case.hub, case.run["id"])
     assert intent["source_task_id"] == case.host["id"]
-    # An answer in the retired selection shape is outside the decision schema. It counts
+    # An answer in another selection shape is outside the decision schema. It counts
     # as no suitable idle worker, so the collaborator opening gets a new worker.
     harness = ScriptedHarness([ScriptedTurn([], visible_output=canonical({
         "task_id": case.host["id"], "expected_revision": 1, "plan": ""}))])

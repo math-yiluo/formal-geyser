@@ -1,11 +1,15 @@
 """Shared capture envelope; exact Lean environment limits apply at validation."""
 
-# A candidate snapshot holds its author's whole Library checkout. In the Linux pilot the Library
-# reached 19,999 files on 2026-11-02 under the former cap of 20,000, which stopped integration and
-# left no room for a candidate's own files.
-MAX_SNAPSHOT_FILES = 100_000
-FORMER_MAX_SNAPSHOT_FILES = 20_000
-MAX_SNAPSHOT_BYTES = 1024 * 1024 * 1024
+# A candidate snapshot holds its author's whole Library checkout, so the Library has to stay well
+# inside these.
+MAX_SNAPSHOT_FILES = 400_000
+MAX_SNAPSHOT_BYTES = 4 * 1024 * 1024 * 1024
+# The maxima before these. An environment is recorded once, at its instance's initialization, and
+# every task pins it. One recorded at the maximum of its day asked for the largest snapshot there
+# is, and is read as allowing the present maximum (schemas.ExecutionLimits); a lower recorded
+# limit binds as written. A maximum leaves these sets when no instance holds a record at it.
+FORMER_MAX_SNAPSHOT_FILES = frozenset({100_000})
+FORMER_MAX_SNAPSHOT_BYTES = frozenset({1024 * 1024 * 1024})
 
 
 def snapshot_bounds(max_files: int, max_bytes: int) -> tuple[int, int]:

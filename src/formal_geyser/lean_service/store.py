@@ -6,12 +6,9 @@ callers and for reuse by content; then a job keeps only its telemetry (queue tim
 CPU time, peak memory) for TELEMETRY_DAYS, as machine samples and reuses are, for tuning and
 long-term evaluation. Evidence is TaskHub's: it records every result it accepts.
 
-The Linux pilot kept results seven days, uncompressed, and its database never gave space back:
-it reached 79 GB, 0.7 GB of it free, growing about 10 GB a day. Of 125,000 checks there in 14
-days, 17,350 could be reused by content; 88 ran again, every one within a day of the first. So
-results are kept two days by default and compressed, an expired job also drops its
-specification, new databases free their pages as they go (incremental auto-vacuum), and
-`compact` rewrites an existing one, with the service stopped, into a small copy that does.
+Results are kept two days by default and compressed, an expired job also drops its specification,
+new databases free their pages as they go (incremental auto-vacuum), and `compact` rewrites an
+existing one, with the service stopped, into a small copy that does.
 """
 from __future__ import annotations
 
@@ -51,7 +48,10 @@ CREATE TABLE IF NOT EXISTS jobs(
   run_seconds REAL,
   cpu_seconds REAL,
   peak_private_memory INTEGER,
-  peak_committed_memory INTEGER
+  peak_committed_memory INTEGER,
+  held_each INTEGER,
+  thread_limit INTEGER,
+  held_processes INTEGER
 );
 CREATE INDEX IF NOT EXISTS jobs_live ON jobs(state);
 CREATE INDEX IF NOT EXISTS jobs_content ON jobs(content_key, finished_at);
@@ -82,13 +82,31 @@ CREATE TABLE IF NOT EXISTS reuses(
   age_seconds REAL NOT NULL
 );
 CREATE INDEX IF NOT EXISTS reuses_at ON reuses(at);
+CREATE TABLE IF NOT EXISTS modules(
+  module TEXT PRIMARY KEY,
+  memory INTEGER NOT NULL,
+  seconds REAL NOT NULL,
+  samples INTEGER NOT NULL,
+  updated_at REAL NOT NULL
+);
+CREATE TABLE IF NOT EXISTS settings(
+  name TEXT PRIMARY KEY,
+  value_json TEXT NOT NULL,
+  updated_at REAL NOT NULL
+);
 """
+# Columns of `jobs` that a database without them takes when it is opened. A job queued again keeps
+# there what each of its processes held, how many processes that run could have, and the threads it
+# may start with; and the operator's controls of one job: when it was pinned, whether it is paused,
+# and the most threads it may hold.
+ADDED_COLUMNS = {"held_each": "INTEGER", "thread_limit": "INTEGER", "held_processes": "INTEGER",
+                 "pinned_at": "REAL", "paused": "INTEGER", "thread_cap": "INTEGER"}
 RESULT_DAYS = 2.0  # The default of [lean_service] result_days.
 TELEMETRY_DAYS = 90
-PRUNE_ROWS = 500  # Jobs expired in one transaction: the lock is let go between them.
+PRUNE_ROWS = 500  # Jobs the expiry finds in one hold of the lock: it is let go between them.
+EXPIRE_ROWS = 25  # Jobs it writes in one: to free a job's result SQLite reads through its pages.
 VACUUM_PAGES = 25_000  # Free pages given back in one transaction (about 100 MB).
-# A JSON column written since 2026-11-08 holds its text compressed, after this prefix. One written
-# before holds the text itself; both are read.
+# A JSON column holds its text compressed, after this prefix.
 PACKED = b"z1"
 
 
@@ -97,9 +115,9 @@ def pack(text: str) -> bytes:
 
 
 def unpack(value: Any) -> str | None:
-    """The text of a stored JSON column: compressed, as pack writes it, or plain."""
+    """The text of a stored JSON column, as pack wrote it; an expired job's is empty or NULL."""
     if isinstance(value, bytes):
-        return (zlib.decompress(value[len(PACKED):]) if value.startswith(PACKED) else value).decode("utf-8")
+        return zlib.decompress(value[len(PACKED):]).decode("utf-8")
     return value
 
 
@@ -110,21 +128,42 @@ def _decoded(row: dict[str, Any]) -> dict[str, Any]:
     return row
 
 
-def _prune(db: sqlite3.Connection, now: float, result_days: float, lock: threading.Lock | None = None) -> dict[str, int]:
-    """Expire finished jobs past `result_days` (their result and specification), delete what is past
-    TELEMETRY_DAYS, then give the freed pages back if the database frees them as it goes; the
-    counts. `lock`, when given, is held for one bounded step at a time."""
-    hold = lock or threading.Lock()
-    expired = 0
+def _expire(db: sqlite3.Connection, since: float, before: float, hold: threading.Lock) -> int:
+    """Drop the result and the specification of the jobs that finished from `since` to before
+    `before`; how many had one. PRUNE_ROWS jobs to a step, in the order they finished; the lock is
+    held to find a step's jobs and again for each EXPIRE_ROWS of them that are written.
+
+    A job is found by the index of `finished_at` alone, which holds its rowid, and written by its
+    rowid. As one statement (`WHERE finished_at<? AND state='done' AND ...`) the search would take
+    the index of `state`, since without statistics SQLite judges an equality the narrower term, and
+    walk every job under the lock every record of the service waits for."""
+    expired, last, row = 0, since, -1
     while True:
         with hold:
-            count = db.execute(
-                "UPDATE jobs SET result_json=NULL,spec_json='' WHERE rowid IN (SELECT rowid FROM jobs "
-                "WHERE finished_at<? AND state='done' AND (result_json IS NOT NULL OR length(spec_json)>0) LIMIT ?)",
-                (now - result_days * 86400, PRUNE_ROWS)).rowcount
-        expired += count
-        if count < PRUNE_ROWS:
-            break
+            found = db.execute(
+                "SELECT rowid,finished_at FROM jobs INDEXED BY jobs_finished WHERE finished_at>=? AND finished_at<? "
+                "AND (finished_at>? OR rowid>?) ORDER BY finished_at,rowid LIMIT ?",
+                (last, before, last, row, PRUNE_ROWS)).fetchall()
+        for start in range(0, len(found), EXPIRE_ROWS):
+            rows = [item[0] for item in found[start:start + EXPIRE_ROWS]]
+            with hold:
+                # `+state` is tested on the row and offered to no index.
+                expired += db.execute(
+                    f"UPDATE jobs SET result_json=NULL,spec_json='' WHERE rowid IN ({','.join('?' * len(rows))}) "
+                    "AND (result_json IS NOT NULL OR length(spec_json)>0) AND +state='done'", rows).rowcount
+        if len(found) < PRUNE_ROWS:
+            return expired
+        row, last = found[-1][0], found[-1][1]
+
+
+def _prune(db: sqlite3.Connection, now: float, result_days: float, lock: threading.Lock | None = None,
+           since: float = 0.0) -> dict[str, int]:
+    """Expire finished jobs past `result_days` (their result and specification; of those that
+    finished before `since` an earlier call has taken them), delete what is past TELEMETRY_DAYS,
+    then give the freed pages back if the database frees them as it goes; the counts. `lock`,
+    when given, is held for one bounded step at a time."""
+    hold = lock or threading.Lock()
+    expired = _expire(db, since, now - result_days * 86400, hold)
     with hold:
         deleted = db.execute("DELETE FROM jobs WHERE finished_at<?", (now - TELEMETRY_DAYS * 86400,)).rowcount
         db.execute("DELETE FROM machine_samples WHERE at<?", (now - TELEMETRY_DAYS * 86400,))
@@ -146,7 +185,9 @@ class Store:
     def __init__(self, path: Path, *, result_days: float = RESULT_DAYS):
         path.parent.mkdir(parents=True, exist_ok=True)
         self.result_days = result_days
+        self._path = path
         self._lock = threading.Lock()
+        self._expired = 0.0  # Jobs that finished before this have been expired (prune).
         self._db = sqlite3.connect(str(path), check_same_thread=False, isolation_level=None)
         self._db.row_factory = sqlite3.Row
         if not self._db.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone():
@@ -155,6 +196,10 @@ class Store:
         self._db.execute("PRAGMA journal_mode=WAL")
         self._db.execute("PRAGMA synchronous=NORMAL")
         self._db.executescript(SCHEMA)
+        columns = {row["name"] for row in self._db.execute("PRAGMA table_info(jobs)")}
+        for name, kind in ADDED_COLUMNS.items():
+            if name not in columns:
+                self._db.execute(f"ALTER TABLE jobs ADD COLUMN {name} {kind}")
 
     def close(self) -> None:
         with self._lock:
@@ -163,6 +208,17 @@ class Store:
     def _rows(self, sql: str, args=()) -> list[dict[str, Any]]:
         with self._lock:
             return [_decoded(dict(row)) for row in self._db.execute(sql, args).fetchall()]
+
+    def _read(self, sql: str, args=()) -> list[dict[str, Any]]:
+        """Rows of a search that may walk many jobs, on a connection of its own: the service's
+        records do not wait for it (the database is in WAL mode, so neither does it for them)."""
+        db = sqlite3.connect(str(self._path), timeout=60)
+        try:
+            db.row_factory = sqlite3.Row
+            db.execute("PRAGMA query_only=ON")
+            return [dict(row) for row in db.execute(sql, args).fetchall()]
+        finally:
+            db.close()
 
     def insert(self, row: dict[str, Any]) -> None:
         stored = {**row, **({"spec_json": pack(row["spec_json"])} if isinstance(row.get("spec_json"), str) else {})}
@@ -234,6 +290,47 @@ class Store:
                 "samples=samples+1,updated_at=excluded.updated_at",
                 (key, memory, committed, processes, seconds, time.time()))
 
+    def settings(self) -> dict[str, Any]:
+        """The settings the operator changed (LeanService.set_settings): they stand in for
+        project.toml's until they are reset."""
+        with self._lock:
+            return {row["name"]: json.loads(row["value_json"])
+                    for row in self._db.execute("SELECT name,value_json FROM settings")}
+
+    def set_setting(self, name: str, value: Any) -> None:
+        """Keep the operator's value of a setting; None gives it back to project.toml."""
+        with self._lock:
+            if value is None:
+                self._db.execute("DELETE FROM settings WHERE name=?", (name,))
+            else:
+                self._db.execute("INSERT INTO settings(name,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(name) "
+                                 "DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                                 (name, json.dumps(value), time.time()))
+
+    def module_sizes(self) -> dict[str, tuple[int, float]]:
+        """What each module's compile held at its peak, in bytes, and the seconds it ran, when it
+        last ran in full (permits.py)."""
+        with self._lock:
+            return {row["module"]: (row["memory"], row["seconds"])
+                    for row in self._db.execute("SELECT module,memory,seconds FROM modules")}
+
+    def record_modules(self, measured: Iterable[tuple[str, int, float]]) -> None:
+        """Modules whose compiles ended: module, the size it now has, the seconds its compile
+        runs, as the permits keep them (Permits._record decides how far one compile moves them)."""
+        now = time.time()
+        with self._lock:
+            self._db.execute("BEGIN")
+            try:
+                self._db.executemany(
+                    "INSERT INTO modules(module,memory,seconds,samples,updated_at) VALUES(?,?,?,1,?) "
+                    "ON CONFLICT(module) DO UPDATE SET memory=excluded.memory,"
+                    "seconds=excluded.seconds,samples=samples+1,updated_at=excluded.updated_at",
+                    [(module, memory, seconds, now) for module, memory, seconds in measured])
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
+
     def sample(self, **fields: Any) -> None:
         names = ",".join(fields)
         with self._lock:
@@ -241,13 +338,23 @@ class Store:
                              tuple(fields.values()))
 
     def prune(self, now: float) -> dict[str, int]:
-        return _prune(self._db, now, self.result_days, self._lock)
+        with self._lock:
+            # A module that has not compiled for as long as telemetry is kept is gone or renamed.
+            self._db.execute("DELETE FROM modules WHERE updated_at<?", (now - TELEMETRY_DAYS * 86400,))
+        # Only a service's first expiry, or one after the clock went back, looks at every job
+        # that ever finished: later ones begin where the one before ended.
+        before = now - self.result_days * 86400
+        counts = _prune(self._db, now, self.result_days, self._lock, self._expired if self._expired <= before else 0.0)
+        self._expired = before
+        return counts
 
     def telemetry(self, since: float) -> dict[str, Any]:
         """Per lane: jobs, queue and running time, CPU time and peak memory; the machine's load."""
         lanes: dict[str, dict[str, Any]] = {}
-        for row in self._rows("SELECT lane,outcome,queue_seconds,run_seconds,cpu_seconds,peak_private_memory,"
-                              "peak_committed_memory,threads,requeues,suspensions FROM jobs "
+        # These columns lie behind a job's result in its row: over the kept results the search may
+        # read gigabytes, so it does not take the lock.
+        for row in self._read("SELECT lane,outcome,queue_seconds,run_seconds,cpu_seconds,peak_private_memory,"
+                              "peak_committed_memory,threads,requeues,suspensions FROM jobs INDEXED BY jobs_finished "
                               "WHERE finished_at>=? AND started_at IS NOT NULL", (since,)):
             lane = lanes.setdefault(row["lane"], {"jobs": 0, "outcomes": {}, "queue_seconds": [], "run_seconds": [],
                                                    "cpu_seconds": 0.0, "peak_private_memory": 0,
@@ -268,11 +375,11 @@ class Store:
                 lane[name] = ({"mean": sum(values) / len(values), "p50": values[len(values) // 2],
                                "p95": values[min(len(values) - 1, int(len(values) * 0.95))], "max": values[-1]}
                               if values else None)
-        machine = self._rows("SELECT count(*) AS samples,avg(cpu_busy) AS cpu_busy,min(memory_available) AS "
+        machine = self._read("SELECT count(*) AS samples,avg(cpu_busy) AS cpu_busy,min(memory_available) AS "
                              "memory_available_min,avg(threads_in_use) AS threads_in_use,max(queued) AS queued_max "
                              "FROM machine_samples WHERE at>=?", (since,))[0]
         # How old a result was when it was reused: what result_days should cover.
-        ages = sorted(row["age_seconds"] for row in self._rows("SELECT age_seconds FROM reuses WHERE at>=?", (since,)))
+        ages = sorted(row["age_seconds"] for row in self._read("SELECT age_seconds FROM reuses WHERE at>=?", (since,)))
         reuses = {"count": len(ages), "result_days": self.result_days,
                   **({"age_hours_p50": ages[len(ages) // 2] / 3600,
                       "age_hours_p95": ages[min(len(ages) - 1, int(len(ages) * 0.95))] / 3600,
@@ -293,6 +400,8 @@ def compact(path: Path, *, result_days: float = RESULT_DAYS, now: float | None =
     copy.unlink(missing_ok=True)
     db = sqlite3.connect(str(path), isolation_level=None)
     try:
+        # The expiry searches by this index; a database the service has not opened may lack it.
+        db.execute("CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at)")
         counts = _prune(db, time.time() if now is None else now, result_days)
         db.execute("PRAGMA wal_checkpoint(TRUNCATE)")
         db.execute("PRAGMA auto_vacuum=INCREMENTAL")  # VACUUM INTO writes the copy with it.

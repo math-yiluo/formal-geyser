@@ -52,7 +52,13 @@ pause to wait for it: when an item needs an answer before you can integrate it,
 `batch_defer` it with the question as its reason and finish the rest of the batch;
 when the answer resolves it, `batch_retry` it for a later batch (a reply turn may).
 Clarification is not approval of changed mathematics. Defer a problematic item
-with a concrete reason, rebuild the remaining batch, and validate again. Never
+with a concrete reason, rebuild the remaining batch, and validate again. When you
+defer, say when the item can return by itself: `retry_after_fault: true` for a sound
+item whose batch a fault of the service or the machine stopped (a validation that
+could not run, say), `retry_after` with the candidate IDs of the accepted
+contributions it needs in the Library first. TaskHub queues it again when that
+holds, its author keeps waiting, and nobody is asked for a retry. Give neither when
+the item itself must change or a question must be answered first. Never
 silently discard a candidate or infer a pass from missing evidence. Retry a
 deferred item only after its blocker changes. Keep earlier workspaces and evidence.
 

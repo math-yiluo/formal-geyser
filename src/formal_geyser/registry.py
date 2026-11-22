@@ -4,6 +4,9 @@ import asyncio
 import hashlib
 import json
 import os
+import sys
+import threading
+from collections import OrderedDict
 from collections.abc import Generator, Iterable, Iterator
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from contextlib import asynccontextmanager, closing
@@ -146,10 +149,76 @@ def _blob_size(blobs, sha: str, max_bytes: int) -> int:
     return size
 
 
+class _AcceptedSnapshots:
+    """Entry lists read_snapshot has accepted, by blob store and snapshot.
+
+    A snapshot is named by its manifest's SHA-256 and names each file by its content's, and nothing
+    removes or rewrites a blob (BlobStore only adds them, by atomic rename), so the list accepted
+    once is the list every later read returns. The limits only refuse: a list accepted under some
+    limits is the answer under any limits its manifest's size, its number of files and their total
+    bytes fit, so those three are kept with it.
+
+    Each list is kept as its paths (shared between snapshots) and its digests, 32 bytes a file,
+    and every read builds new entries from them, so no caller holds what is kept. The least
+    recently read lists go first, beyond `files` files or `snapshots` lists in all.
+    """
+
+    def __init__(self, files: int = 400_000, snapshots: int = 256):
+        self.files, self.snapshots = files, snapshots
+        self._lock = threading.Lock()
+        self._kept: OrderedDict[tuple[str, str], tuple[tuple[str, ...], bytes, int, int]] = OrderedDict()
+        self._kept_files = 0
+
+    def entries(self, blobs, snapshot: str, max_files: int, max_bytes: int) -> list[dict[str, str]] | None:
+        """The accepted list, when these limits accept it and its manifest is still stored."""
+        key = (str(blobs.root), snapshot)
+        with self._lock:
+            kept = self._kept.get(key)
+            if kept is None:
+                return None
+            paths, digests, total, manifest_bytes = kept
+            if manifest_bytes > max_files * 1200 + 1024 or len(paths) > max_files or total > max_bytes:
+                return None  # The full read below reports which limit refuses it.
+            self._kept.move_to_end(key)
+        if not (Path(blobs.root) / snapshot[:2] / snapshot).is_file():
+            return None  # Another store at this path: the full read reports what is missing.
+        return [{"path": path, "sha256": digests[start:start + 32].hex()}
+                for path, start in zip(paths, range(0, len(digests), 32))]
+
+    def accept(self, blobs, snapshot: str, entries: list[dict[str, str]], total: int, manifest_bytes: int) -> None:
+        paths = tuple(sys.intern(item["path"]) for item in entries)
+        digests = b"".join(bytes.fromhex(item["sha256"]) for item in entries)
+        key = (str(blobs.root), snapshot)
+        with self._lock:
+            earlier = self._kept.pop(key, None)
+            if earlier is not None:
+                self._kept_files -= len(earlier[0])
+            self._kept[key] = (paths, digests, total, manifest_bytes)
+            self._kept_files += len(paths)
+            while len(self._kept) > 1 and (self._kept_files > self.files or len(self._kept) > self.snapshots):
+                _, oldest = self._kept.popitem(last=False)
+                self._kept_files -= len(oldest[0])
+
+    def clear(self) -> None:
+        with self._lock:
+            self._kept.clear()
+            self._kept_files = 0
+
+
+ACCEPTED_SNAPSHOTS = _AcceptedSnapshots()
+
+
 def read_snapshot(blobs, snapshot: str, *, max_files: int = MAX_SNAPSHOT_FILES,
                   max_bytes: int = MAX_SNAPSHOT_BYTES) -> list[dict[str, str]]:
+    """A snapshot's entries, each a new `{"path", "sha256"}`, once every rule below accepts them
+    and every file's blob is stored within the limits. A snapshot accepted before is not read
+    again (_AcceptedSnapshots); every use of a file's bytes still verifies them."""
     content_hash(snapshot)
-    manifest = json.loads(_bounded_blob(blobs, snapshot, max_files * 1200 + 1024))
+    accepted = ACCEPTED_SNAPSHOTS.entries(blobs, snapshot, max_files, max_bytes)
+    if accepted is not None:
+        return accepted
+    body = _bounded_blob(blobs, snapshot, max_files * 1200 + 1024)
+    manifest = json.loads(body)
     if not isinstance(manifest, dict) or set(manifest) != {"files"}:
         raise RegistryError("Invalid snapshot manifest")
     if not isinstance(manifest["files"], list) or len(manifest["files"]) > max_files:
@@ -157,6 +226,7 @@ def read_snapshot(blobs, snapshot: str, *, max_files: int = MAX_SNAPSHOT_FILES,
     seen: set[str] = set()
     total = 0
     result = []
+    plain = True
     for item in manifest["files"]:
         if not isinstance(item, dict) or set(item) != {"path", "sha256"}:
             raise RegistryError("Invalid snapshot entry")
@@ -175,7 +245,11 @@ def read_snapshot(blobs, snapshot: str, *, max_files: int = MAX_SNAPSHOT_FILES,
         total += _blob_size(blobs, item["sha256"], max_bytes - total)
         if total > max_bytes:
             raise RegistryError("Snapshot byte limit exceeded")
+        # An entry built again has its path first, as canonical JSON writes it.
+        plain = plain and next(iter(item)) == "path"
         result.append(item)
+    if plain:
+        ACCEPTED_SNAPSHOTS.accept(blobs, snapshot, result, total, len(body))
     return result
 
 
@@ -268,7 +342,7 @@ class ObjectRegistry:
             _READ_SCOPES.reset(token)
 
     async def inspect(self, artifact_id: str) -> dict:
-        """Inspect historical records without upgrading them to a current schema."""
+        """Inspect stored records without upgrading them to a current schema."""
         try:
             artifact = await self._read_once("artifact", artifact_id)
         except HubError as error:
@@ -339,8 +413,6 @@ class ObjectRegistry:
         if actor.role == Role.WORKER:
             attempt = await self.hub.authorize_worker(actor)
             task = await self.hub.task(attempt["task_id"])
-            if task.get("collaboration", {}).get("mode") != "collaborative":
-                raise RegistryError("New records require native file staging in a current task")
             from .publication import publication_policy
             name = "artifact.stage"
             payload["policy"] = publication_policy(TaskContract.model_validate(task["contract"]), record)
@@ -371,7 +443,7 @@ class ObjectRegistry:
             environment, _ = await self.get(record.environment_artifact, "environment")
             await asyncio.to_thread(validate_math_record_snapshot, self.hub.blobs, record,
                                     max_files=environment.limits.snapshot_file_limit,
-                                    max_bytes=environment.limits.snapshot_bytes)
+                                    max_bytes=environment.limits.snapshot_byte_limit)
         if isinstance(record, EnvironmentRecord):
             from .tooling import validate_library_isolated
             for library in record.library_roots:
@@ -590,7 +662,7 @@ def library_manifest(path: Path) -> dict[str, Any]:
 
     with closing(_library_hashes(root, relatives())) as hashes:
         files = [{"path": relative, "sha256": sha} for relative, sha in hashes]
-    # Preserve the former pathlib ordering and therefore the canonical manifest digest.
+    # Files in pathlib's path order, on which the canonical manifest digest depends.
     files.sort(key=lambda item: Path(item["path"]))
     return {"files": files}
 

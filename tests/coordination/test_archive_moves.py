@@ -161,8 +161,6 @@ async def test_a_record_read_that_found_the_old_folder_just_before_the_move_read
 
 async def test_commands_return_while_archives_move_and_a_move_recorded_meanwhile_gets_its_pass(
         archive_case, monkeypatch):
-    # In the Linux pilot a move recorded during a long pass made every later command wait for the
-    # whole queue: nothing else was done for ten minutes.
     case = archive_case
     hub, artifact_id = case.hub, case.candidate["artifact_id"]
     entered, release = threading.Event(), threading.Event()

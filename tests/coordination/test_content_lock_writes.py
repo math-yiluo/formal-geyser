@@ -1,6 +1,5 @@
 """Library views and archive moves write their files outside the content lock, flushed once, and
-admission leaves archive moves to commands: after each publication in the Linux pilot these
-held the lock for minutes and nobody was admitted meanwhile."""
+admission leaves archive moves to commands."""
 import os
 import threading
 

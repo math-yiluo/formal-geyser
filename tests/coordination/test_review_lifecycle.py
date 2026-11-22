@@ -243,20 +243,17 @@ async def test_a_context_only_revision_keeps_the_accepted_review_and_its_evidenc
     assert (await hub.task(case.host["id"]))["state"] == "done"
     # A requirement on either revision is met by the evidence of revision 1.
     for revision in (1, 2):
-        requirement = {"key": "document", "task_id": case.host["id"], "task_revision": revision,
-                       "policy": "general.peer@1"}
+        requirement = {"key": "document", "task_id": case.host["id"], "task_revision": revision}
         assert await hub.db.call(lambda c: hub._requirement(c, requirement))
 
 
-async def test_active_review_cannot_execute_another_task_but_can_subscribe(review_case):
+async def test_active_review_cannot_execute_another_task(review_case):
     case = await review_case()
     hub = case.hub
     other = await command(hub, "task.publish", {"contract": {"title": "Other team", "objective": "Independent software task."}})
     with pytest.raises(HubError) as error:
         await command(hub, "task.join", {"task_id": other["id"], "revision": 1}, worker(case.reviewer))
     assert error.value.code == "FORBIDDEN"  # TaskHub assigns tasks; a reviewer cannot join one.
-    subscribed = await command(hub, "task.subscribe", {"task_id": other["id"]}, worker(case.reviewer))
-    assert subscribed["id"] == other["id"]
     team = await hub.db.call(lambda c: hub._worker_task(c, case.reviewer["worker_id"]))
     assert team == case.reviewer["task_id"]
 
@@ -314,7 +311,6 @@ async def test_a_rejection_survives_a_drain_that_never_finished(review_case):
     hub = case.hub
     suggestions = ["Cite the section of the source that the second claim depends on."]
     await command(hub, "review.reject", decision(case, suggestions=suggestions), worker(case.reviewer))
-    # Test 2 lost two verdicts this way: the drain timed out, and the quiet attempt was abandoned.
     await command(hub, "runtime.abandon", {"worker_id": case.reviewer["worker_id"], "quiescent": True,
                                            "reason": "RPC shutdown timed out draining callbacks"}, RUNNER)
     feedback = (await hub.task(case.host["id"]))["collaboration"]["review_feedback"][0]
@@ -356,7 +352,7 @@ async def test_a_contribution_survives_a_drain_that_never_finished(tmp_path):
 
 
 async def test_a_contribution_that_can_no_longer_be_staged_is_abandoned_with_its_reason(tmp_path):
-    # Abandoning, as before: the worker waits for operator recovery, and the reason is recorded.
+    # Abandoning: the worker waits for operator recovery, and the reason is recorded.
     hub, author = await contribution_drain(tmp_path)
     try:
         (hub.workspace(author["worker_id"]) / "document.md").unlink()

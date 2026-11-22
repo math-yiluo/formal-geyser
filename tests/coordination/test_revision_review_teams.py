@@ -47,13 +47,13 @@ async def hub(tmp_path):
     await instance.close()
 
 
-async def test_executor_revision_wakes_exact_original_publisher_continuation(hub):
+async def test_executor_revision_leaves_the_publishers_wait_on_the_child_as_it_was(hub):
     parent = await publish(hub, "Publisher's retained original task")
     run = await command(hub, "run.start")
     publisher = await hub.next_assignment(run["id"])
     child = await publish(hub, "Independent child", actor(publisher))
     checkpoint = {"summary": "Parent progress is preserved.", "next_action": "Reconsider the exact child result.", "input_refs": []}
-    predicate = {"requirements": [{"key": "child", "task_id": child["id"], "task_revision": 1, "policy": "general.peer@1"}]}
+    predicate = {"subscriptions": [{"task_id": child["id"], "need": "The exact child result."}]}
     path = hub.workspace(publisher["worker_id"]) / "parent-progress.txt"
     path.write_text("Retain exact original work.", encoding="utf-8")
     wait = await legacy_wait(hub, {"checkpoint": checkpoint, "predicate": predicate}, actor(publisher))
@@ -66,12 +66,10 @@ async def test_executor_revision_wakes_exact_original_publisher_continuation(hub
     assert revised["revision"] == 2
     assert not any(task["contract"]["kind"] == "revision_review" for task in await hub.list_tasks())
     after = next(item for item in await hub.list_continuations() if item["id"] == wait["continuation_id"])
-    for key in ("task_id", "task_revision", "preferred_worker", "predicate", "checkpoint", "snapshot", "origin_attempt"):
-        assert after[key] == before[key]
-    assert after["state"] == "reconsider" and after["wake_reason"] == "dependency_revision_changed"
-    resumed = await hub.next_assignment(run["id"])
-    assert resumed["worker_id"] == publisher["worker_id"] and resumed["task_id"] == parent["id"]
-    assert resumed["checkpoint"] == checkpoint
+    # The publisher subscribed to the child's results: a revision publishes none, so its wait
+    # stays, and so does its work.
+    assert after == before and after["state"] == "waiting"
+    assert (await hub.worker(publisher["worker_id"]))["current_task_id"] == parent["id"]
     assert path.read_text(encoding="utf-8") == "Retain exact original work."
     assert not await hub.db.call(lambda c: hub._satisfied(c, {"mode": "all", **predicate}, waiter=None))
     assert not any(member["worker_id"] == publisher["worker_id"] for member in revised["collaboration"]["members"])

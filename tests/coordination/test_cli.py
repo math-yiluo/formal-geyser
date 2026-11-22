@@ -1,5 +1,6 @@
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 
 from typer.testing import CliRunner
@@ -25,18 +26,71 @@ def test_init_preserves_existing_files_and_refuses_to_overwrite_project(tmp_path
     assert not (tmp_path / ".task-based" / "operator-token").exists()
 
 
-def test_workers_import_history_sends_the_titles_in_order(tmp_path, monkeypatch):
+def test_backend_rotation_context_sets_a_backends_size_or_returns_to_the_projects(tmp_path, monkeypatch):
     calls = []
 
     def capture(ctx, name, payload, **kwargs):
         calls.append((name, payload))
-        return {"worker_id": payload["worker_id"], "tasks": payload["tasks"]}
+        return {}
 
     monkeypatch.setattr("formal_geyser.coordination.cli._command", capture)
-    result = runner.invoke(app, ["--project", str(tmp_path), "workers", "import-history", "Worker 27",
-                                 "--task", "Newest task", "--task", "Older task"])
+    prefix = ["--project", str(tmp_path), "backend", "rotation-context"]
+    for arguments in (["claude", "130000"], ["codex", "project"]):
+        result = runner.invoke(app, [*prefix, *arguments])
+        assert result.exit_code == 0, result.output
+    assert calls == [("runtime.set_rotation_context", {"backend": "claude", "tokens": 130_000}),
+                     ("runtime.set_rotation_context", {"backend": "codex", "tokens": None})]
+    assert runner.invoke(app, [*prefix, "codex", "many"]).exit_code == 2
+    assert len(calls) == 2
+
+
+def test_backend_claude_key_stores_a_profiles_key_without_printing_it(tmp_path):
+    from formal_geyser.coordination.models import ClaudeConfig
+
+    home = tmp_path / "claude"
+    initialize(tmp_path / "project", ProjectConfig(claude=ClaudeConfig(
+        home=str(home), profiles=["main", "console"], api_key_profiles=["console"])))
+    prefix = ["--project", str(tmp_path / "project"), "backend", "claude-key"]
+    key = home / "api-keys" / "console"
+    for secret, label in (("sk-ant-first-0123456789\n", "First"), ("sk-ant-second-0123456789", None)):
+        result = runner.invoke(app, [*prefix, "console", *(["--label", label] if label else [])], input=secret)
+        assert result.exit_code == 0, result.output
+        stored = json.loads(result.output)
+        assert stored == {"profile": "console", "key_file": str(key), "stored": True, "label": stored["label"]}
+        assert stored["label"] == label or stored["label"].startswith("Stored ")
+        assert "sk-ant" not in result.output and key.read_text(encoding="ascii") == secret.strip()
+    # Both are kept among the profile's keys (the Claude tab's Keys); the second is in use.
+    from formal_geyser.coordination.claude_keys import list_keys
+    from formal_geyser.coordination.config import load_config
+    kept = list_keys(load_config(tmp_path / "project").claude)["console"]["keys"]
+    assert [item["in_use"] for item in kept] == [False, True] and kept[0]["label"] == "First"
+    if os.name == "posix":
+        assert key.stat().st_mode & 0o777 == 0o600 and key.parent.stat().st_mode & 0o777 == 0o700
+    # Not an API key profile, or not one key: nothing is written.
+    assert runner.invoke(app, [*prefix, "main"], input="sk-ant-x-0123456789").exit_code == 1
+    assert runner.invoke(app, [*prefix, "console"], input="two words").exit_code == 1
+    assert key.read_text(encoding="ascii") == "sk-ant-second-0123456789"
+    removed = runner.invoke(app, [*prefix, "console", "--remove"])
+    assert removed.exit_code == 0 and json.loads(removed.output)["stored"] is False and not key.exists()
+
+
+def test_backend_claude_key_stores_an_openai_profiles_key_in_its_own_directory(tmp_path):
+    from formal_geyser.coordination.models import (
+        ClaudeConfig,
+        OpenAIGatewayConfig,
+        OpenAIModelConfig,
+    )
+
+    home = tmp_path / "claude"
+    initialize(tmp_path / "project", ProjectConfig(claude=ClaudeConfig(
+        home=str(home), profiles=["main", "pro"], openai_profiles=["pro"],
+        openai=OpenAIGatewayConfig(model="gpt-test", models={"gpt-test": OpenAIModelConfig()}))))
+    result = runner.invoke(app, ["--project", str(tmp_path / "project"), "backend", "claude-key", "pro"],
+                           input="sk-proj-test-0123456789\n")
+    key = home / "openai-keys" / "pro"
     assert result.exit_code == 0, result.output
-    assert calls == [("worker.import_history", {"worker_id": "Worker 27", "tasks": ["Newest task", "Older task"]})]
+    assert json.loads(result.output)["key_file"] == str(key) and json.loads(result.output)["stored"] is True
+    assert "sk-proj" not in result.output and key.read_text(encoding="ascii") == "sk-proj-test-0123456789"
 
 
 def test_run_start_has_no_global_concurrency_limit(tmp_path, monkeypatch):
@@ -62,7 +116,7 @@ def test_doctor_probes_version_without_model_work(tmp_path, monkeypatch):
 
     def version(arguments, **kwargs):
         calls.append(arguments)
-        return SimpleNamespace(returncode=0, stdout="codex-cli 0.160.0\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="codex-cli 0.167.2\n", stderr="")
 
     monkeypatch.setattr("formal_geyser.coordination.cli.subprocess.run", version)
     result = runner.invoke(app, ["--project", str(tmp_path), "doctor"])

@@ -1,8 +1,7 @@
 """Whether a conversation that replaced another by rotation kept the old one's working memory.
 
-The measures come from TOKEN-PLAN §9.7. For every completed rotation, the worker's own
-transcript, the Lean service's development checks and the review receipts are compared before
-and after the switch:
+For every completed rotation, the worker's own transcript, the Lean service's development checks
+and the review receipts are compared before and after the switch:
 
 - how many actions the new conversation took before its first work (editing, checking,
   submitting, or reading the task's own material), and how many of those only oriented it
@@ -13,10 +12,7 @@ and after the switch:
 - Lean error messages the worker's development checks reported both before and after;
 - the share of failed checks, and of reviews returned (not approved), before and after.
 
-Before a switch means since the worker's previous switch; after it, until its next one. The
-baselines are Test 2's 555 compactions measured the same way from its transcripts (370 for
-workers, 185 for reviewers). TOKEN-PLAN's own figures (4 and 6 requests, 25% and 46% of files)
-were counted per model request in Codex's session files, so they are not comparable.
+Before a switch means since the worker's previous switch; after it, until its next one.
 """
 from __future__ import annotations
 
@@ -31,7 +27,7 @@ from typing import Any
 from ..lean_service.store import unpack
 from .transcript_digest import events
 
-WINDOW = 25  # Actions compared on each side of a switch, as in Test 2's analysis.
+WINDOW = 25  # Actions compared on each side of a switch.
 BASELINES: dict[str, dict[str, float]] = {"actions_before_first_work": {"ordinary": 2, "review": 2},
                                            "orientation_before_first_work": {"ordinary": 2, "review": 2},
                                            "reopened_share": {"ordinary": 0.265, "review": 0.334}}

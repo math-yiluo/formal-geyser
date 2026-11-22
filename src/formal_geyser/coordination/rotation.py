@@ -1,18 +1,19 @@
 """Replacing a long, or long-idle, conversation by a new one that continues the same task.
 
-Claude's prompt cache expires an hour after its last use, so a conversation resumed after a
-longer idle period re-reads its whole context at full price. Codex's has no fixed expiry but is
-not kept either: in the pilot, about nine in ten Codex conversations resumed within an hour
-found it, three in ten after two to four hours (docs/claude-backend.md). A long context makes
-every request expensive either way.
-Rotation ends such a conversation at a safe point and continues the task in a new one that
-starts from the agent's handoff file and the runtime's state packet.
+Claude's prompt cache expires an hour after its last use, so a conversation resumed after a longer
+idle period re-reads its whole context at full price. Codex's has no fixed expiry but is not kept
+either. A long context makes every request expensive either way. Rotation ends such a conversation
+at a safe point and continues the task in a new one that starts from the agent's handoff file and
+the runtime's state packet.
 
 Modes (global, and per worker): conservative rotates a conversation idle for its backend's
 idle time (the project's `idle_minutes`, or the operator's per backend, where 0 turns idle
-rotation off); aggressive also rotates once its context exceeds the configured size, after reminding
+rotation off); aggressive also rotates once its context exceeds its backend's size (the
+operator's, else the project's, else `ROTATION_CONTEXT_TOKENS`), after reminding
 the agent to update its handoff file and letting the turn end. Codex compaction remains
-the fallback inside a long turn.
+the fallback inside a long turn. The operator can also choose the mode every worker created from
+then on gets as its own (`runtime.set_new_worker_rotation`): reviewers, who follow the project
+mode, are not asked for a handoff a single review would not use.
 """
 from __future__ import annotations
 
@@ -24,24 +25,30 @@ from uuid import uuid4
 
 from .communications import NOT_WITHDRAWN
 from .errors import HubError
-from .models import BACKENDS, Actor, Role
+from .models import BACKENDS, ROTATION_CONTEXT_MAX, ROTATION_CONTEXT_MIN, Actor, Role
 from .rotation_review import memory_report
 from .storage import canonical
 from .transcripts import TranscriptStore
-from .worker_names import worker_identity
+from .worker_names import next_worker_number, worker_identity
 
 ROTATION_MODES = ("conservative", "aggressive")
 # The longest idle time the operator can set, in minutes (a week); 0 turns idle rotation off.
 IDLE_MINUTES_MAX = 7 * 24 * 60
 # The Integrator starts a new conversation for every batch and keeps it for the whole batch.
 ROTATABLE_KINDS = frozenset({"ordinary", "review"})
+# How long an activation waits, before it opens its conversation, for a validation that holds back
+# the rotation its previous turn prepared (Rotation.rotation_waits_for_validation), and how often it
+# looks again. Past the wait the turn continues the old conversation, and the rotation stays ready
+# for the next activation.
+ROTATION_VALIDATION_WAIT_SECONDS = 1800.0
+ROTATION_VALIDATION_POLL_SECONDS = 10.0
 # A context rotation needs this much growth since the conversation began, so a new
 # conversation that starts large does not rotate again at once.
 CONTEXT_GROWTH = 50_000
 # A token's price in uncached input tokens, per backend. Codex: OpenAI's published Codex credit
-# rates price a cached input token at a tenth and an output token at five; Test 2's weekly quota,
-# at 0.4 and 34. Claude: Anthropic's list prices have the same official ratios (a cache read a
-# tenth, an output token five); cache writes are counted as uncached input.
+# rates price a cached input token at a tenth and an output token at five. Claude: Anthropic's list
+# prices have the same official ratios (a cache read a tenth, an output token five); cache writes
+# are counted as uncached input.
 CREDIT_WEIGHTS: dict[str, dict[str, dict[str, float]]] = {
     "codex": {"official": {"cached": 0.1, "output": 5}, "measured": {"cached": 0.4, "output": 34}},
     "claude": {"official": {"cached": 0.1, "output": 5}}}
@@ -58,6 +65,14 @@ CREATE TABLE IF NOT EXISTS rotations(
 CREATE TABLE IF NOT EXISTS rotation_idle_preferences(
  backend TEXT PRIMARY KEY CHECK(backend IN ('codex','claude')),
  minutes INTEGER NOT NULL CHECK(minutes>=0 AND minutes<=10080),updated_at INTEGER NOT NULL);
+-- The operator's context size per backend, at which an aggressive worker's conversation rotates.
+CREATE TABLE IF NOT EXISTS rotation_context_preferences(
+ backend TEXT PRIMARY KEY CHECK(backend IN ('codex','claude')),
+ tokens INTEGER NOT NULL CHECK(tokens>=20000 AND tokens<=1000000),updated_at INTEGER NOT NULL);
+-- The operator's mode for ordinary workers created from now on, written to each as its own.
+CREATE TABLE IF NOT EXISTS rotation_new_worker_preferences(
+ id INTEGER PRIMARY KEY CHECK(id=1),mode TEXT NOT NULL CHECK(mode IN ('conservative','aggressive')),
+ updated_at INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_rotation ON rotations(worker_id)
  WHERE state IN ('requested','ready','started');
 CREATE TABLE IF NOT EXISTS review_reports(
@@ -94,6 +109,7 @@ class Rotation:
         _normalize_worker_fields: Any
         _release_conversation: Any
         _switch_possible: Any
+        _usage_always_live: Any
         _task: Any
 
     # -- settings -------------------------------------------------------------------
@@ -102,16 +118,46 @@ class Rotation:
         row = c.execute("SELECT mode FROM rotation_preferences WHERE id=1").fetchone()
         config = self.config.rotation
         saved = {row["backend"]: row["minutes"] for row in c.execute("SELECT backend,minutes FROM rotation_idle_preferences")}
-        return {"mode": row["mode"] if row else config.mode, "source": "operator" if row else "config",
-                "idle_minutes": config.idle_minutes, "context_tokens": config.context_tokens,
+        mode = row["mode"] if row else config.mode
+        return {"mode": mode, "source": "operator" if row else "config",
+                "idle_minutes": config.idle_minutes,
+                "new_workers": self._new_worker_rotation_view(c, mode),
                 "idle_by_backend": {backend: {"minutes": saved.get(backend, config.idle_minutes),
                                               "source": "operator" if backend in saved else "config"}
-                                    for backend in BACKENDS}}
+                                    for backend in BACKENDS},
+                "context_by_backend": {backend: dict(zip(("tokens", "source"), self._context_size(c, backend)))
+                                       for backend in BACKENDS}}
+
+    def _new_worker_rotation(self, c, kind: str, number: int | None) -> str | None:
+        """The mode a new agent gets as its own; None: it follows the project mode. A new worker:
+        the operator's choice for workers created from now on, else the assignment plan's for its
+        number. A reviewer: the plan's."""
+        if kind == "ordinary":
+            row = c.execute("SELECT mode FROM rotation_new_worker_preferences WHERE id=1").fetchone()
+            if row is not None:
+                return row["mode"]
+        return self.config.assignment.rotation(kind, number)
+
+    def _new_worker_rotation_view(self, c, project_mode: str) -> dict:
+        """What the next new worker gets: the operator's `choice` (None: none made), the mode it
+        will run in, and where that comes from."""
+        row = c.execute("SELECT mode FROM rotation_new_worker_preferences WHERE id=1").fetchone()
+        if row is not None:
+            return {"choice": row["mode"], "mode": row["mode"], "source": "operator"}
+        planned = self.config.assignment.rotation("ordinary", next_worker_number(c))
+        return {"choice": None, "mode": planned or project_mode, "source": "plan" if planned else "project"}
 
     def _idle_minutes(self, c, backend: str) -> int:
         """How long a conversation on this backend may be idle before it rotates; 0: never."""
         row = c.execute("SELECT minutes FROM rotation_idle_preferences WHERE backend=?", (backend,)).fetchone()
         return row["minutes"] if row else self.config.rotation.idle_minutes
+
+    def _context_size(self, c, backend: str) -> tuple[int, str]:
+        """The context size past which an aggressive conversation on this backend is asked to
+        rotate, and its source: the operator's choice, else project.toml's (`config`), else the
+        built-in `default`."""
+        row = c.execute("SELECT tokens FROM rotation_context_preferences WHERE backend=?", (backend,)).fetchone()
+        return (row["tokens"], "operator") if row else self.config.rotation.context_size(backend)
 
     async def rotation_settings(self) -> dict:
         return await self.db.read(self._rotation_settings)
@@ -144,6 +190,38 @@ class Rotation:
                 c.execute("INSERT INTO rotation_idle_preferences(backend,minutes,updated_at) VALUES(?,?,?) ON CONFLICT(backend) "
                           "DO UPDATE SET minutes=excluded.minutes,updated_at=excluded.updated_at", (backend, minutes, self.clock()))
             self._event(c, "runtime.rotation_idle_selected", "runtime", {"backend": backend, "minutes": minutes})
+            return self._rotation_settings(c)
+        if name == "runtime.set_rotation_context":
+            # Applies from each conversation's next activation on that backend.
+            self._role(actor, Role.OPERATOR)
+            backend, tokens = p.get("backend"), p.get("tokens")
+            if backend not in BACKENDS:
+                raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
+            if tokens is not None and (not isinstance(tokens, int) or isinstance(tokens, bool)
+                                       or not ROTATION_CONTEXT_MIN <= tokens <= ROTATION_CONTEXT_MAX):
+                raise HubError("INVALID_INPUT", f"Expected {ROTATION_CONTEXT_MIN} to {ROTATION_CONTEXT_MAX} tokens, "
+                               "or null for the project's or the default", 422)
+            if tokens is None:
+                c.execute("DELETE FROM rotation_context_preferences WHERE backend=?", (backend,))
+            else:
+                c.execute("INSERT INTO rotation_context_preferences(backend,tokens,updated_at) VALUES(?,?,?) ON CONFLICT(backend) "
+                          "DO UPDATE SET tokens=excluded.tokens,updated_at=excluded.updated_at", (backend, tokens, self.clock()))
+            self._event(c, "runtime.rotation_context_selected", "runtime", {"backend": backend, "tokens": tokens})
+            return self._rotation_settings(c)
+        if name == "runtime.set_new_worker_rotation":
+            # Each ordinary worker created from now on gets this mode as its own, for all its
+            # turns; existing workers keep theirs (worker.set_rotation_mode changes one).
+            self._role(actor, Role.OPERATOR)
+            mode = p.get("mode")
+            if mode is not None and mode not in ROTATION_MODES:
+                raise HubError("INVALID_INPUT", "Expected conservative, aggressive, or null for the assignment "
+                               "plan's or the project's mode", 422)
+            if mode is None:
+                c.execute("DELETE FROM rotation_new_worker_preferences WHERE id=1")
+            else:
+                c.execute("INSERT INTO rotation_new_worker_preferences(id,mode,updated_at) VALUES(1,?,?) ON CONFLICT(id) "
+                          "DO UPDATE SET mode=excluded.mode,updated_at=excluded.updated_at", (mode, self.clock()))
+            self._event(c, "runtime.new_worker_rotation_selected", "runtime", {"mode": mode})
             return self._rotation_settings(c)
         if name == "worker.set_rotation_mode":
             self._role(actor, Role.OPERATOR)
@@ -208,6 +286,30 @@ class Rotation:
             return "validation_pending"
         return None
 
+    async def rotation_waits_for_validation(self, worker_id: str, attempt: dict) -> bool:
+        """Whether a rotation the previous turn prepared for this activation is held back only by
+        a validation of the old conversation that is still under way (pending or running). The
+        activation then waits for it (runner), and starts in the new conversation.
+
+        A worker reminded at its rotation point stages its work and ends the turn, so its next
+        activation can begin while that candidate is still being validated; without the wait the
+        rotation would be passed over (rotation_due) and the turn would continue the old
+        conversation."""
+        def read(c):
+            worker = self._get(c, "workers", worker_id)
+            if not worker["thread_id"] or worker["kind"] not in ROTATABLE_KINDS or attempt.get("interruption_id"):
+                return False
+            live = self._live_rotation(c, worker_id)
+            if (live is None or live["state"] != "ready" or live["thread_id"] != worker["thread_id"]
+                    or live["task_id"] != attempt.get("task_id")
+                    or self._rotation_blocked(c, worker) != "validation_pending"):
+                return False
+            # An uncertain one waits for the operator, not for its check.
+            return c.execute("SELECT 1 FROM native_call_receipts WHERE worker_id=? AND thread_id=? "
+                             "AND validation_state IN ('pending','running')",
+                             (worker_id, worker["thread_id"])).fetchone() is not None
+        return await self.db.read(read)
+
     # -- the rotation lifecycle -------------------------------------------------------
 
     async def rotation_due(self, worker_id: str, attempt: dict, instructions_sha256: str | None = None) -> dict | None:
@@ -261,20 +363,28 @@ class Rotation:
         return self._rotation_row(self._rotation(c, rotation_id))
 
     async def request_rotation(self, worker_id: str, thread_id: str, context_tokens: int,
-                               reminder_sha256: str | None) -> dict | None:
-        """In aggressive mode, a context past the limit asks the agent to prepare its handoff."""
+                               reminder_sha256: str | None, start_tokens: int | None = None) -> dict | None:
+        """In aggressive mode, a context past its backend's size asks the agent to prepare its
+        handoff. The result carries that size (`context_limit`) for the reminder. `start_tokens`:
+        the context of the first request of the conversation that its runtime saw. In a project
+        that has not always recorded usage as it came (usage_recording) the recorded first
+        request may be missing or a later one, and the smaller of the two is where the
+        conversation began; elsewhere the recorded one alone counts."""
         def request(c):
             worker = self._get(c, "workers", worker_id)
-            settings = self._rotation_settings(c)
+            limit, _ = self._context_size(c, worker["backend"])
             if (worker["thread_id"] != thread_id or worker["kind"] not in ROTATABLE_KINDS
-                    or self._rotation_mode(c, worker) != "aggressive" or context_tokens <= settings["context_tokens"]
+                    or self._rotation_mode(c, worker) != "aggressive" or context_tokens <= limit
                     or self._live_rotation(c, worker_id) is not None):
                 return None
             start = c.execute("SELECT u.first_input_tokens FROM turn_intents t JOIN turn_usage_totals u "
                               "ON u.intent_id=t.id WHERE t.worker_id=? AND t.thread_id=? "
                               "AND u.first_input_tokens IS NOT NULL ORDER BY t.created_at,t.rowid LIMIT 1",
                               (worker_id, thread_id)).fetchone()
-            if start is not None and context_tokens - start[0] < CONTEXT_GROWTH:
+            began = start[0] if start is not None else None
+            if start_tokens is not None and not self._usage_always_live(c):
+                began = start_tokens if began is None else min(began, start_tokens)
+            if began is not None and context_tokens - began < CONTEXT_GROWTH:
                 return None
             rotation_id = uuid4().hex
             c.execute("INSERT INTO rotations(id,worker_id,task_id,thread_id,reason,mode,state,context_tokens,"
@@ -283,7 +393,7 @@ class Rotation:
                        reminder_sha256, self.clock()))
             self._event(c, "rotation.requested", rotation_id, {"reason": "context", "context_tokens": context_tokens},
                         worker["current_task_id"], worker_id)
-            return self._rotation_row(self._rotation(c, rotation_id))
+            return {**self._rotation_row(self._rotation(c, rotation_id)), "context_limit": limit}
         return await self.db.call(request, write=True)
 
     async def requested_rotation(self, worker_id: str, thread_id: str | None = None) -> dict | None:

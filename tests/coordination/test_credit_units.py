@@ -1,4 +1,4 @@
-"""Each turn's own tokens, priced in credit units per mode and per finished review (TOKEN-PLAN §六)."""
+"""Each turn's own tokens, priced in credit units per mode and per finished review."""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -137,7 +137,7 @@ async def test_finished_reviews_are_priced_by_their_reviewers_mode(tmp_path):
 
 
 def test_claude_tokens_are_priced_at_list_price_ratios_only():
-    # Test 2's measured weights are the Codex quota's; Claude has only the official ratios.
+    # The measured weights are the Codex quota's; Claude has only the official ratios.
     assert credit_units(20_000, 80_000, 2_000, "claude") == {"official": 38_000}
 
 

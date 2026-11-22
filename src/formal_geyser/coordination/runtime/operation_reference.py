@@ -19,12 +19,25 @@ def operation_schema(operation: str) -> dict:
     """Describe authored arguments; exact authority and acceptance remain backend checks."""
     text = {"type": "string", "minLength": 1, "pattern": r"\S"}
     artifacts = {"type": "array", "minItems": 1, "maxItems": 100, "items": text}
+    # A result the published Library holds without an artifact of this instance.
+    library = {
+        "type": "array", "minItems": 1, "maxItems": 20,
+        "items": {
+            "type": "object", "additionalProperties": False, "required": ["path", "declaration"],
+            "properties": {
+                "path": {**text, "description": "A Lean file of the published Library, relative to its root."},
+                "declaration": {**text, "description": "The full name of a declaration in that file."},
+            },
+        },
+    }
     condition = {
         "type": "object", "additionalProperties": False,
-        "required": ["explanation", "artifact_ids"],
+        "required": ["explanation"],
+        "anyOf": [{"required": ["artifact_ids"]}, {"required": ["library"]}],
         "properties": {
             "explanation": {**text, "maxLength": 10000},
             "artifact_ids": artifacts,
+            "library": library,
         },
     }
     evidence = {
@@ -37,10 +50,11 @@ def operation_schema(operation: str) -> dict:
         "description": "Map every exact feedback.conditions objection; use {} when there are none.",
         "additionalProperties": {
             "type": "object", "additionalProperties": False,
-            "required": ["outcome", "explanation", "artifact_ids"],
+            "required": ["outcome", "explanation"],
+            "anyOf": [{"required": ["artifact_ids"]}, {"required": ["library"]}],
             "properties": {
                 "outcome": {"enum": ["satisfied", "optional_extension"]},
-                "explanation": text, "artifact_ids": artifacts,
+                "explanation": text, "artifact_ids": artifacts, "library": library,
             },
         },
     }
@@ -100,9 +114,19 @@ def operation_examples() -> dict[str, dict]:
         outcome="optional_extension",
         explanation="The accepted result already fulfills this unchanged condition; the proposed additional scope is a separate task.",
     )
+    published = {
+        "objective": {
+            "explanation": "The published Library already proves the exact target: the named theorem has the "
+                           "target statement as its type.",
+            "library": [{"path": "Project/Topic/TargetProof.lean", "declaration": "Project.Topic.target"}],
+        },
+    }
     return {
         "complete": {"task_id": "task-id", "revision": 1, "evidence": evidence,
                              "reason": "The exact accepted publications fulfill all inspected conditions."},
+        "complete-published-in-library": {
+            "task_id": "task-id", "revision": 1, "evidence": published,
+            "reason": "The Library held the target before this task produced a candidate; nothing is resubmitted."},
         "completion_finalize": finalize,
         "completion_finalize-optional-extension": optional,
     }

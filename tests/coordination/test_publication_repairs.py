@@ -123,7 +123,7 @@ def test_refresh_preserves_locally_changed_file_deleted_from_public_tree(store):
 
 
 def test_a_refresh_updates_a_file_the_worker_left_read_only(store):
-    # `cp` out of the read-only published Library keeps the mode (Linux pilot, Worker 281).
+    # `cp` out of the read-only published Library keeps the mode.
     store.snapshots[store.head] = store.snapshot({"copied.md": b"base"})
     seed_files(store, store.connection, "worker")
     path = store.workspace("worker") / "copied.md"

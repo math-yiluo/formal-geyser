@@ -2,13 +2,22 @@
 wait, and a wake ends the wait."""
 from __future__ import annotations
 
+import asyncio
 import json
 
 import pytest
 
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.runtime import ScriptedHarness, ScriptedTurn, WorkerRunner
-from formal_geyser.coordination.waker import WAKE_ATTEMPTS
+from formal_geyser.coordination.runtime import helpers as decision_helpers
+from formal_geyser.coordination.runtime.helpers import decision_failed
+from formal_geyser.coordination.waker import (
+    WAKE_ASKED_AGAIN,
+    WAKE_ATTEMPTS,
+    WAKE_GAVE_UP,
+    WAKE_RETRY_REASON,
+    wake_parts,
+)
 
 from .publication_helpers import new_hub
 from .test_hub import accept, checkpoint, claim, command, publish, start, submit, worker
@@ -68,11 +77,14 @@ async def test_a_publication_asks_the_waker_about_the_waits_subscribed_to_its_ta
     assert intent["candidates"]["pairs"] == [{"continuation_id": parked["continuation_id"], "task_id": provider["id"]}]
     assert (await hub.worker(intent["source_worker_id"]))["display_name"] == "Waker"
     packet = await hub.wake_packet(intent)
+    [task] = packet["tasks"]
     [pair] = packet["pairs"]
-    published = pair.pop("published")
-    assert pair == {"pair": "pair_1", "need": NEED, "task_title": "Provider"}
-    assert [(item["artifact_id"], item["task_title"]) for item in published] == [(result["artifact_id"], "Provider")]
-    assert published[0]["kind"] and published[0]["published_at"]
+    assert pair.pop("waiting_since") and pair == {"pair": "pair_1", "need": NEED, "task": "task_1"}
+    [published] = task.pop("published")
+    assert task == {"task": "task_1", "title": "Provider"}
+    # Only what the model reads: no artifact id, no title repeated.
+    assert set(published) <= {"kind", "declaration", "statement_declaration", "entry_module", "published_at"}
+    assert published["kind"] and published["published_at"]
     # Until a waker model is chosen, its decisions wait.
     assert await hub.due_wake_intents(run["id"]) == []
     await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
@@ -84,6 +96,8 @@ async def test_a_wake_ends_the_wait_and_says_only_that_the_task_changed(hub):
     await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
     with pytest.raises(HubError):
         await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "most"})
+    assert (await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "ultra"}))["effort"] == "ultra"
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
     [intent] = await hub.due_wake_intents(run["id"])
     factory, opened = answering({"pair_1": True})
     runner = WorkerRunner(hub, factory)
@@ -143,5 +157,185 @@ async def test_answers_outside_the_schema_ask_again_then_wait_for_the_operator(h
     intents = await wake_intents(hub)
     assert [item["state"] for item in intents] == ["completed"] * (WAKE_ATTEMPTS - 1) + ["uncertain"]
     assert f"{WAKE_ATTEMPTS} times" in intents[-1]["reason"]
+    [wait] = [item for item in await hub.list_continuations() if item["id"] == parked["continuation_id"]]
+    assert wait["state"] == "waiting"
+
+
+async def stopped_by_a_restart(hub, run):
+    """The wake decision as a restart leaves it: running when its process stopped, without an
+    answer, and its process quiet for longer than recovery waits."""
+    [intent] = await hub.due_wake_intents(run["id"])
+
+    def stop(c):
+        c.execute("UPDATE helper_intents SET state='uncertain' WHERE id=?", (intent["id"],))
+        hub._event(c, "helper.execution_closed", intent["id"], {"process_quiet": True})
+        c.execute("UPDATE events SET created_at=created_at-60000 WHERE kind='helper.execution_closed' AND object_id=?",
+                  (intent["id"],))
+    await hub.db.call(stop, write=True)
+    return intent
+
+
+async def recover(hub, run):
+    await hub.db.call(lambda c: hub._retry_quiet_helpers(c, run["id"], None), write=True)
+
+
+async def test_a_wake_decision_a_restart_stopped_is_asked_again_once(hub):
+    run, _, parked, _ = await subscribed_publication(hub)
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
+    stopped = await stopped_by_a_restart(hub, run)
+    await recover(hub, run)
+    old, new = await wake_intents(hub)
+    assert (old["state"], old["reason"], new["state"]) == ("cancelled", WAKE_ASKED_AGAIN, "prepared")
+    # The same attempt, about the same waits: a restart is no failure of the waker.
+    assert new["candidates"] == stopped["candidates"]
+    asked = [event for event in await hub.events(limit=1000) if event["kind"] == "wake.asked_again"]
+    assert [(event["object_id"], event["payload"]) for event in asked] == [(old["id"], {"next_helper_id": new["id"]})]
+    await recover(hub, run)  # Recovery runs again: nothing is asked twice.
+    assert len(await wake_intents(hub)) == 2
+    [due] = await hub.due_wake_intents(run["id"])
+    result = await WorkerRunner(hub, answering({"pair_1": True})[0]).run_helper(due)
+    assert result["result"] == {"outcome": "decided", "woken": [parked["continuation_id"]]}
+
+
+async def test_a_wake_decision_cancelled_before_it_was_asked_again_is_asked_once(hub):
+    run, _, parked, _ = await subscribed_publication(hub)
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
+    [first] = await hub.due_wake_intents(run["id"])
+    # Cancelled for a retry before it was asked again.
+    await hub.db.call(lambda c: c.execute("UPDATE helper_intents SET state='cancelled',reason=? WHERE id=?",
+                                          (WAKE_RETRY_REASON, first["id"])), write=True)
+    await recover(hub, run)
+    old, new = await wake_intents(hub)
+    assert old["reason"] == WAKE_ASKED_AGAIN and new["state"] == "prepared"
+    assert new["candidates"]["pairs"] == [{"continuation_id": parked["continuation_id"], "task_id": first["candidates"]["pairs"][0]["task_id"]}]
+    # One whose waits all ended meanwhile asks nothing, and is not looked at again.
+    await hub.db.call(lambda c: c.execute(
+        "UPDATE helper_intents SET state='cancelled',reason=?,candidates_json=? WHERE id=?",
+        (WAKE_RETRY_REASON, json.dumps({"origin": None, "attempt": 1, "pairs": [
+            {"continuation_id": "gone", "task_id": "gone"}]}), new["id"])), write=True)
+    await recover(hub, run)
+    assert [(item["state"], item["reason"]) for item in await wake_intents(hub)] == [
+        ("cancelled", WAKE_ASKED_AGAIN), ("cancelled", WAKE_ASKED_AGAIN)]
+
+
+async def two_waits_on_one_publication(hub):
+    """Two workers waiting on one provider task that has just published; the run, both waits."""
+    provider = await publish(hub, "Provider")
+    waiting = [await publish(hub, "First waiting work"), await publish(hub, "Second waiting work")]
+    run = await start(hub)
+    _, author = await claim(hub, provider, await worker(hub), run)
+    parked = []
+    for task in waiting:
+        _, waiter = await claim(hub, task, await worker(hub), run)
+        parked.append(await command(hub, "task.pause", {
+            "reason": "Wait for the provider.", "checkpoint": checkpoint(),
+            "predicate": {"subscriptions": [{"task_id": provider["id"], "need": NEED}]}}, waiter))
+    result = await submit(hub, author, result="ready")
+    await accept(hub, result["artifact_id"])
+    return run, parked
+
+
+async def test_waits_on_one_task_share_its_listing(hub):
+    _, parked = await two_waits_on_one_publication(hub)
+    [intent] = await wake_intents(hub)
+    packet = await hub.wake_packet(intent)
+    [task] = packet["tasks"]
+    assert task["task"] == "task_1" and len(task["published"]) == 1
+    assert [(pair["pair"], pair["task"]) for pair in packet["pairs"]] == [("pair_1", "task_1"), ("pair_2", "task_1")]
+
+
+def test_wake_parts_keep_a_task_with_its_pairs_and_split_only_when_too_long():
+    packet = {"instruction": "Decide.", "tasks": [{"task": "task_1", "published": ["a" * 100]},
+                                                  {"task": "task_2", "published": ["b" * 100]}],
+              "pairs": [{"pair": "pair_1", "task": "task_1"}, {"pair": "pair_2", "task": "task_2"},
+                        {"pair": "pair_3", "task": "task_1"}]}
+
+    def size(tasks, pairs):
+        return len(json.dumps({**packet, "tasks": tasks, "pairs": pairs}))
+    assert wake_parts(packet, 10_000, json.dumps) == [["pair_1", "pair_2", "pair_3"]]
+    # A task's pairs go together, and only their task goes with them.
+    task_1 = size(packet["tasks"][:1], [packet["pairs"][0], packet["pairs"][2]])
+    assert wake_parts(packet, task_1, json.dumps) == [["pair_1", "pair_3"], ["pair_2"]]
+    # A task whose pairs are too long together is split pair by pair.
+    one_pair = size(packet["tasks"][:1], packet["pairs"][:1])
+    assert wake_parts(packet, one_pair, json.dumps) == [["pair_1"], ["pair_3"], ["pair_2"]]
+    # A pair too long by itself is a part of its own.
+    assert wake_parts(packet, 1, json.dumps) == [["pair_1"], ["pair_3"], ["pair_2"]]
+
+
+async def test_a_decision_too_long_for_one_call_becomes_one_for_each_part(hub, monkeypatch):
+    run, parked = await two_waits_on_one_publication(hub)
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
+    monkeypatch.setattr(decision_helpers, "WAKE_INPUT_CHARS", 1)
+    [intent] = await hub.due_wake_intents(run["id"])
+
+    def no_model():
+        raise AssertionError("A split asks no model")
+    result = await WorkerRunner(hub, no_model).run_helper(intent)
+    assert result["directive"] == "wake_split"
+    old, *new = await wake_intents(hub)
+    assert (old["id"], old["state"]) == (intent["id"], "completed")
+    assert old["result"] == {"outcome": "split", "next_helper_ids": [item["id"] for item in new]}
+    # The same attempt about the same waits, one part each.
+    assert [item["candidates"] for item in new] == [
+        {**intent["candidates"], "pairs": [pair]} for pair in intent["candidates"]["pairs"]]
+    # A part of one pair is asked as it is, however long.
+    factory, _ = answering({"pair_1": True}, {"pair_1": True})
+    for due in await hub.due_wake_intents(run["id"]):
+        assert (await WorkerRunner(hub, factory).run_helper(due))["directive"] == "wake_decided"
+    states = {item["id"]: item["state"] for item in await hub.list_continuations()}
+    assert [states[wait["continuation_id"]] for wait in parked] == ["reconsider", "reconsider"]
+
+
+class Refusing(ScriptedHarness):
+    async def run_turn(self, prompt, **_):
+        raise RuntimeError("Input exceeds the maximum length of 1048576 characters.")
+
+
+async def test_a_refused_input_is_the_decisions_own_failure(hub):
+    run, *_ = await subscribed_publication(hub)
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
+    [intent] = await hub.due_wake_intents(run["id"])
+    with pytest.raises(RuntimeError):
+        await WorkerRunner(hub, Refusing).run_helper(intent)
+    failed = [event for event in await hub.events(limit=1000)
+              if event["kind"] == "helper.failed" and event["object_id"] == intent["id"]]
+    assert ["Input exceeds" in event["payload"]["error"] for event in failed] == [True]
+    # Run control, a cancellation or a shutdown stops a decision; that is no failure.
+    assert not decision_failed(HubError("RUN_PAUSED", "Project control superseded the helper"))
+    assert not decision_failed(asyncio.CancelledError())
+    assert decision_failed(HubError("HELPER_RECONCILIATION_REQUIRED", "Helper did not complete cleanly"))
+
+
+async def failed_by_itself(hub, run):
+    """The due wake decision as its own failure leaves it, its process quiet for longer than
+    recovery waits."""
+    [intent] = await hub.due_wake_intents(run["id"])
+    await hub.helper_uncertain(intent["id"], "RpcRemoteError: Input exceeds the maximum length.", failed=True)
+
+    def close(c):
+        hub._event(c, "helper.execution_closed", intent["id"], {"process_quiet": True})
+        c.execute("UPDATE events SET created_at=created_at-60000 WHERE kind='helper.execution_closed' AND object_id=?",
+                  (intent["id"],))
+    await hub.db.call(close, write=True)
+    return intent
+
+
+async def test_a_decision_that_fails_by_itself_is_the_next_attempt_until_the_last(hub):
+    run, _, parked, _ = await subscribed_publication(hub)
+    await command(hub, "runtime.set_waker_model", {"model": "gpt-6.1-terra", "effort": "medium"})
+    for attempt in range(1, WAKE_ATTEMPTS + 1):
+        failed = await failed_by_itself(hub, run)
+        assert failed["candidates"]["attempt"] == attempt
+        await recover(hub, run)
+    assert await hub.due_wake_intents(run["id"]) == []
+    intents = await wake_intents(hub)
+    assert [(item["state"], item["reason"]) for item in intents] == (
+        [("cancelled", WAKE_ASKED_AGAIN)] * (WAKE_ATTEMPTS - 1) + [("cancelled", WAKE_GAVE_UP)])
+    held = [event for event in await hub.events(limit=1000) if event["kind"] == "wake.held"]
+    assert [(event["object_id"], event["payload"]) for event in held] == [
+        (intents[-1]["id"], {"failure": "failed", "attempts": WAKE_ATTEMPTS})]
+    await recover(hub, run)  # Nothing is asked again.
+    assert len(await wake_intents(hub)) == WAKE_ATTEMPTS
     [wait] = [item for item in await hub.list_continuations() if item["id"] == parked["continuation_id"]]
     assert wait["state"] == "waiting"

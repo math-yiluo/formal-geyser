@@ -122,7 +122,7 @@ for line in sys.stdin:
     message=json.loads(line)
     method=message.get('method')
     if method=='initialize':
-        value={'userAgent':'Codex Desktop/0.160.0'}
+        value={'userAgent':'Codex Desktop/0.167.2'}
     elif method in ('thread/start','thread/resume'):
         with log.open('a',encoding='utf-8') as stream:
             stream.write(json.dumps({'method':method,'params':message['params'],
@@ -144,7 +144,7 @@ async def test_native_workers_and_helpers_share_pinned_paths_without_dependency_
     script.write_text(PEER, encoding="utf-8")
     log = tmp_path / "seen.jsonl"
     workspace = tmp_path / "worker" / "work"
-    config = CodexConfig(version="0.160.0", home=str(tmp_path / "codex-home"))
+    config = CodexConfig(version="0.167.2", home=str(tmp_path / "codex-home"))
     harness = CodexHarness(config, command=[sys.executable, "-u", str(script), str(log)],
                            prepared_environment=prepared)
     try:
@@ -177,7 +177,7 @@ async def test_prepared_environment_without_explicit_codex_home_can_open(tmp_pat
     script = tmp_path / "peer.py"
     script.write_text(PEER, encoding="utf-8")
     log = tmp_path / "seen.jsonl"
-    harness = CodexHarness(CodexConfig(version="0.160.0"),
+    harness = CodexHarness(CodexConfig(version="0.167.2"),
                            command=[sys.executable, "-u", str(script), str(log)],
                            prepared_environment=prepared)
     try:

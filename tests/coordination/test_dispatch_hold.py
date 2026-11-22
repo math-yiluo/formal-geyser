@@ -230,8 +230,7 @@ def test_a_codex_process_sees_a_sign_in_made_after_it_started(tmp_path):
     ("usageLimitExceeded", True, "usageLimitExceeded"),
 ])
 async def test_a_sign_in_error_of_a_process_older_than_the_sign_in_holds_nothing(project, code, again, held):
-    # Each sign-in revokes the tokens the running processes keep: in the pilot nine holds in 40
-    # minutes came from processes started before the latest sign-in, and new ones worked.
+    # Each sign-in revokes the tokens the running processes keep.
     hub, run = project
 
     class Process:

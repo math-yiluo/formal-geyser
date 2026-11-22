@@ -46,6 +46,13 @@ CREATE TABLE IF NOT EXISTS tasks(
  state_version INTEGER NOT NULL DEFAULT 1,fencing_counter INTEGER NOT NULL DEFAULT 0,
  active_attempt TEXT,created_at INTEGER NOT NULL,
  task_number INTEGER CHECK(task_number>=0));  -- task_names.py; a work task's Task N.
+-- Every real change of a task's state, executing attempt or revision moves its state_version,
+-- also by a statement that does not name it, and only once: a plan
+-- made on a read connection compares it when it commits.
+CREATE TRIGGER IF NOT EXISTS task_state_version AFTER UPDATE OF state,active_attempt,current_revision ON tasks
+ WHEN NEW.state_version=OLD.state_version AND (NEW.state IS NOT OLD.state
+  OR NEW.active_attempt IS NOT OLD.active_attempt OR NEW.current_revision IS NOT OLD.current_revision)
+ BEGIN UPDATE tasks SET state_version=state_version+1 WHERE rowid=NEW.rowid; END;
 CREATE TABLE IF NOT EXISTS task_revisions(
  task_id TEXT NOT NULL REFERENCES tasks(id),revision INTEGER NOT NULL,
  contract_json TEXT NOT NULL,contract_hash TEXT NOT NULL,
@@ -63,8 +70,8 @@ CREATE TABLE IF NOT EXISTS attempt_workspaces(
  attempt_id TEXT PRIMARY KEY REFERENCES attempts(id),base_commit TEXT NOT NULL,prepared_at INTEGER NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS one_active_worker
  ON attempts(worker_id) WHERE ended_at IS NULL;
--- A worker's attempts, latest first: without it each lookup read every attempt (in the Linux
--- pilot 12.5 ms of 23,000 rows, for each worker automatic recovery looked at).
+-- A worker's attempts, latest first: without it each lookup, for each worker automatic recovery
+-- looks at, reads every attempt.
 CREATE INDEX IF NOT EXISTS attempts_worker_time ON attempts(worker_id, created_at);
 CREATE TABLE IF NOT EXISTS continuations(
  id TEXT PRIMARY KEY,task_id TEXT NOT NULL,task_revision INTEGER NOT NULL,
@@ -98,9 +105,8 @@ CREATE TABLE IF NOT EXISTS artifacts(
  task_id TEXT,task_revision INTEGER,contract_hash TEXT,producer TEXT,
  status TEXT NOT NULL DEFAULT 'candidate',input_refs_json TEXT NOT NULL DEFAULT '[]',
  created_at INTEGER NOT NULL);
--- A task's artifacts: a requirement on a task (Hub._requirement) asks for its accepted ones, and
--- scanned all evidence for them (in the Linux pilot 5 ms each, for 634 waiting requirements on
--- every wake-up).
+-- A task's artifacts: a requirement on a task (Hub._requirement) asks for its accepted ones, which
+-- without it means scanning all evidence for each waiting requirement on every wake-up.
 CREATE INDEX IF NOT EXISTS artifact_task_idx ON artifacts(task_id,task_revision);
 -- A rejected or withdrawn artifact the operator recorded as replaced by an accepted one of the
 -- same content (artifact.record_replacement): its next version (LATEST_VERSION_SQL).
@@ -120,8 +126,7 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS event_task_idx ON events(task_id,sequence);
 CREATE INDEX IF NOT EXISTS event_object_idx ON events(object_id,kind,sequence);
 -- Events of one kind, by worker: automatic recovery looks for workers' latest admission failures
--- several times a minute, and scanned every event for them (in the Linux pilot 3 s of 234,000
--- events a pass, half the coordination thread, for 80 such events).
+-- several times a minute, which without it means scanning every event.
 CREATE INDEX IF NOT EXISTS event_kind_worker_idx ON events(kind,worker_id,sequence);
 CREATE TABLE IF NOT EXISTS receipts(
  principal TEXT NOT NULL,command TEXT NOT NULL,key TEXT NOT NULL,
@@ -146,6 +151,7 @@ CREATE TABLE IF NOT EXISTS deliveries(
  id TEXT PRIMARY KEY,worker_id TEXT NOT NULL,context_epoch INTEGER NOT NULL,
  sequence INTEGER NOT NULL,body_sha TEXT NOT NULL,state TEXT NOT NULL,
  created_at INTEGER NOT NULL);
+-- critical and resolved keep their defaults in every row: nothing sets or reads them.
 CREATE TABLE IF NOT EXISTS notifications(
  id TEXT PRIMARY KEY,worker_id TEXT,task_id TEXT,object_id TEXT NOT NULL,
  reason TEXT NOT NULL,critical INTEGER NOT NULL DEFAULT 1,resolved INTEGER NOT NULL DEFAULT 0,
@@ -153,6 +159,8 @@ CREATE TABLE IF NOT EXISTS notifications(
 CREATE VIRTUAL TABLE IF NOT EXISTS search_index USING fts5(
  object_id UNINDEXED,kind UNINDEXED,title,body);
 
+-- Nothing reads mode, governance or completion_artifact_id: there is one mode, and no rule
+-- depends on who made a task. The first two are written because a ledger requires them.
 CREATE TABLE IF NOT EXISTS task_collaboration(
  task_id TEXT PRIMARY KEY REFERENCES tasks(id),mode TEXT NOT NULL,
  host_task_id TEXT REFERENCES tasks(id),governance TEXT NOT NULL,
@@ -172,12 +180,11 @@ CREATE TABLE IF NOT EXISTS task_origins(
  task_id TEXT PRIMARY KEY REFERENCES tasks(id),source_task_id TEXT REFERENCES tasks(id),
  worker_id TEXT,attempt_id TEXT,recorded_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS task_origin_source ON task_origins(source_task_id);
--- One-time fills of records added after a project began, each run once at startup.
-CREATE TABLE IF NOT EXISTS ledger_backfills(name TEXT PRIMARY KEY,completed_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS task_subscriptions(
  task_id TEXT NOT NULL REFERENCES tasks(id),worker_id TEXT NOT NULL REFERENCES workers(id),
  task_revision INTEGER,reason TEXT NOT NULL,created_at INTEGER NOT NULL,
  PRIMARY KEY(task_id,worker_id));
+-- completion is 0 in every row and not read: a declaration completes a task, not a candidate.
 CREATE TABLE IF NOT EXISTS candidate_bindings(
  artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id),task_id TEXT NOT NULL REFERENCES tasks(id),
  task_revision INTEGER NOT NULL,contract_hash TEXT NOT NULL,body_sha TEXT NOT NULL,
@@ -258,8 +265,7 @@ NEXT_VERSION_SQL = ("COALESCE(r.replacement_id,o.artifact_id),chain.depth+1 FROM
                     "LEFT JOIN artifact_replacements r ON r.original_id=chain.id "
                     "LEFT JOIN artifact_obligations o ON o.predecessor_id=chain.id "
                     "WHERE COALESCE(r.replacement_id,o.artifact_id) IS NOT NULL AND chain.depth<64")
-# The newest version of an artifact, the one a requirement naming it stands for: the artifact
-# itself until it is corrected. In the Linux pilot 189 of 207 rejected or withdrawn candidates
-# were corrected with `replaces`, yet a requirement naming one could never be met again.
+# The newest version of an artifact, the one a requirement naming it stands for: the artifact itself
+# until it is corrected.
 LATEST_VERSION_SQL = ("WITH RECURSIVE chain(id,depth) AS (SELECT ?,0 UNION ALL SELECT " + NEXT_VERSION_SQL
                       + ") SELECT id FROM chain ORDER BY depth DESC LIMIT 1")

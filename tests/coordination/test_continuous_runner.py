@@ -40,8 +40,7 @@ async def start_run(hub):
 
 
 async def test_an_operator_claim_is_launched_once_by_the_pass(hub):
-    # In the Linux pilot a task.join left Worker 303's claim running for eight hours: no pass
-    # launched it. A replayed command hands the same claim over again.
+    # A replayed command hands the same claim over again.
     task = await command(hub, "task.publish", {"contract": {"title": "Joined work", "objective": "Work on it."}})
     run = await start_run(hub)
     worker = await command(hub, "worker.register", {})

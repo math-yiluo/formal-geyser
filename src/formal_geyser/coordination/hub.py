@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import asyncio
 import hashlib
 import json
 import logging
@@ -19,7 +20,7 @@ from ..bootstrap_runtime import bind_contract, require_contract_environment, req
 from .batch_integration import BATCH_SCHEMA, INTEGRATOR_GROUP, BatchIntegration
 from .claude_profiles import CLAUDE_PROFILES_SCHEMA, ClaudeProfiles
 from .codex_profiles import CODEX_PROFILES_SCHEMA, CodexProfiles
-from .collaboration import AT_LEAST_SUBSTANCE_SQL, SAME_SUBSTANCE_SQL
+from .collaboration import completion_requirement, requirement_where
 from .commands import CommandTable
 from .communications import (
     COMMUNICATION_SCHEMA,
@@ -33,15 +34,17 @@ from .conversation_archive import ConversationArchive
 from .errors import HubError, WorkerWorkspaceError
 from .faults import FaultIsolation
 from .integration import RepositoryCoordination
-from .lifecycle import Lifecycle
+from .lifecycle import Lifecycle, usage_samples
 from .lifecycle_schema import LIFECYCLE_SCHEMA
 from .material_files import MaterialFiles
 from .models import (
     BACKENDS,
+    CLAUDE_EFFORTS,
+    CLAUDE_MODELS,
     Actor,
     Checkpoint,
+    CodexEffort,
     Command,
-    Effort,
     Limits,
     Predicate,
     ProjectConfig,
@@ -50,7 +53,7 @@ from .models import (
 )
 from .native import MATHEMATICAL_KINDS, NativeWorkflow
 from .rotation import ROTATION_SCHEMA, Rotation
-from .schema import LATEST_VERSION_SQL, NEXT_VERSION_SQL, SCHEMA
+from .schema import LATEST_VERSION_SQL, SCHEMA
 from .session_settings import (
     SESSION_BACKEND,
     SESSION_SETTINGS_SCHEMA,
@@ -58,7 +61,7 @@ from .session_settings import (
     bound_settings,
 )
 from .shared_dags import SharedDags
-from .storage import BlobStore, Database, canonical, collected_thread_call, digest
+from .storage import BlobStore, Database, GroupedWrites, canonical, collected_thread_call, digest
 from .talk import PeerTalk
 from .task_names import (
     INTERNAL_KINDS,
@@ -67,6 +70,7 @@ from .task_names import (
     initialize_task_names,
     task_name,
 )
+from .usage_recording import USAGE_RECORDING_SCHEMA, UsageRecording
 from .wait_graph import path_between, wait_edges
 from .waker import WAKER_PREFERENCES_SCHEMA, Waker
 from .worker_names import (
@@ -87,6 +91,7 @@ logger = logging.getLogger(__name__)
 # Runtime usage samples use one-off keys that are never replayed;
 # their responses would only grow the receipt table.
 UNRETAINED_RUNTIME_COMMANDS = frozenset({"usage.record"})
+TASKS_PER_READ = 100  # Of the full task list, read in one read (Hub.list_tasks).
 # The first 8 characters of a task or artifact ID (a UUID).
 HEX_PREFIX = re.compile(r"[0-9a-f]{8}")
 TASK_ID = re.compile(r"[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}")
@@ -100,20 +105,9 @@ def uid() -> str:
     return str(uuid4())
 
 
-def _requirement_key(requirement: dict) -> tuple[str, str] | None:
-    """What Hub._possible_requirements finds for a requirement: its artifact, else its task (None:
-    neither is named, so it is always checked). A stored requirement's former `policy` is ignored."""
-    if requirement.get("artifact_id"):
-        return "artifact", requirement["artifact_id"]
-    if requirement.get("task_id"):
-        return "task", requirement["task_id"]
-    return None
-
-
 # The evidence that decides whether accepted artifact `a` meets a requirement: the newest of each
 # policy it has, of which one accepted without qualifications suffices, as for the artifact's own
-# acceptance (artifact.accept): a rejection under an unrelated policy leaves it accepted. In the
-# Linux pilot no accepted artifact had evidence under two policies.
+# acceptance (artifact.accept): a rejection under an unrelated policy leaves it accepted.
 LATEST_EVIDENCE_SQL = ("e.sequence=(SELECT MAX(e2.sequence) FROM evidence e2 "
                        "WHERE e2.artifact_id=a.id AND e2.policy=e.policy)")
 
@@ -139,8 +133,8 @@ CONTROL_GROUPS: dict[str, tuple[str | None, tuple[str, ...]]] = {
 
 
 def upgrade_group_controls(connection) -> None:
-    """Rebuild group_controls when its scope check predates the Integrator's group (2026-11-08):
-    SQLite cannot change a CHECK constraint in place. Its rows are kept."""
+    """Rebuild group_controls when its scope check lacks the Integrator's group: SQLite cannot
+    change a CHECK constraint in place. Its rows are kept."""
     row = connection.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='group_controls'").fetchone()
     if row is None or "'integrator'" in row[0]:
         return
@@ -195,7 +189,7 @@ RUN_STOP_REASONS = {"run.pause": "operator_pause", "run.pause_after_turn": "oper
                     "run.stop": "operator_stop"}
 
 
-class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIntegration, FaultIsolation, WorkerNames, TaskNames, SharedDags, NativeWorkflow, Communications, PeerTalk, RepositoryCoordination, Rotation, ClaudeProfiles, CodexProfiles, SessionSettings, Waker, Lifecycle):
+class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIntegration, FaultIsolation, WorkerNames, TaskNames, SharedDags, NativeWorkflow, Communications, PeerTalk, RepositoryCoordination, Rotation, UsageRecording, ClaudeProfiles, CodexProfiles, SessionSettings, Waker, Lifecycle):
     def __init__(
         self, root: Path, config: ProjectConfig | None = None,
         clock: Callable[[], int] | None = None,
@@ -219,8 +213,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         # revision files are recorded and written after commit, never inside the transaction.
         self._defer_archive_moves = threading.local()
         self.draft_files.ensure()
-        self.db = Database(self.state_dir / "state.sqlite3", SCHEMA + COMMUNICATION_SCHEMA + LIFECYCLE_SCHEMA + BATCH_SCHEMA + ROTATION_SCHEMA + SESSION_SETTINGS_SCHEMA + CLAUDE_PROFILES_SCHEMA + CODEX_PROFILES_SCHEMA + WORKSPACE_RETENTION_SCHEMA + WAKER_PREFERENCES_SCHEMA, on_open=self._recover_startup,
+        self.db = Database(self.state_dir / "state.sqlite3", SCHEMA + COMMUNICATION_SCHEMA + LIFECYCLE_SCHEMA + BATCH_SCHEMA + ROTATION_SCHEMA + SESSION_SETTINGS_SCHEMA + CLAUDE_PROFILES_SCHEMA + CODEX_PROFILES_SCHEMA + WORKSPACE_RETENTION_SCHEMA + WAKER_PREFERENCES_SCHEMA + USAGE_RECORDING_SCHEMA, on_open=self._recover_startup,
                            before_call=self._clear_native_read_cache, before_read=self._clear_native_read_cache)
+        # The runtimes' usage samples: those of several workers share one transaction (execute).
+        self._usage_writes = GroupedWrites(self.db, "command:usage.record")
         self.clock = clock or (lambda: int(time.time() * 1000))
         self._overdue_check_at = 0.0  # end_overdue_waits: when it next reads the database.
 
@@ -265,25 +261,11 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 self._hold_helper_usage(c, helper, "Coordinator restarted before helper terminal accounting was known")
             self._reconcile_drafts(c)
             self._reconcile_dags(c)
-            self._supersede_stacked_waits(c)
-            from .task_graph import backfill_task_origins
-            backfill_task_origins(c, self.clock())
+            self._note_usage_recording(c)  # project.toml's mode may have changed.
             c.execute("COMMIT")
         except BaseException:
             c.execute("ROLLBACK")
             raise
-
-    @staticmethod
-    def _supersede_stacked_waits(c):
-        """Keep only each worker's newest open wait on a task (task.wait now replaces the earlier
-        ones). Before, a worker woken by one wait that paused again kept its older waits: in the
-        Linux pilot 105 workers held up to 13 on one task, and once older ones held, each new pause
-        woke the worker at once (44 of 246 wakes on 2026-10-30)."""
-        c.execute("UPDATE continuations SET state='superseded_by_worker' WHERE state IN ('waiting','eligible') "
-                  "AND EXISTS(SELECT 1 FROM continuations newer WHERE newer.preferred_worker=continuations.preferred_worker "
-                  "AND newer.task_id=continuations.task_id AND newer.state IN ('waiting','eligible') "
-                  "AND (newer.created_at>continuations.created_at "
-                  "OR newer.created_at=continuations.created_at AND newer.rowid>continuations.rowid))")
 
     def _finish_drained_submission(self, c, worker, attempt, actor):
         """Commit a quiet attempt's accepted submission as its drain would have, or None when it
@@ -312,9 +294,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
 
     def discard_workspace(self, worker_id: str) -> None:
         """Remove the workspace of a worker whose registration was rolled back, if still empty.
-        Registration creates it first: in the pilot, rolled-back registrations left 178,000 empty
-        ones in three hours. Anything else stays, and `workspace` makes it again if the worker
-        exists after all."""
+        Registration creates it first. Anything else stays, and `workspace` makes it again if the
+        worker exists after all."""
         folder = self.state_dir / "workers" / worker_id
         for path in (folder / "work", folder):
             try:
@@ -324,6 +305,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
 
     async def close(self):
         await self.stop_archive_moves()
+        try:
+            await asyncio.wait_for(self.account_reports_written(), 30)
+        except Exception:
+            logger.warning("Account usage reports were not written before closing", exc_info=True)
         await self.db.close()
 
     def _event(self, c, kind, object_id, payload=None, task_id=None, worker_id=None):
@@ -341,10 +326,9 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         return worker_identity(dict(row)) if table == "workers" else dict(row)
 
     def _ledger_task(self, c, task_id, revision):
-        """A task revision's identity and contract from the ledger alone, for scans over many
-        tasks in one transaction: `_task` also reads the revision's files and its collaboration,
-        attempts and evidence (about 50 ms a task in the Linux pilot). The files hold the same
-        contract, bound by its hash."""
+        """A task revision's identity and contract from the ledger alone, for scans over many tasks
+        in one transaction: `_task` also reads the revision's files and its collaboration, attempts
+        and evidence. The files hold the same contract, bound by its hash."""
         row = c.execute("SELECT contract_json,contract_hash FROM task_revisions WHERE task_id=? AND revision=?",
                         (task_id, revision)).fetchone()
         if row is None:
@@ -481,70 +465,55 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             pending.extend(self._artifact_dependency_refs(c, current))
         return True
 
-    @staticmethod
-    def _requirement_where(req):
-        """Which accepted artifacts satisfy one requirement: the newest version of the named
-        artifact (LATEST_VERSION_SQL), or the evidence of the named revision or of one asking for
-        at least the same (AT_LEAST_SUBSTANCE_SQL); a requirement naming a task also needs that
-        task completed."""
-        if req.get("artifact_id"):
-            where, args = "a.id=(" + LATEST_VERSION_SQL + ")", [req["artifact_id"]]
-        else:
-            where, args = ("a.task_id=? AND EXISTS(SELECT 1 FROM task_revisions ar JOIN task_revisions rr "
-                           "ON rr.task_id=ar.task_id WHERE ar.task_id=a.task_id AND ar.revision=a.task_revision "
-                           "AND rr.revision=? AND " + AT_LEAST_SUBSTANCE_SQL.format(a="ar", b="rr") + ")",
-                           [req["task_id"], req["task_revision"]])
-        if req.get("task_id"):
-            where += (" AND EXISTS(SELECT 1 FROM candidate_bindings cb WHERE cb.artifact_id=a.id)"
-                      " AND EXISTS(SELECT 1 FROM tasks completed JOIN task_revisions cr ON cr.task_id=completed.id "
-                      "AND cr.revision=completed.current_revision JOIN task_revisions ar ON ar.task_id=a.task_id "
-                      "AND ar.revision=a.task_revision WHERE completed.id=a.task_id AND completed.state='done' AND "
-                      + SAME_SUBSTANCE_SQL.format(a="cr", b="ar") + ")"
-                      " AND NOT EXISTS(SELECT 1 FROM completion_evidence_invalidations invalid "
-                      "WHERE invalid.task_id=a.task_id AND invalid.task_revision=a.task_revision)")
-        return where, args
+    _requirement_where = staticmethod(requirement_where)
 
     def _requirement(self, c, req):
-        where, args = self._requirement_where(self._named_requirement(c, req))
+        where, args = self._requirement_where(req)
         rows = c.execute(
             "SELECT a.id,e.verdict,e.qualifications_json FROM artifacts a JOIN evidence e "
             "ON e.artifact_id=a.id WHERE " + where + " AND a.status='accepted' AND " + LATEST_EVIDENCE_SQL,
             args,
         ).fetchall()
-        return any(r["verdict"] == "accepted" and not json.loads(r["qualifications_json"])
-                   and self._available_artifact(c, r["id"]) for r in rows)
+        return (any(r["verdict"] == "accepted" and not json.loads(r["qualifications_json"])
+                    and self._available_artifact(c, r["id"]) for r in rows)
+                or self._requirement_completion(c, req) is not None)
+
+    def _requirement_completion(self, c, req):
+        """What the named task's standing completion cites, when that completion meets the
+        requirement (completion_requirement) and the results it cites are available."""
+        cited = completion_requirement(c, req)
+        if cited is None or not all(self._available_artifact(c, artifact_id) for artifact_id in cited["artifact_ids"]):
+            return None
+        return cited
+
+    def _results_meeting(self, c, req):
+        """The accepted, available results that meet one requirement by themselves (requirement_where)."""
+        where, args = self._requirement_where(req)
+        rows = c.execute(
+            "SELECT a.id,e.verdict,e.qualifications_json FROM artifacts a JOIN evidence e ON e.artifact_id=a.id WHERE "
+            + where + " AND a.status='accepted' AND " + LATEST_EVIDENCE_SQL, args).fetchall()
+        return sorted({r["id"] for r in rows
+                       if r["verdict"] == "accepted" and not json.loads(r["qualifications_json"])
+                       and self._available_artifact(c, r["id"])})
 
     def _requirement_artifacts(self, c, requirements):
+        """What an attempt binds as its inputs for these requirements, so that a withdrawal reaches
+        what is built on them: the results that meet each one or, where the named task's completion
+        meets it (_requirement_completion), the results that completion cites."""
         found: list[str] = []
         for req in requirements:
-            where, args = self._requirement_where(self._named_requirement(c, req))
-            rows = c.execute(
-                "SELECT a.id,e.verdict,e.qualifications_json FROM artifacts a JOIN evidence e ON e.artifact_id=a.id WHERE "
-                + where + " AND a.status='accepted' AND " + LATEST_EVIDENCE_SQL, args).fetchall()
-            found.extend(r["id"] for r in rows
-                         if r["verdict"] == "accepted" and not json.loads(r["qualifications_json"])
-                         and self._available_artifact(c, r["id"]))
+            results = self._results_meeting(c, req)
+            if not results:
+                cited = self._requirement_completion(c, req)
+                results = cited["artifact_ids"] if cited else []
+            found.extend(results)
         return sorted(set(found))
 
-    def _satisfied(self, c, predicate, *, waiter, frozen_refs=None, possible=None):
-        """Whether `waiter`'s wait predicate holds; its checks stop once the answer is known. `possible`
-        (_possible_requirements): the requirements that may hold; the others fail unread."""
-        if possible is not None and predicate["mode"] == "all" and any(
-                key is not None and key not in possible for key in map(_requirement_key, predicate.get("requirements", []))):
-            return False
-
-        def requirement(r):
-            if frozen_refs is not None:
-                return bool(frozen_refs.intersection(self._requirement_artifacts(c, [r])))
-            key = _requirement_key(r)
-            if possible is not None and key is not None and key not in possible:
-                return False
-            return self._requirement(c, r)
-
+    def _satisfied(self, c, predicate, *, waiter):
+        """Whether `waiter`'s wait predicate holds; its checks stop once the answer is known."""
         def results():
             # Subscriptions are not among them: only the waker ends one (_end_subscription_wait),
             # whatever the mode. These combine by the mode.
-            yield from map(requirement, predicate.get("requirements", []))
             for question_id in predicate.get("answers", []):
                 yield self._answered(c, question_id)
             if predicate.get("external_response_id"):
@@ -560,34 +529,11 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 # giver included, for the decision alone: a given feedback would wake it at once.
                 yield bool(declaration and (declaration["state"] != "pending" or (
                     declaration["feedback_state"] != "pending" and declaration["declarer_id"] == waiter)))
-        if not (predicate.get("requirements", []) or predicate.get("answers") or predicate.get("external_response_id")
+        if not (predicate.get("answers") or predicate.get("external_response_id")
                 or predicate.get("validations") or predicate.get("publications")
                 or predicate.get("completion_declaration_id")):
             return False
         return all(results()) if predicate["mode"] == "all" else any(results())
-
-    @staticmethod
-    def _possible_requirements(c, requirements) -> set[tuple[str, str]]:
-        """The requirements that may hold now, as _requirement_key: a version of the named
-        artifact (NEXT_VERSION_SQL), or a reviewed one of the named task once it is done, is
-        accepted and has accepted evidence (what _requirement_where asks, but for the newest
-        version and the revisions). One statement for all of them; Hub._requirement is several
-        for each."""
-        artifacts = sorted({r["artifact_id"] for r in requirements if r.get("artifact_id")})
-        tasks = sorted({r["task_id"] for r in requirements if not r.get("artifact_id") and r.get("task_id")})
-        if not artifacts and not tasks:
-            return set()
-        return {tuple(row) for row in c.execute(
-            # CROSS JOIN keeps the versions outermost: planned freely, it read all evidence.
-            "WITH RECURSIVE chain(named,id,depth) AS (SELECT value,value,0 FROM json_each(?) "
-            "UNION ALL SELECT chain.named," + NEXT_VERSION_SQL + ") "
-            "SELECT 'artifact',chain.named FROM chain CROSS JOIN artifacts a ON a.id=chain.id "
-            "CROSS JOIN evidence e ON e.artifact_id=a.id WHERE a.status='accepted' AND e.verdict='accepted' "
-            "UNION SELECT 'task',a.task_id FROM tasks t JOIN artifacts a ON a.task_id=t.id "
-            "JOIN evidence e ON e.artifact_id=a.id WHERE t.id IN (SELECT value FROM json_each(?)) AND t.state='done' "
-            "AND a.status='accepted' AND e.verdict='accepted' "
-            "AND EXISTS(SELECT 1 FROM candidate_bindings cb WHERE cb.artifact_id=a.id)",
-            (json.dumps(artifacts), json.dumps(tasks)))}
 
     def _versions_named_by(self, c, artifact_id) -> set[str]:
         """The artifacts `artifact_id` stands for when a requirement names one: itself, and each
@@ -617,9 +563,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         """How candidate `candidate_id` ended, as (outcome, what a worker waiting on it is told),
         or None while it is on its way to the Library: staged, under review, or accepted and
         waiting for the Integrator. A deferral ends it too, though a retry (integrator_retry)
-        queues it again."""
+        queues it again; one that returns to the queue by itself (integration_retries) does not."""
         row = c.execute(
-            "SELECT a.status,r.state AS review,d.reason AS deferral,(SELECT verdict FROM peer_review_receipts "
+            "SELECT a.status,r.state AS review,(SELECT 1 FROM integration_retries t WHERE t.candidate_id=a.id) AS retried,"
+            "d.reason AS deferral,(SELECT verdict FROM peer_review_receipts "
             "WHERE candidate_id=a.id ORDER BY created_at DESC,id DESC LIMIT 1) AS verdict FROM artifacts a "
             "LEFT JOIN review_requests r ON r.candidate_id=a.id LEFT JOIN integration_deferred d "
             "ON d.candidate_id=a.id WHERE a.id=?", (candidate_id,)).fetchone()
@@ -637,7 +584,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         if row["status"] == "superseded":
             return "superseded", (f"Candidate {candidate_id} was superseded: its review basis changed, and it "
                                   "will not be published. Submit a corrected candidate.")
-        if row["review"] == "integrating" and row["deferral"] is not None:
+        if row["review"] == "integrating" and row["deferral"] is not None and not row["retried"]:
             return "deferred", f"The Integrator deferred candidate {candidate_id}: {row['deferral']}"
         # An approved candidate whose machine validation is still running is promoted when it
         # finishes (_on_artifact_validate).
@@ -687,23 +634,17 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                  {None, "requirements_satisfied", "evidence_changed"}))
 
     def _wake(self, c):
-        # After every change that may end a wait (each suspension, completion and acceptance):
-        # in the Linux pilot 437 waiting continuations with 634 requirements, about 1,300
-        # statements and 3 s a call, though almost none of them could hold.
-        rows = c.execute("SELECT * FROM continuations WHERE state='waiting'").fetchall()
-        predicates = [json.loads(row["predicate_json"]) for row in rows]
-        possible = self._possible_requirements(c, [r for predicate in predicates for r in predicate.get("requirements", [])])
+        # After every change that may end a wait (each suspension, completion and acceptance).
         told: set[tuple[str, str]] = set()
-        for row, predicate in zip(rows, predicates):
-            if self._satisfied(c, predicate, waiter=row["preferred_worker"], possible=possible):
+        for row in c.execute("SELECT * FROM continuations WHERE state='waiting'").fetchall():
+            predicate = json.loads(row["predicate_json"])
+            if self._satisfied(c, predicate, waiter=row["preferred_worker"]):
                 self._end_wait(c, row, predicate, told)
         self._return_set_aside_tasks(c)
 
     def _return_set_aside_tasks(self, c):
         """A task set aside for an unavailable input returns once all its inputs are available.
-        Nothing else reads it again, and every claim is refused meanwhile: in the Linux pilot task
-        06e70c66, revised to read a candidate under review, stayed so for three days after its
-        publication, and neither a decision nor a new worker could take it."""
+        Nothing else reads it again, and every claim is refused meanwhile."""
         def recompute(task_id, inputs):
             if all(self._available_artifact(c, ref) for ref in inputs):
                 self._recompute_task(c, task_id)
@@ -746,8 +687,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             "FROM worker_controls wc JOIN workers w ON w.id=wc.worker_id JOIN runs r ON r.id=wc.run_id "
             "WHERE wc.run_id=?", (run_id,))}
         found = {worker_id for worker_id, applied in own.items() if applied == control}
-        # Everyone else follows their group, the same for each backend and role: worked out per
-        # person, this read all 4,500 workers in the Linux pilot, 0.4 s on every Hub.run.
+        # Everyone else follows their group, the same for each backend and role.
         for backend in BACKENDS:
             for kind in ("ordinary", "review"):
                 applied = c.execute("SELECT " + group_control("w", "?") + " FROM (SELECT ? AS backend,? AS kind) w",
@@ -928,7 +868,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             raise HubError("CONTINUATION_RESERVED", "A parked worker is reserved for its continuation")
         if worker["thread_id"]:
             binding = json.loads(worker["profile_json"])
-            # The codex_* binding keys are historical names for the worker's own backend.
+            # The codex_* binding keys name the worker's own backend, whichever it is.
             if binding.get("codex_home") != self.config.backend_config(worker["backend"]).home:
                 raise HubError("PROFILE_HOME_CHANGED", "The native session belongs to another runtime home")
         self._run_controls(c, run_id, worker_id)
@@ -976,9 +916,6 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         )
         input_refs = set(task["contract"]["inputs"])
         input_refs.update(self._requirement_artifacts(c, task["contract"]["requirements"]))
-        if continuation_id:
-            continuation = self._get(c, "continuations", continuation_id)
-            input_refs.update(self._requirement_artifacts(c, json.loads(continuation["predicate_json"]).get("requirements", [])))
         if frozen_inputs is not None:
             input_refs = set(frozen_inputs)
         c.execute("UPDATE attempts SET input_refs_json=? WHERE id=?", (canonical(sorted(input_refs)), aid))
@@ -1008,13 +945,18 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             if self._get(c, "artifacts", ref)["status"] == "withdrawn":
                 raise HubError("INPUTS_CHANGED", "An original interruption input was withdrawn")
         def bound(req):
-            return bool(refs.intersection(self._requirement_artifacts(c, [req])))
+            if refs.intersection(self._results_meeting(c, req)):
+                return True
+            # Met at the claim by the named task's completion: the attempt bound the results that
+            # completion cites, which are none when it cites the Library alone.
+            cited = self._requirement_completion(c, req)
+            return cited is not None and refs.issuperset(cited["artifact_ids"])
         if not all(bound(req) for req in task["contract"]["requirements"]):
             raise HubError("PREREQUISITES_MISSING", "Original requirement evidence no longer holds")
         if attempt["continuation_id"]:
             prior = self._get(c, "continuations", attempt["continuation_id"])
             predicate = json.loads(prior["predicate_json"])
-            if not self._satisfied(c, predicate, waiter=prior["preferred_worker"], frozen_refs=refs):
+            if not self._satisfied(c, predicate, waiter=prior["preferred_worker"]):
                 raise HubError("PREREQUISITES_MISSING", "Original wait evidence no longer holds")
         return sorted(refs)
 
@@ -1286,7 +1228,12 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                     c, prepared_snapshots, lambda c: self._with_prepared_record(c, prepared_record, mutate)))
             result = None
             try:
-                result = await self.db.call(apply, write=True, label="command:" + command.name)
+                if command.name == "usage.record" and command.key.startswith("runtime:") and native_call is None:
+                    # One activation sends one at a time, so its samples stay in order; those of
+                    # the workers that sent meanwhile are recorded with it, each as if alone.
+                    result = await self._usage_writes.call(apply)
+                else:
+                    result = await self.db.call(apply, write=True, label="command:" + command.name)
             finally:
                 await self.discard_prepared_sources(prepared_snapshots)
                 await self.discard_private_record(prepared_record, result)
@@ -1333,7 +1280,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                     raise HubError("MESSAGE_ONLY_AUTHORITY", "In a message-only turn only the task's original "
                                    "publishers may revise it; its executors revise it in their own task turn", 403)
             elif attempt["execution_mode"] == "message_only" and not (
-                    name.startswith(("message.", "literature.", "request.")) or name in {"dag.update", "talk.send", "talk.inbox", "talk.history", "talk.list", "talk.ack", "integrator.retry", "context.ack", "record.private", "task.publish", "worker.resume_work", "task.resume_work"}):
+                    name.startswith(("message.", "literature.", "request.")) or name in {"dag.update", "talk.send", "talk.ack", "integrator.retry", "context.ack", "record.private", "task.publish", "worker.resume_work", "task.resume_work"}):
                 raise HubError("MESSAGE_ONLY_AUTHORITY", "This one-off communication turn has no task execution or peer-send authority", 403)
         if name.startswith("integrator."):
             return self._integrator_command(c, name, p, actor)
@@ -1386,7 +1333,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             raise HubError("UNKNOWN_COMMAND", "Unknown repository operation", 422)
         return result
 
-    @CORE.handles("artifact.stage", "record.private", "review.accept", "review.reject", "task.subscribe")
+    @CORE.handles("artifact.stage", "record.private", "review.accept", "review.reject")
     def _on_collaboration(self, c, name, p, actor):
         return self._collaboration_command(c, name, p, actor)
 
@@ -1584,7 +1531,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         c.execute("INSERT INTO workers(id,worker_number,reviewer_number,kind,created_at,backend,work_intention,"
                   "rotation_mode) VALUES(?,?,?,?,?,?,'idle',?)",
                   (wid, number, reviewer_number, kind, self.clock(), backend,
-                   self.config.assignment.rotation(kind, number)))
+                   self._new_worker_rotation(c, kind, number)))
         if kept is not None:
             c.execute("UPDATE kept_worker_numbers SET worker_id=? WHERE worker_number=?", (wid, kept))
         return self._get(c, "workers", wid)
@@ -1608,7 +1555,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         self._event(c, "runtime.backend_selected", "runtime", {"new_worker_backend": backend})
         return self._backend_status(c)
 
-    @CORE.handles("runtime.set_role_model", "runtime.set_concurrency", "worker.select_backend")
+    @CORE.handles("runtime.set_role_model", "runtime.set_concurrency", "worker.select_backend",
+                  "worker.select_model")
     def _on_session_settings(self, c, name, p, actor):
         # Each applies to conversations that begin from now on; running ones keep theirs.
         return self._session_settings_command(c, name, p, actor)
@@ -1625,13 +1573,19 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         # Codex sessions, new or continued, use the profile from their next activation.
         return self._codex_profile_command(c, name, p, actor)
 
-    @CORE.handles("runtime.set_rotation_mode", "runtime.set_rotation_idle", "worker.set_rotation_mode")
+    @CORE.handles("runtime.set_rotation_mode", "runtime.set_rotation_idle", "runtime.set_rotation_context",
+                  "runtime.set_new_worker_rotation", "worker.set_rotation_mode")
     def _on_rotation_mode(self, c, name, p, actor):
         return self._rotation_command(c, name, p, actor)
 
     @CORE.handles("runtime.set_integrator_batch")
     def _on_integrator_batch(self, c, name, p, actor):
         return self._batch_rule_command(c, name, p, actor)
+
+    @CORE.handles("runtime.set_usage_recording")
+    def _on_usage_recording(self, c, name, p, actor):
+        # Holds from each agent's next sample, once an activation has begun after the change.
+        return self._usage_recording_command(c, name, p, actor)
 
     @CORE.handles("runtime.set_answer_deadline")
     def _on_runtime_set_answer_deadline(self, c, name, p, actor):
@@ -1685,8 +1639,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         if (not isinstance(model, str) or not model.strip() or len(model) > 200
                 or any(ch.isspace() for ch in model)):
             raise HubError("INVALID_INPUT", "Expected a model name", 422)
-        if effort not in get_args(Effort):
-            raise HubError("INVALID_INPUT", "Expected effort low, medium, high, xhigh or max", 422)
+        if effort not in get_args(CodexEffort):
+            raise HubError("INVALID_INPUT", "Expected effort low, medium, high, xhigh, max or ultra", 422)
         c.execute("INSERT INTO decision_preferences(id,model,effort,updated_at) VALUES(1,?,?,?) "
                   "ON CONFLICT(id) DO UPDATE SET model=excluded.model,effort=excluded.effort,"
                   "updated_at=excluded.updated_at", (model, effort, self.clock()))
@@ -1721,8 +1675,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         if actor.role == Role.WORKER:
             self._active(c, actor)
         raw_contract = dict(p["contract"])
-        if (self.config.collaboration_mode == "collaborative" and self.config.domain == "general"
-                and "acceptance_policy" not in raw_contract):
+        if self.config.domain == "general" and "acceptance_policy" not in raw_contract:
             raw_contract["acceptance_policy"] = "general.peer@1"
         raw_contract = bind_contract(self, c, raw_contract)
         contract = TaskContract.model_validate(raw_contract)
@@ -1802,11 +1755,11 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         self._check_subscriptions(c, task, a["worker_id"], predicate.subscriptions)
         self._check_questions(c, a["worker_id"], predicate.answers)
         self._check_publications(c, task, predicate.publications)
+        self._check_completion_wait(c, task, a["worker_id"], predicate.completion_declaration_id)
         return self._record_wait(c, a, task, checkpoint.model_dump(), predicate.model_dump())
 
     def _record_wait(self, c, a, task, checkpoint: dict, predicate: dict) -> dict:
-        """Record attempt `a`'s wait on `predicate`, already checked (stored waits recorded before
-        2026-11-07 may name requirements, or nothing)."""
+        """Record attempt `a`'s wait on `predicate`, already checked."""
         cid = uid()
         state = "eligible" if self._satisfied(c, predicate, waiter=a["worker_id"]) else "waiting"
         # The new wait states the whole wake condition: it replaces the worker's earlier ones here.
@@ -1847,8 +1800,103 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 raise HubError("PUBLICATION_SETTLED", outcome[1] + " Its wait would end at once.", 409)
 
     @staticmethod
+    def _check_completion_wait(c, task, worker_id, declaration_id):
+        """The awaited declaration is this task's and still pending, and its declarer waits only for
+        a pending feedback: a wait that _satisfied would meet at once resumes the worker at once,
+        turn after turn."""
+        if not declaration_id:
+            return
+        declaration = c.execute("SELECT task_id,state,feedback_state,declarer_id FROM task_completion_declarations "
+                                "WHERE id=?", (declaration_id,)).fetchone()
+        if declaration is None or declaration["task_id"] != task["id"]:
+            raise HubError("COMPLETION_NOT_OWN", f"{declaration_id} is not a completion declaration of this task. "
+                           "Wait only on your own task's declaration.", 422)
+        if declaration["state"] != "pending":
+            raise HubError("COMPLETION_SETTLED", f"Completion declaration {declaration_id} is already decided "
+                           f"({declaration['state']}): read its decision with inspect. Its wait would end at once.", 409)
+        if declaration["declarer_id"] == worker_id and declaration["feedback_state"] != "pending":
+            raise HubError("COMPLETION_DECIDE", f"No feedback is pending on your completion declaration "
+                           f"{declaration_id} (feedback {declaration['feedback_state']}), and nobody else decides it: "
+                           "decide it now with completion_finalize (close, or continue), with a reason. Its wait "
+                           "would end at once.", 409)
+
+    # A question whose asker waits on its answer is delivered again to the worker asked when the
+    # turn that read it ended without an answer: this many times at most, and this long after
+    # that turn, or after the last such delivery, at the earliest.
+    QUESTION_OFFERS = 2
+    QUESTION_OFFER_MS = 10 * 60_000
+
+    @staticmethod
     def _answered(c, question_id) -> bool:
-        return c.execute("SELECT 1 FROM peer_message_kinds WHERE answers=? LIMIT 1", (question_id,)).fetchone() is not None
+        """The question has an answer, or was closed without one (_offer_unanswered_questions)."""
+        return c.execute(
+            "SELECT 1 FROM peer_message_kinds WHERE answers=? UNION ALL SELECT 1 FROM peer_question_offers "
+            "WHERE question_id=? AND closed_at IS NOT NULL LIMIT 1", (question_id, question_id)).fetchone() is not None
+
+    def _offer_unanswered_questions(self, c) -> int:
+        """Deliver again, or close, the questions that a worker waits on and that the worker asked
+        read without answering. Returns how many it acted on.
+
+        A question wakes the worker asked once, when it is delivered. If the turn that reads it ends
+        without an answer, nothing wakes that worker again, and the asker's wait has no end but the
+        answer deadline.
+
+        Such a question becomes unread again and wakes the worker asked: QUESTION_OFFERS times
+        at most, each QUESTION_OFFER_MS after the last turn of that worker ended (or after the
+        last such delivery). After that, or when the worker asked has retired, the question is
+        closed: the waits on it end as waits on an answered question do, and their tasks are
+        told that no answer came."""
+        now, acted = self.clock(), 0
+        questions = [row[0] for row in c.execute(
+            "SELECT DISTINCT a.value FROM continuations k, json_each(k.predicate_json,'$.answers') a "
+            "WHERE k.state='waiting'").fetchall()]
+        for question_id in questions:
+            if not isinstance(question_id, str) or self._answered(c, question_id):
+                continue
+            message = c.execute(
+                "SELECT m.recipient_id,m.acknowledged_at FROM peer_messages m JOIN peer_message_kinds k "
+                "ON k.message_id=m.id AND k.kind='question' WHERE m.id=?", (question_id,)).fetchone()
+            if message is None or message["acknowledged_at"] is None:
+                continue  # Not read yet: its first delivery, or one made again, is still to come.
+            worker = self._get(c, "workers", message["recipient_id"])
+            if worker["active_attempt"] is not None:
+                continue  # At work: it may answer in this turn.
+            offer = c.execute("SELECT offers,offered_at FROM peer_question_offers WHERE question_id=?",
+                              (question_id,)).fetchone()
+            offers = offer["offers"] if offer else 0
+            gone = worker["work_intention"] == "retired"
+            if not gone:
+                ended = c.execute("SELECT max(ended_at) FROM attempts WHERE worker_id=?", (worker["id"],)).fetchone()[0]
+                if ended is None or ended < message["acknowledged_at"]:
+                    continue  # No turn of its has ended since it read the question.
+                if now < max(ended, offer["offered_at"] if offer else 0) + self.QUESTION_OFFER_MS:
+                    continue
+            acted += 1
+            if not gone and offers < self.QUESTION_OFFERS:
+                c.execute("UPDATE peer_messages SET acknowledged_offset=0,acknowledged_at=NULL WHERE id=?", (question_id,))
+                c.execute("INSERT INTO peer_question_offers(question_id,offers,offered_at) VALUES(?,1,?) "
+                          "ON CONFLICT(question_id) DO UPDATE SET offers=offers+1,offered_at=excluded.offered_at",
+                          (question_id, now))
+                self._wake_for_message(c, worker["id"], question_id)
+                self._event(c, "talk.question_offered_again", question_id, {"offers": offers + 1},
+                            worker_id=worker["id"])
+                continue
+            c.execute("INSERT INTO peer_question_offers(question_id,offers,offered_at,closed_at) VALUES(?,?,?,?) "
+                      "ON CONFLICT(question_id) DO UPDATE SET closed_at=excluded.closed_at",
+                      (question_id, offers, now, now))
+            self._event(c, "talk.question_closed", question_id, {"offers": offers, "recipient_retired": gone},
+                        worker_id=worker["id"])
+            told = (f"Question {question_id} has no answer: the worker asked "
+                    + ("has retired" if gone else f"read it {offers + 1} times without answering")
+                    + ". Go on without it, or ask another worker.")
+            for row in c.execute(
+                    "SELECT DISTINCT k.* FROM continuations k, json_each(k.predicate_json,'$.answers') a "
+                    "WHERE k.state='waiting' AND a.value=?", (question_id,)).fetchall():
+                if self._satisfied(c, json.loads(row["predicate_json"]), waiter=row["preferred_worker"]):
+                    c.execute("UPDATE continuations SET state='reconsider',wake_reason='question_unanswered' WHERE id=?",
+                              (row["id"],))
+                self._notify(c, row["task_id"], question_id, told)
+        return acted
 
     def _wake_answered(self, c, question_id):
         """The question `question_id` has an answer: the waits on it that now hold end, as _wake ends
@@ -1860,8 +1908,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 self._end_wait(c, row, predicate)
 
     async def end_overdue_waits(self) -> int:
-        """Waits for an answer still unanswered at their deadline end, and their workers reconsider.
-        The driver asks on every pass; this reads the database at most once a minute."""
+        """Waits for an answer still unanswered at their deadline end, and their workers reconsider;
+        a question read without an answer is delivered again or closed (_offer_unanswered_questions).
+        The driver asks on every pass; this reads the database at most once a minute. Returns the
+        waits ended at their deadline."""
         if time.monotonic() < self._overdue_check_at:
             return 0
         self._overdue_check_at = time.monotonic() + 60
@@ -1872,6 +1922,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             for row in rows:
                 c.execute("UPDATE continuations SET state='reconsider',wake_reason='answer_deadline' WHERE id=?", (row["id"],))
                 self._notify(c, row["task_id"], row["id"], "answer_deadline")
+            self._offer_unanswered_questions(c)
             return len(rows)
         return await self.db.call(end, write=True)
 
@@ -2092,10 +2143,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
     @CORE.handles("artifact.record_replacement")
     def _on_artifact_record_replacement(self, c, name, p, actor):
         """The operator records that an accepted artifact replaces a rejected or withdrawn one of
-        the same content: a requirement naming the original is then met by the replacement. In the
-        Linux pilot a statement rejected for one Markdown remark was resubmitted with the same Lean
-        without naming the one it replaced; the task that had required the first could never be
-        completed, since its original requirements must stay satisfied."""
+        the same content: a requirement naming the original is then met by the replacement."""
         self._role(actor, Role.OPERATOR)
         original, replacement = self._get(c, "artifacts", p.get("original_id")), self._get(c, "artifacts", p.get("replacement_id"))
         reason = p.get("reason")
@@ -2318,29 +2366,48 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         worker = self._get(c, "workers", p["worker_id"])
         if not worker["run_id"]:
             raise HubError("NO_RUN", "Worker is not associated with a run")
-        sample = p["sample"]
-        if isinstance(sample, dict) and "tokenUsage" in sample:
-            sample = sample["tokenUsage"]
-        total_sample = sample.get("total", sample)
-        total = total_sample.get("totalTokens")
-        if type(total) is not int or total < 0:
-            raise HubError("INVALID_USAGE", "A nonnegative cumulative totalTokens is required", 422)
         epoch = p.get("epoch", worker["usage_epoch"])
         if epoch != worker["usage_epoch"]:
             raise HubError("STALE_USAGE", "Usage belongs to an old thread binding")
-        prior = c.execute("SELECT total,sample_json FROM usage_samples WHERE worker_id=? AND epoch=?",
+        # Each sample is recorded in order, as if it came alone: the charges, a regression's hold,
+        # and each live turn's request count and first and largest requests are those of one job per
+        # sample.
+        results = [self._record_usage_sample(c, worker, sample, epoch) for sample in usage_samples(p)]
+        result = dict(results[-1])
+        if len(results) > 1:
+            result.update(samples=len(results), uncertain=any(item["uncertain"] for item in results),
+                          charged_tokens=sum(item["charged_tokens"] for item in results))
+        return result
+
+    def _record_usage_sample(self, c, worker, sample, epoch):
+        if isinstance(sample, dict) and "tokenUsage" in sample:
+            sample = sample["tokenUsage"]
+        if not isinstance(sample, dict):
+            raise HubError("INVALID_USAGE", "A usage sample is an object", 422)
+        total_sample = sample.get("total", sample)
+        total = total_sample.get("totalTokens") if isinstance(total_sample, dict) else None
+        if type(total) is not int or total < 0:
+            raise HubError("INVALID_USAGE", "A nonnegative cumulative totalTokens is required", 422)
+        prior = c.execute("SELECT total,sample_json,created_at FROM usage_samples WHERE worker_id=? AND epoch=?",
                           (worker["id"], epoch)).fetchone()
         previous = prior["total"] if prior else None
         if previous is not None and total < previous:
             self._hold_worker_usage(c, worker["id"], "Native cumulative usage regressed")
             return {"uncertain": True, "charged_tokens": 0, "observed_total": total, "previous_total": previous}
         delta = total - (previous or 0)
+        before = json.loads(prior["sample_json"]) if prior else None
+        if delta and self._usage_gap(c, worker, epoch, prior):
+            # Recording was off meanwhile: of what the conversation's total grew by, only the
+            # request this sample reports is known to be this turn's, and only it is charged.
+            last = sample.get("lastTokenUsage")
+            own = last.get("totalTokens") if isinstance(last, dict) else None
+            delta, before = min(delta, own) if type(own) is int and own >= 0 else 0, {}
         c.execute("INSERT INTO usage_samples VALUES(?,?,?,?,?) ON CONFLICT(worker_id,epoch) DO UPDATE SET "
                   "total=excluded.total,sample_json=excluded.sample_json,created_at=excluded.created_at "
               "WHERE usage_samples.total<>excluded.total OR usage_samples.sample_json<>excluded.sample_json",
                   (worker["id"], epoch, total, canonical(sample), self.clock()))
         self._charge_backend(c, worker["run_id"], worker["backend"], delta)
-        self._record_turn_usage(c, worker["id"], sample, json.loads(prior["sample_json"]) if prior else None)
+        self._record_turn_usage(c, worker["id"], sample, before)
         run = self._get(c, "runs", worker["run_id"])
         return {"uncertain": False, "charged_tokens": delta, "total_tokens": run["tokens_used"],
                 "backend": worker["backend"], "backend_tokens": run[worker["backend"] + "_tokens_used"]}
@@ -2525,16 +2592,12 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             self._notify(c, row["task_id"], task_id, reason)
 
     def _reconsider_artifact_waits(self, c, artifact_id, reason):
-        """Whoever waits on a candidate that can no longer be accepted reconsiders its wait (one
-        naming an earlier version it corrects as well), and a validation of it that waits for
-        an operator ends."""
+        """Whoever waits on the validation of a candidate that can no longer be accepted
+        reconsiders its wait, and a validation of it that waits for an operator ends."""
         self._end_held_validation(c, artifact_id, reason)
         self._wake_publication_waits(c, artifact_id)  # Told the candidate's outcome, not only `reason`.
-        versions = self._versions_named_by(c, artifact_id)
         for row in c.execute("SELECT * FROM continuations WHERE state IN ('waiting','eligible')").fetchall():
-            predicate = json.loads(row["predicate_json"])
-            named = {item.get("artifact_id") for item in predicate.get("requirements", [])}
-            if named & versions or artifact_id in predicate.get("validations", []):
+            if artifact_id in json.loads(row["predicate_json"]).get("validations", []):
                 c.execute("UPDATE continuations SET state='reconsider',wake_reason=? WHERE id=?", (reason, row["id"]))
                 self._notify(c, row["task_id"], artifact_id, reason)
 
@@ -2562,10 +2625,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 self._reconsider_artifact_waits(c, current, reason)
             if artifact["task_id"]:
                 self._notify(c, artifact["task_id"], current, reason)
-            # Only the rows whose text names the artifact or its task are read: reading every
-            # artifact and every open task in full for each withdrawn artifact held the
-            # coordination database for 40-47 s in the Linux pilot. A task's ledger contract
-            # is the one its files hold (both are bound by its contract hash).
+            # Only the rows whose text names the artifact or its task are read. A task's ledger
+            # contract is the one its files hold (both are bound by its contract hash).
             for row in c.execute("SELECT id FROM artifacts WHERE status<>'withdrawn' AND instr(input_refs_json,?)>0",
                                  (current,)).fetchall():
                 if current in self._artifact_dependency_refs(c, row["id"]):
@@ -2597,7 +2658,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 self._recompute_task(c, artifact["task_id"])
         for task_id in sorted(affected_tasks):
             self._queue_dependency_reconsideration(c, task_id, artifact_id)
-        self._invalidate_completed_evidence(c, newly_withdrawn, reason, artifact_id)
+        self._invalidate_completed_evidence(c, newly_withdrawn, reason, artifact_id, told=frozenset(affected_tasks))
         return withdrawn
 
 
@@ -2617,9 +2678,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         return await self._native_view(lambda c: self._task(c, task_id, revision))
 
     async def task_kind(self, task_id: str) -> str:
-        """The kind of a task's current contract, on a read connection. Each tool call needs it
-        for its capability; reading the task in full took the coordination thread about 50 ms
-        a call in the pilot, more than once a second."""
+        """The kind of a task's current contract, on a read connection. Each tool call needs it for
+        its capability."""
         def read(c):
             row = c.execute("SELECT json_extract(v.contract_json,'$.kind') FROM tasks t JOIN task_revisions v "
                             "ON v.task_id=t.id AND v.revision=t.current_revision WHERE t.id=?", (task_id,)).fetchone()
@@ -2696,12 +2756,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         return row["new_worker_backend"] if row else self.config.new_worker_backend
 
     def _creation_backend(self, c, kind: str = "ordinary", number: int | None = None) -> str:
-        """The backend a new agent of this kind gets. A new worker: the operator's choice, else
-        the assignment plan's, else the project's. Every other agent (a reviewer, the Integrator,
-        a decision helper) runs on Codex, whatever backend workers take. Until 2026-11-08 a
-        reviewer and the Integrator followed the project's new_worker_backend: a project whose
-        workers were on Claude made Claude reviewers, which no model is chosen for. Without a
-        number, that of the next ordinary worker."""
+        """The backend a new agent of this kind gets. A new worker: the operator's choice, else the
+        assignment plan's, else the project's. Every other agent (a reviewer, the Integrator, a
+        decision helper) runs on Codex, whatever backend workers take. Without a number, that of the
+        next ordinary worker."""
         if kind != "ordinary":
             return "codex"
         if self._operator_worker_backend(c):
@@ -2740,6 +2798,9 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 "new_worker_source": "operator" if self._operator_worker_backend(c)
                 else "plan" if self.config.assignment.worker_backends else "config",
                 "role_models": self._role_models(c),
+                # What a Claude choice is made from; Codex's models come from /v1/setup/models.
+                "claude_models": [{"id": model, "name": name} for model, name in CLAUDE_MODELS],
+                "claude_efforts": list(CLAUDE_EFFORTS),
                 "assignment": self.config.assignment.model_dump(mode="json"),
                 "next_worker": {"number": (number := self._free_number(c)),
                                 "backend": self._creation_backend(c, "ordinary", number)},
@@ -2757,6 +2818,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 "answer_deadline": self._answer_deadline(c),
                 "missing_choices": self._missing_choices(c),
                 "rotation": self._rotation_settings(c),
+                "usage_recording": self._usage_recording(c),
                 "integrator_batch": self._batch_rule(c)}
 
     def _decision_preferences(self, c) -> dict:
@@ -2912,8 +2974,16 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             "SELECT id FROM runs WHERE resume_on_start=1 AND state IN ('running','paused') ORDER BY created_at,id")])
 
     async def list_tasks(self) -> list[dict]:
-        return await self.db.call(lambda c: [
-            self._task(c, row["id"]) for row in c.execute("SELECT id FROM tasks ORDER BY created_at,id")])
+        """Every task in full, files included, read on the read connections TASKS_PER_READ at a
+        time: on the coordination thread a large list would keep every write waiting, and as one
+        read it would keep one read connection, and whatever is queued on it, for as long. The
+        tasks are those there were when it began, each as it is when its part is read."""
+        ids = await self.db.read(lambda c: [row["id"] for row in c.execute("SELECT id FROM tasks ORDER BY created_at,id")])
+        tasks: list[dict] = []
+        for start in range(0, len(ids), TASKS_PER_READ):
+            part = ids[start:start + TASKS_PER_READ]
+            tasks.extend(await self._native_view(lambda c, part=part: [self._task(c, task_id) for task_id in part]))
+        return tasks
 
     async def task_page(self, *, view="all", query="", offset=0, limit=25, kind="both", sort="newest", until=None):
         from .task_browser import task_page
@@ -2941,8 +3011,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         return await task_relations(self, task_id)
 
     async def list_workers(self, *, retired: bool = True) -> list[dict]:
-        """Every worker with its controls; without `retired`, only those not retired (the
-        dashboard's poll: in the Linux pilot 3,424 of 4,109 workers were retired)."""
+        """Every worker with its controls; without `retired`, only those not retired."""
         return await self.db.read(lambda c: [
             worker_identity(dict(row))
             for row in c.execute("SELECT w.*,s.reason AS runtime_stop_reason,a.created_at AS active_since,"
@@ -2951,9 +3020,15 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                                  "CASE WHEN " + control_applies("wc", WORKER_GROUP) + " THEN wc.control END AS run_control,"
                                  "CASE WHEN wc.control='paused' AND " + control_applies("wc", WORKER_GROUP)
                                  + " THEN wc.after_turn=1 ELSE 0 END AS run_control_after_turn,"
-                                 + group_control("w", CURRENT_RUN) + " AS group_control,br.backend AS requested_backend "
+                                 + group_control("w", CURRENT_RUN) + " AS group_control,br.backend AS requested_backend,"
+                                 # Its own model and effort for its next conversations on its backend,
+                                 # else those it kept from before a role's change (session_settings).
+                                 "mc.model AS own_model,mc.effort AS own_effort,"
+                                 "km.model AS kept_model,km.effort AS kept_effort "
                                  "FROM workers w LEFT JOIN attempt_stop_requests s ON s.attempt_id=w.active_attempt "
                                  "LEFT JOIN worker_backend_requests br ON br.worker_id=w.id "
+                                 "LEFT JOIN worker_model_choices mc ON mc.worker_id=w.id AND mc.backend=w.backend "
+                                 "LEFT JOIN worker_kept_models km ON km.worker_id=w.id AND km.backend=w.backend "
                                  "LEFT JOIN attempts a ON a.id=w.active_attempt "
                                  "LEFT JOIN worker_controls wc ON wc.worker_id=w.id LEFT JOIN runs r ON r.id=wc.run_id "
                                  + ("" if retired else "WHERE w.state<>'retired' ") +
@@ -3074,17 +3149,15 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 artifact = self._get(c, "artifacts", ref)
                 input_refs.append({key: artifact[key] for key in
                                    ("id", "kind", "status", "task_id", "task_revision")})
-            requirements = [
-                {**req, "satisfied": self._requirement(c, req), "artifact_ids": self._requirement_artifacts(c, [req])}
-                for req in contract["requirements"]]
-            if attempt["continuation_id"]:
-                continuation = self._get(c, "continuations", attempt["continuation_id"])
-                predicate = json.loads(continuation["predicate_json"])
-                resume_requirements = [
-                    {**req, "satisfied": self._requirement(c, req), "artifact_ids": self._requirement_artifacts(c, [req])}
-                    for req in predicate.get("requirements", [])]
-            else:
-                resume_requirements = []
+            requirements = []
+            for req in contract["requirements"]:
+                results = self._results_meeting(c, req)
+                completion = None if results else self._requirement_completion(c, req)
+                item = {**req, "satisfied": bool(results) or completion is not None,
+                        "artifact_ids": results or (completion["artifact_ids"] if completion else [])}
+                if completion is not None:
+                    item["completion"] = completion  # Met by the named task's completion: what it cites.
+                requirements.append(item)
             packet = {
                 "packet_id": uid(), "worker_id": worker_id, "context_epoch": worker["context_epoch"],
                 "worker_number": worker["worker_number"], "display_name": worker["display_name"],
@@ -3098,7 +3171,6 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                          "contract_material_path": contract_file},
                 "attempt": {"id": attempt["id"], "fencing_token": attempt["fencing_token"], "snapshot": attempt["snapshot"]},
                 "checkpoint": checkpoint, "inputs": input_refs, "requirements": requirements,
-                "resume_requirements": resume_requirements,
                 "execution": {"active_workers": c.execute("SELECT count(*) FROM workers WHERE state IN ('preparing','running','draining','recovery_required')").fetchone()[0]},
                 "usage": {"turns_used": run["turns_used"], "tokens_used": run["tokens_used"]},
                 "updates": [], "after_sequence": baseline, "through_sequence": baseline,
@@ -3114,26 +3186,24 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                     packet["task"][field + "_material_sha256"] = blob(value)
                     packet["task"][field + "_material_path"] = material_file(value)["material_path"]
             collaboration = worker_collaboration(task["collaboration"])
-            if collaboration["mode"] == "collaborative":
-                compact = {key: value for key, value in collaboration.items() if key not in {"members", "publishers"}}
-                for field in ("members", "publishers"):
-                    values = collaboration[field]
-                    compact[field] = values[:16]
-                    compact[field + "_count"] = len(values)
-                    if len(values) > 16:
-                        compact[field + "_material_sha256"] = blob(values)
-                        compact[field + "_material_path"] = material_file(values)["material_path"]
-                if len(canonical(compact).encode("utf-8")) <= min(4096, limits.packet_bytes // 3):
-                    packet["task"]["collaboration"] = compact
-                else:
-                    blob(collaboration)
-                    packet["task"]["collaboration"] = {
-                        "mode": "collaborative", "host_task_id": collaboration.get("host_task_id"),
-                        **material_file(collaboration)}
-            dependencies = {req["task_id"] for req in contract["requirements"] + resume_requirements if req.get("task_id")}
+            compact = {key: value for key, value in collaboration.items() if key not in {"members", "publishers"}}
+            for field in ("members", "publishers"):
+                values = collaboration[field]
+                compact[field] = values[:16]
+                compact[field + "_count"] = len(values)
+                if len(values) > 16:
+                    compact[field + "_material_sha256"] = blob(values)
+                    compact[field + "_material_path"] = material_file(values)["material_path"]
+            if len(canonical(compact).encode("utf-8")) <= min(4096, limits.packet_bytes // 3):
+                packet["task"]["collaboration"] = compact
+            else:
+                blob(collaboration)
+                packet["task"]["collaboration"] = {
+                    "host_task_id": collaboration.get("host_task_id"), **material_file(collaboration)}
+            dependencies = {req["task_id"] for req in contract["requirements"] if req.get("task_id")}
             task_ids_set = {task["id"], *dependencies}
             artifact_ids_set = set(contract["inputs"]) | set(json.loads(attempt["input_refs_json"])) | {
-                req["artifact_id"] for req in contract["requirements"] + resume_requirements if req.get("artifact_id")}
+                req["artifact_id"] for req in contract["requirements"] if req.get("artifact_id")}
             subscriptions = []
             for subscribed in c.execute(
                 "SELECT t.id,t.current_revision,t.state,s.task_revision,s.reason,r.contract_json FROM task_subscriptions s "
@@ -3170,6 +3240,14 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             rows = c.execute(
                 "SELECT * FROM events WHERE sequence>? AND " + conditions + " ORDER BY sequence", args)
             blocked_by_size = False
+            # The serialized sizes of the update list and of the whole packet are kept as updates
+            # are added: serializing both again after each of up to WORKER_UPDATE_LIMIT updates
+            # would make assembling a packet quadratic. canonical() writes no whitespace, so sizes
+            # add exactly: the packet is its size without the list and the cursor, plus both.
+            def size(value) -> int:
+                return len(canonical(value).encode("utf-8"))
+            packet_rest = size(packet) - size(packet["updates"]) - size(packet["through_sequence"])
+            updates_size = size(packet["updates"])
             for row in rows:
                 payload = json.loads(row["payload_json"])
                 if routine_for_recipient(row["kind"], payload, row["worker_id"], worker_id):
@@ -3187,17 +3265,20 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                     retained = item["payload"]["report_material_sha256"]
                     writes.append(("retained", retained))
                     item["payload"]["report_material_path"] = MaterialFiles.path_for(retained)
-                if len(canonical(item).encode("utf-8")) > limits.delta_bytes // 2:
+                item_size = size(item)
+                if item_size > limits.delta_bytes // 2:
                     blob(item["payload"])
                     item["payload"] = material_file(item["payload"])
-                packet["updates"].append(item)
-                if (len(canonical(packet["updates"]).encode("utf-8")) > limits.delta_bytes
-                        or len(canonical(packet).encode("utf-8")) > limits.packet_bytes - 128):
-                    packet["updates"].pop()
+                    item_size = size(item)
+                grown = updates_size + item_size + (1 if packet["updates"] else 0)  # A comma after the first.
+                if (grown > limits.delta_bytes
+                        or packet_rest + grown + size(packet["through_sequence"]) > limits.packet_bytes - 128):
                     blocked_by_size = True
                     packet["has_more_updates"] = True
                     packet["requires_sync"] = True
                     break
+                packet["updates"].append(item)
+                updates_size = grown
                 packet["through_sequence"] = row["sequence"]
             if len(canonical(packet).encode("utf-8")) > limits.packet_bytes:
                 raise HubError("CONTEXT_TOO_LARGE", "Mandatory context exceeds packet_bytes; revise the task or packet size", 413)

@@ -5,6 +5,14 @@ its introduction, submitted source files, references marked `required: true` and
 the domain review guidance. Drafts and planning graphs are not accepted evidence.
 Authors and coauthors cannot review their own work through another identity.
 
+A candidate is one unit of its task and need not complete it: judge what its introduction
+and files claim. A correct prerequisite on the task's route is acceptable though the target
+is not in it; completion is decided elsewhere. Judge by the contract's results (objective,
+constraints, acceptance conditions): text that describes a route, lists what a route would
+use, or arranges the work is no condition by itself, so a correct proof of the stated target
+by another route meets it. Check an author's note on a procedural clause; reject only if a
+result suffers (`review-operations.md`, What a candidate owes).
+
 Machine validation accepted these exact bytes before your review began
 (`review.validation` names its checks; your domain guide says more). Do not rebuild
 to verify that again: check what no machine can, that the content means what its

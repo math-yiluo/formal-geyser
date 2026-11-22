@@ -14,7 +14,7 @@ from pathlib import Path
 from time import monotonic
 from typing import Any
 
-from .bootstrap_pins import LEAN_VERSION, pinned_versions
+from .bootstrap_pins import baseline_for
 from .coordination.errors import HubError
 from .coordination.json_io import read_json
 from .coordination.storage import canonical
@@ -115,11 +115,15 @@ def require_ready(hub: Any, c: Any) -> dict[str, Any] | None:
             raise ValueError("the initialization record has an unsupported format")
         if record.get("state") != "ready":
             raise ValueError("preparation has not completed successfully")
-        if record.get("pins") != pinned_versions():
-            raise ValueError("the initialization pins differ from the supported Lean/Mathlib baseline")
+        try:
+            baseline = baseline_for(record.get("pins"))
+        except ValueError as error:
+            raise ValueError("the initialization pins are not a supported Lean/Mathlib baseline") from error
         cache = record.get("cache")
         if not isinstance(cache, dict):
             raise ValueError("the ready record has no prepared cache receipt")
+        if cache.get("pins") != record["pins"]:
+            raise ValueError("the prepared cache belongs to another Lean/Mathlib baseline")
         identity = _prepared_identity(record, cache)
         if not _fresh(hub, "cache", identity):
             _owned_cache(hub, cache)
@@ -146,11 +150,11 @@ def require_ready(hub: Any, c: Any) -> dict[str, Any] | None:
                 raise ValueError("the approved environment uses another Lean executable")
             if _executable_digest(hub, executable) != environment.lean_executable_sha256:
                 raise ValueError("the approved Lean executable changed after registration")
-            if not re.search(r"\b" + re.escape(LEAN_VERSION) + r"\b", environment.lean_version):
+            if not re.search(r"\b" + re.escape(baseline.lean_version) + r"\b", environment.lean_version):
                 raise ValueError("the approved environment uses another Lean version")
             if [Path(root.path).resolve() for root in environment.library_roots] != [
                     _absolute(root, "library_root") for root in cache["library_roots"]]:
-                raise ValueError("the approved environment uses different Mathlib library roots")
+                raise ValueError("the approved environment uses different prebuilt library roots")
             _checked(hub, "environment", environment_identity)
         if (not isinstance(record.get("initial_snapshot"), str)
                 or not re.fullmatch(r"[0-9a-f]{64}", record["initial_snapshot"])
@@ -178,11 +182,19 @@ def resource_roots(prepared: dict[str, Any] | None) -> dict[str, str]:
 
 def native_environment(prepared: dict[str, Any]) -> dict[str, Any]:
     cache = prepared["cache"]
-    return {"environment_artifact": prepared["environment_artifact"], "pins": prepared["pins"],
-            "source_roots": cache["source_roots"],
-            "instruction": ("Compile and check with lean_check and this environment_artifact: Lean runs only in "
-                            "the project's Lean service, never in your shell. Read and search Mathlib's sources "
-                            "under source_roots (also LEAN_SRC_PATH); do not download, copy, or rebuild Mathlib.")}
+    value = {"environment_artifact": prepared["environment_artifact"], "pins": prepared["pins"],
+             "source_roots": cache["source_roots"],
+             "instruction": ("Compile and check with lean_check and this environment_artifact: Lean runs only in "
+                             "the project's Lean service, never in your shell. Read and search Mathlib's sources "
+                             "under source_roots (also LEAN_SRC_PATH); do not download, copy, or rebuild Mathlib.")}
+    packages = cache.get("packages") or []
+    if packages:
+        # The pinned packages are compiled like Mathlib: importable, readable under source_roots.
+        value["packages"] = [{"name": item["name"], "commit": item["commit"], "roots": item["roots"],
+                              "source_root": item["source_root"]} for item in packages]
+        value["instruction"] += (" The modules of the pinned packages (packages) that their roots import are "
+                                 "compiled too and may be imported; no other module of a package is available.")
+    return value
 
 
 def bind_contract(hub: Any, c: Any, contract: dict) -> dict:

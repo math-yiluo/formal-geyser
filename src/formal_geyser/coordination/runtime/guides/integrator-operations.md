@@ -22,7 +22,13 @@
    archives each artifact, and then notifies its task.
 
 `batch_defer(candidate_id, reason)` retains the item outside this batch and keeps
-its independent acceptance/history. Contact the author or reviewer using
+its independent acceptance/history. Two optional fields make it return to the queue
+by itself: `retry_after_fault: true`, for a sound item when a fault of the service
+or the machine stopped the batch (queued again once a batch of mathematics has been
+published, or after six hours), and `retry_after: [candidate IDs]`, for the accepted
+contributions it needs in the Library first (queued again once all are published;
+given up, and its author told, if one of them is rejected, withdrawn or superseded,
+or after a week). `batch_status` shows such a deferral with its `retry`. Contact the author or reviewer using
 `talk_send(recipient_id, text)` and name the artifact ID in the text.
 `batch_retry` returns an item to a future batch only when new information resolves
 its blocker. When no item remains included (defer each one, a withdrawn one too),

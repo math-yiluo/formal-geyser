@@ -116,7 +116,7 @@ async def test_post_terminal_local_work_can_exceed_shutdown_grace(case, monkeypa
     try:
         async with asyncio.timeout(20):
             await case.terminal.wait()
-            await asyncio.sleep(1.3)  # Longer than the old stop_grace_seconds + 1 deadline.
+            await asyncio.sleep(1.3)  # Longer than stop_grace_seconds + 1.
             before = await state(case)
             assert not running.done() and not before["terminals"]
             assert before["intent"]["state"] == "bound"
@@ -261,7 +261,7 @@ async def test_terminal_event_without_successful_harness_return_remains_uncertai
 
 
 async def test_usage_is_recorded_in_order_before_the_turn_finishes(case, monkeypatch):
-    # Recording a sample no longer holds the native notifications (the terminal among them)
+    # Recording a sample does not hold the native notifications (the terminal among them)
     # while the coordination database is slow; the turn still finishes with all of them.
     case.harness.samples = (5, 11, 17)
     case.harness.release_on_terminal = True
@@ -271,7 +271,8 @@ async def test_usage_is_recorded_in_order_before_the_turn_finishes(case, monkeyp
     async def slow(name, payload, **kwargs):
         if name == "usage.record":
             await asyncio.sleep(0.2)
-            commands.append(payload["sample"]["totalTokens"])
+            # Every sample queued meanwhile comes in one record, in order.
+            commands.extend(sample["totalTokens"] for sample in payload["samples"])
         elif name == "turn.finish":
             commands.append(name)
         return await original(name, payload, **kwargs)
@@ -292,7 +293,7 @@ async def test_usage_is_recorded_in_order_before_the_turn_finishes(case, monkeyp
 
 async def test_close_finishes_received_messages_after_the_process_exits():
     # A notification handler that outlasts the stop grace (a usage record waiting for the
-    # database) no longer loses the messages queued behind it, the turn's terminal among them.
+    # database) does not lose the messages queued behind it, the turn's terminal among them.
     entered, release, handled = asyncio.Event(), asyncio.Event(), []
 
     async def callback(method, params):

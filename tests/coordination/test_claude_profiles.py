@@ -4,6 +4,8 @@ at its limit, until the first reset."""
 from __future__ import annotations
 
 import datetime as dt
+import os
+from pathlib import Path
 from uuid import uuid4
 from zoneinfo import ZoneInfo
 
@@ -11,6 +13,8 @@ import pytest
 
 from formal_geyser.coordination.claude_profiles import (
     UNKNOWN_RESET_MS,
+    api_key_file,
+    key_provider,
     parse_limit,
     prepare_profile,
     profile_files,
@@ -24,6 +28,8 @@ from formal_geyser.coordination.models import (
     Actor,
     ClaudeConfig,
     Command,
+    OpenAIGatewayConfig,
+    OpenAIModelConfig,
     ProjectConfig,
     Role,
 )
@@ -273,10 +279,10 @@ async def test_a_claude_usage_limit_is_recorded_for_its_profile_not_held():
     limit = {"code": "claudeUsageLimit", "message": "Claude subscription limit reached; resets at 1800003600"}
     await runner._note_account_hold(limit, subject_id="a", worker_id="w", harness=Harness("main"))
     assert runner.hub.calls == [("limit", "main")]
-    # Unrecorded, or from an activation without a profile, it holds Claude as before.
+    # Unrecorded, or from an activation without a profile, it holds Claude.
     await runner._note_account_hold(limit, subject_id="a", worker_id="w", harness=Harness("broken"))
     await runner._note_account_hold(limit, subject_id="a", worker_id="w", harness=Harness(None))
-    # Other account errors hold as before.
+    # Other account errors hold Claude too.
     await runner._note_account_hold({"code": "claudeSignInRequired", "message": "x"}, subject_id="a",
                                     worker_id="w", harness=Harness("main"))
     assert runner.hub.calls[1:] == [("limit", "broken"), ("hold", "claudeUsageLimit"), ("hold", "claudeUsageLimit"),
@@ -305,6 +311,181 @@ async def test_the_claude_tab_keeps_each_limit_and_switch_once(hub):
     await command(hub, "runtime.select_claude_profile", {"profile": "main"})
     latest = (await hub.claude_profiles())["history"][0]
     assert (latest["kind"], latest["profile"], latest["previous"], latest["reason"]) == ("selected", "main", "third", "operator")
+
+
+def test_api_key_profiles_are_configured_profiles():
+    assert ClaudeConfig(home="/h", profiles=["main", "console"], api_key_profiles=["console"]).api_key_profiles == ["console"]
+    for keyed in (["other"], ["console", "console"]):
+        with pytest.raises(ValueError, match="api_key_profiles"):
+            ClaudeConfig(home="/h", profiles=["main", "console"], api_key_profiles=keyed)
+    assert api_key_file(ClaudeConfig(home="/h", profiles=["main", "console"], api_key_profiles=["console"]), "main") is None
+
+
+KEYED = ["main", "second", "console"]
+
+
+def write_key(config: ClaudeConfig, name: str, written_at_ms: int) -> None:
+    key = api_key_file(config, name)
+    assert key is not None
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("sk-ant-test", encoding="ascii")
+    os.utime(key, ns=(written_at_ms * 1_000_000, written_at_ms * 1_000_000))
+
+
+@pytest.fixture
+async def keyed_hub(tmp_path):
+    config = ClaudeConfig(home=str(tmp_path / "claude"), profiles=KEYED, api_key_profiles=["console"])
+    initialize(tmp_path / "project", ProjectConfig(claude=config))
+    sign_in(config, "main", "second")
+    hub = Hub(tmp_path / "project")
+    now = [NOW]
+    hub.clock = lambda: now[0]
+    hub.now = now
+    await hub.refresh_claude_profiles()
+    try:
+        yield hub
+    finally:
+        await hub.close()
+
+
+async def test_an_api_key_profile_is_usable_while_its_key_file_holds_a_key(keyed_hub, tmp_path):
+    config = keyed_hub.config.claude
+    files = profile_files(config)
+    key = tmp_path / "claude" / "api-keys" / "console"
+    # The keys' directory exists (only its owner may enter it) before any key is written.
+    assert files["console"] == {"home": str(profile_home(config, "console")), "signed_in": False,
+                                "api_key": str(key), "api_key_at": None, "problem": None}
+    assert key.parent.is_dir() and (os.name != "posix" or key.parent.stat().st_mode & 0o777 == 0o700)
+    assert "api_key" not in files["main"]
+    with pytest.raises(HubError, match="taskctl backend claude-key console"):
+        await command(keyed_hub, "runtime.select_claude_profile", {"profile": "console"})
+    key.write_text("", encoding="ascii")
+    assert profile_files(config)["console"]["signed_in"] is False
+    write_key(config, "console", NOW - 60_000)
+    assert profile_files(config)["console"]["signed_in"] is True
+    assert profile_files(config)["console"]["api_key_at"] == NOW - 60_000
+    await keyed_hub.refresh_claude_profiles()
+    view = await command(keyed_hub, "runtime.select_claude_profile", {"profile": "console"})
+    assert [item["api_key"] for item in view["profiles"]] == [True, False, False]  # console now first
+    assert await keyed_hub.claude_session_profile() == {"name": "console", "home": str(profile_home(config, "console")),
+                                                        "api_key": str(key), "provider": "anthropic"}
+    assert [item["key_provider"] for item in view["profiles"]] == ["anthropic", None, None]
+
+
+async def test_claude_leaves_an_api_key_profile_as_soon_as_a_profile_ahead_can_be_used(keyed_hub):
+    config = keyed_hub.config.claude
+    write_key(config, "console", NOW - 60_000)
+    await keyed_hub.refresh_claude_profiles()
+
+    async def chosen():
+        return (await keyed_hub.claude_session_profile())["name"]
+
+    async def hold():
+        return await keyed_hub.db.read(lambda c: keyed_hub._dispatch_hold(c, "claude"))
+
+    await keyed_hub.claude_limit_reached("main", "Claude subscription limit reached (five_hour); resets at 1800003600")
+    await keyed_hub.claude_limit_reached("second", "Claude subscription limit reached (seven_day); resets at 1800500000")
+    assert await chosen() == "console"
+    # Out of credit: set aside for an hour, or until a new key is written.
+    await keyed_hub.claude_limit_reached("console", "Credit balance is too low")
+    assert (await hold())["code"] == "claudeProfilesLimited"
+    view = await keyed_hub.claude_profiles()
+    assert view["profiles"][2]["limited_until"] == NOW + 3_600_000
+    write_key(config, "console", NOW + 1_000)
+    await keyed_hub.refresh_claude_profiles()
+    assert await hold() is None and await chosen() == "console"
+    # The new key fails too: a limit of its own, from its own report.
+    keyed_hub.now[0] = NOW + 120_000
+    await keyed_hub.claude_limit_reached("console", "Credit balance is too low")
+    limited = [item for item in (await keyed_hub.claude_profiles())["history"]
+               if item["kind"] == "limited" and item["profile"] == "console"]
+    assert [item["until"] for item in limited] == [NOW + 120_000 + 3_600_000, NOW + 3_600_000]
+    write_key(config, "console", NOW + 130_000)
+    await keyed_hub.refresh_claude_profiles()
+    assert await chosen() == "console"
+    # A subscription profile ahead of it resets: sessions go back to it at once, unlike between
+    # subscription profiles (test_claude_stays_on_a_working_profile_when_one_ahead_resets).
+    keyed_hub.now[0] = 1_800_003_600_001
+    assert await chosen() == "main"
+    history = [(item["kind"], item["profile"], item["reason"]) for item in (await keyed_hub.claude_profiles())["history"]]
+    assert history[0] == ("selected", "main", "priority")
+
+
+async def test_an_api_key_profiles_spending_is_added_up(keyed_hub):
+    await keyed_hub.claude_spend_observed("console", {"costUsd": 0.25})
+    keyed_hub.now[0] = NOW + 60_000
+    await keyed_hub.claude_spend_observed("console", {"costUsd": 1.5})
+    for ignored in ({"costUsd": -1}, {"costUsd": float("inf")}, {"costUsd": True}, {}):
+        await keyed_hub.claude_spend_observed("console", ignored)
+    await keyed_hub.claude_spend_observed("fourth", {"costUsd": 9.0})  # Not a configured profile.
+    profiles = (await keyed_hub.claude_profiles())["profiles"]
+    assert [(item["name"], item["spent_usd"], item["spent_since"]) for item in profiles] == [
+        ("main", None, None), ("second", None, None), ("console", 1.75, NOW)]
+
+
+async def test_a_refused_or_exhausted_key_sets_its_profile_aside_not_claude():
+    runner = Runner()
+    await runner._note_account_hold({"code": "claudeApiKeyUnusable", "message": "Credit balance is too low"},
+                                    subject_id="a", worker_id="w", harness=Harness("console"))
+    assert runner.hub.calls == [("limit", "console")]
+
+
+def test_the_api_keys_are_protected(tmp_path, monkeypatch):
+    monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path / "missing-runtime"))
+    config = ClaudeConfig(home=str(tmp_path / "claude"), profiles=[*KEYED, "pro"], api_key_profiles=["console"],
+                          openai_profiles=["pro"], openai=OPENAI)
+    profile_files(config)  # Makes the keys' directories.
+    protected = protected_reads(str(tmp_path / "codex"), profile_homes(config))
+    assert str((tmp_path / "claude" / "api-keys").resolve()) in protected
+    assert str((tmp_path / "claude" / "openai-keys").resolve()) in protected
+
+
+OPENAI = OpenAIGatewayConfig(model="gpt-test", small_model="gpt-small", models={
+    "gpt-test": OpenAIModelConfig(context_tokens=400_000, input_usd=2.0, cached_input_usd=0.5, output_usd=10.0),
+    "gpt-small": OpenAIModelConfig(context_tokens=200_000)})
+
+
+def test_openai_profiles_are_configured_key_profiles_with_a_described_model():
+    config = ClaudeConfig(home="/h", profiles=["main", "console", "pro"], api_key_profiles=["console"],
+                          openai_profiles=["pro"], openai=OPENAI)
+    assert api_key_file(config, "pro") == Path("/h") / "openai-keys" / "pro"
+    assert api_key_file(config, "console") == Path("/h") / "api-keys" / "console" and api_key_file(config, "main") is None
+    assert [key_provider(config, name) for name in ("main", "console", "pro")] == [None, "anthropic", "openai"]
+    for broken, match in (({"openai_profiles": ["other"]}, "openai_profiles"),
+                          ({"openai_profiles": ["pro", "pro"]}, "openai_profiles"),
+                          ({"openai_profiles": ["console"]}, "not both"),
+                          ({"openai": None}, r"\[claude.openai\]")):
+        with pytest.raises(ValueError, match=match):
+            ClaudeConfig(**{"home": "/h", "profiles": ["main", "console", "pro"], "api_key_profiles": ["console"],
+                            "openai_profiles": ["pro"], "openai": OPENAI, **broken})
+    with pytest.raises(ValueError, match="must describe 'gpt-other'"):
+        OpenAIGatewayConfig(model="gpt-other", models={"gpt-test": OpenAIModelConfig()})
+    with pytest.raises(ValueError, match="effort levels"):
+        OpenAIGatewayConfig(model="gpt-test", efforts={"ultra": "ultra"}, models={"gpt-test": OpenAIModelConfig()})
+
+
+async def test_an_openai_profile_rotates_like_a_key_profile_and_its_sessions_run_on_openai(tmp_path):
+    config = ClaudeConfig(home=str(tmp_path / "claude"), profiles=["main", "pro"], openai_profiles=["pro"], openai=OPENAI)
+    initialize(tmp_path / "project", ProjectConfig(claude=config))
+    sign_in(config, "main")
+    hub = Hub(tmp_path / "project")
+    now = [NOW]
+    hub.clock = lambda: now[0]
+    try:
+        await hub.refresh_claude_profiles()
+        view = await hub.claude_profiles()
+        assert [(item["name"], item["api_key"], item["key_provider"], item["signed_in"]) for item in view["profiles"]] == [
+            ("main", False, None, True), ("pro", True, "openai", False)]
+        with pytest.raises(HubError, match="taskctl backend claude-key pro"):
+            await command(hub, "runtime.select_claude_profile", {"profile": "pro"})
+        write_key(config, "pro", NOW - 60_000)
+        await hub.refresh_claude_profiles()
+        await command(hub, "runtime.select_claude_profile", {"profile": "pro"})
+        assert await hub.claude_session_profile() == {
+            "name": "pro", "home": str(profile_home(config, "pro")),
+            "api_key": str(tmp_path / "claude" / "openai-keys" / "pro"), "provider": "openai"}
+    finally:
+        await hub.close()
 
 
 async def test_reported_usage_is_shown_until_its_window_resets(hub):

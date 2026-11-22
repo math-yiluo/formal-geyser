@@ -47,7 +47,6 @@ def local_ms(*fields: int) -> int:
     return int(dt.datetime(*fields).timestamp() * 1000)
 
 
-# When the pilot's last Codex account reached its weekly limit.
 NOW = local_ms(2026, 10, 27, 7, 45)
 
 
@@ -281,6 +280,9 @@ class FakeHub:
     async def codex_limit_reached(self, profile, detail, *, subject_id=None, worker_id=None):
         self.calls.append(("codex", profile))
 
+    async def codex_model_refused(self, profile, detail, *, subject_id=None, worker_id=None):
+        self.calls.append(("codex_model", profile))
+
     async def claude_limit_reached(self, profile, detail, *, subject_id=None, worker_id=None):
         self.calls.append(("claude", profile))
 
@@ -294,7 +296,7 @@ async def test_a_codex_usage_limit_is_recorded_for_its_profile_not_held():
     runner = Runner()
     limit = {"code": "usageLimitExceeded", "message": LIMIT.format(when="Nov 1st, 2026 11:09 PM")}
     await runner._note_account_hold(limit, subject_id="a", worker_id="w", harness=SimpleNamespace(codex_profile="main"))
-    # Without a profile (none configured) it holds Codex as before; a sign-in error always holds.
+    # Without a profile (none configured) it holds Codex; a sign-in error always holds.
     await runner._note_account_hold(limit, subject_id="a", worker_id="w", harness=SimpleNamespace(codex_profile=None))
     await runner._note_account_hold({"code": "unauthorized", "message": "x"}, subject_id="a", worker_id="w",
                                     harness=SimpleNamespace(codex_profile="main", signed_in_again=lambda: False))
@@ -348,7 +350,7 @@ def test_moving_between_profiles_keeps_a_conversations_binding(tmp_path):
     assert not codex_profiles_equal(before, {**before, "model": "other"})
 
 
-# What account/rateLimits/read answered in the pilot for the Utah account at its weekly limit.
+# What account/rateLimits/read answers for an account at its weekly limit.
 AT_LIMIT = {"ordinaryUsageAllowed": False, "accountId": "a", "rateLimits": {
     "limitId": "codex", "primary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1793599750},
     "secondary": None, "planType": "promax", "rateLimitReachedType": "rate_limit_reached"}}
@@ -374,7 +376,7 @@ for line in sys.stdin:
     message = json.loads(line)
     if message.get("method") == "initialize":
         print(json.dumps({{"method": "remoteControl/status/changed", "params": {{}}}}), flush=True)
-        print(json.dumps({{"id": message["id"], "result": {{"userAgent": "fake/0.160.0"}}}}), flush=True)
+        print(json.dumps({{"id": message["id"], "result": {{"userAgent": "fake/0.167.2"}}}}), flush=True)
     elif message.get("method") == "account/rateLimits/read":
         if os.environ["CODEX_HOME"].endswith("silent"):
             time.sleep(60)
@@ -458,8 +460,8 @@ async def test_a_switch_checks_each_account_from_the_top_whatever_reset_it_recor
     assert await chosen() == "main"
     await hub.codex_limit_reached("main", LIMIT.format(when="Nov 1st, 2026 11:09 PM"))
     assert await chosen() == "second"
-    # Codex refreshed main's account days before the time it named. When second reaches its limit,
-    # the walk checks main first, finds it usable and clears its recorded limit.
+    # Codex may refresh main's account days before the time it named. When second reaches its
+    # limit, the walk checks main first, finds it usable and clears its recorded limit.
     hub.limits_replies["codex"] = WITHIN
     await hub.codex_limit_reached("second", LIMIT.format(when="Nov 2nd, 2026 1:00 AM"))
     assert await chosen() == "main"
@@ -499,3 +501,143 @@ async def test_while_every_account_is_limited_the_walk_is_tried_again_after_30_m
     assert await hold() is not None
     await command(hub, "runtime.set_codex_profile_rotation", {"profile": "second", "in_rotation": True})
     assert await hold() is None
+
+
+async def test_usage_reports_are_noted_at_once_and_written_together(hub):
+    """Every session on an account reports its windows with about each model response. A report
+    is noted at once, without a write its session's notifications would wait for, the end of its
+    turn among them; the notes are written together."""
+    import threading
+
+    labels, original = [], hub.db.call
+
+    async def call(function, write=False, *, label=None):
+        labels.append(label)
+        return await original(function, write, label=label)
+    hub.db.call = call
+
+    def report(used):
+        return {"limitId": "codex", "primary": {"usedPercent": used, "windowDurationMins": 300, "resetsAt": 1800003600}}
+
+    original_read = hub.db.read
+    await original(lambda c: None)  # Opened: only a database never opened makes a read wait for the writer.
+    release = threading.Event()
+    busy = asyncio.create_task(original(lambda c: release.wait(30)))
+    await asyncio.sleep(0.05)
+    try:
+        # The coordination thread is busy: the reports return at once all the same.
+        for used in (60, 70, 80):
+            await asyncio.wait_for(hub.codex_usage_observed("main", report(used)), 2)
+        await asyncio.wait_for(hub.codex_usage_observed("second", report(5)), 2)
+        # What shows the windows counts what was last reported without waiting for the
+        # coordination thread. (The page's own call may first refresh the profiles' files.)
+        from formal_geyser.coordination.codex_profiles import CODEX
+        shown = await asyncio.wait_for(original_read(lambda c: hub._profiles_view(c, CODEX)), 10)
+        assert shown["profiles"][0]["usage"][0]["utilization"] == 0.8
+        assert await original_read(lambda c: c.execute("SELECT count(*) FROM codex_profile_usage").fetchone()[0]) == 0
+    finally:
+        release.set()
+        await busy
+    await hub.account_reports_written()
+    assert labels.count("account.usage_reports") == 1
+    written = await hub.db.read(lambda c: {(row["profile"], row["limit_window"]): row["utilization"]
+                                           for row in c.execute("SELECT * FROM codex_profile_usage")})
+    assert written == {("main", "5h"): 0.8, ("second", "5h"): 0.05}  # The latest of each window.
+    view = await hub.codex_profiles()
+    usage = {item["name"]: [(window["window"], window["utilization"]) for window in item["usage"]] for item in view["profiles"]}
+    assert usage["main"] == [("5h", 0.8)] and usage["second"] == [("5h", 0.05)]
+    await hub.codex_usage_observed("main", report(90))
+    await hub.account_reports_written()
+    assert labels.count("account.usage_reports") == 2
+
+
+async def test_a_limit_counts_the_reports_noted_before_it_and_keeps_them_if_it_fails(hub):
+    async def never():
+        return None
+    hub._write_account_reports = never  # No job of their own writes them here.
+    weekly = {"limitId": "codex", "secondary": {"usedPercent": 100, "windowDurationMins": 10080, "resetsAt": 1800500000}}
+    await hub.codex_usage_observed("main", weekly)
+    # A limit that cannot be recorded leaves the reports noted.
+    original = hub._event
+
+    def refuse(*args, **kwargs):
+        raise RuntimeError("refused")
+    hub._event = refuse
+    with pytest.raises(RuntimeError):
+        await hub.codex_limit_reached("main", "You've hit your usage limit. Try again later.")
+    hub._event = original
+    assert len(hub._account_reports().rows) == 1
+    assert await hub.db.read(lambda c: c.execute("SELECT count(*) FROM codex_profile_usage").fetchone()[0]) == 0
+    # Recorded, it writes them in its own transaction and dates itself by the window they name.
+    await hub.codex_limit_reached("main", "You've hit your usage limit. Try again later.")
+    main = (await hub.codex_profiles())["profiles"][0]
+    assert (main["limited_until"], main["limit_type"]) == (1_800_500_000_000, "weekly")
+    assert not hub._account_reports().rows
+    assert await hub.db.read(lambda c: c.execute("SELECT count(*) FROM codex_profile_usage").fetchone()[0]) == 1
+    await asyncio.wait_for(hub.account_reports_written(), 2)  # Nothing is left to wait for.
+
+
+async def test_waiting_for_the_reports_noted_so_far_ends_while_more_keep_coming(hub):
+    stop = False
+
+    async def report():
+        used = 0
+        while not stop:
+            used = (used + 1) % 100
+            await hub.codex_usage_observed("main", {"primary": {"usedPercent": used, "windowDurationMins": 300,
+                                                                "resetsAt": 1800003600}})
+            await asyncio.sleep(0)
+    reporting = asyncio.create_task(report())
+    try:
+        await asyncio.sleep(0.05)
+        for _ in range(3):
+            await asyncio.wait_for(hub.account_reports_written(), 10)
+    finally:
+        stop = True
+        await reporting
+
+
+# What Codex answers when the selected ChatGPT account does not support a role's model
+# (codex_error_info model_not_found).
+REFUSED = "The 'gpt-6.2-sol' model is not supported when using Codex with a ChatGPT account."
+
+
+async def test_a_refused_model_sets_its_codex_profile_aside_and_without_one_holds_codex():
+    runner = Runner()
+    for record in ({"code": "modelNotFound", "message": REFUSED}, {"code": "badRequest", "message": REFUSED},
+                   {"code": "model_not_found", "message": "No such model."}):
+        await runner._note_account_hold(record, subject_id="a", worker_id="w", harness=SimpleNamespace(codex_profile="main"))
+    await runner._note_account_hold({"code": "modelNotFound", "message": REFUSED}, subject_id="a", worker_id="w",
+                                    harness=SimpleNamespace(codex_profile=None))
+    # Other errors are no account's.
+    await runner._note_account_hold({"code": "badRequest", "message": "Bad input."}, subject_id="a", worker_id="w",
+                                    harness=SimpleNamespace(codex_profile="main"))
+    assert runner.hub.calls == [("codex_model", "main")] * 3 + [("hold", "codexModelRefused")]
+
+
+async def test_a_profile_that_refuses_the_model_is_set_aside_and_the_walk_passes_it_over(hub):
+    async def chosen():
+        return (await hub.codex_session_profile())["name"]
+
+    def view():
+        return hub.codex_profiles()
+    hub.limits_replies.update(codex=WITHIN, second=WITHIN, third=WITHIN, fourth=WITHIN)
+    assert await chosen() == "main"
+    await hub.codex_model_refused("main", REFUSED)
+    assert await chosen() == "second"
+    main = (await view())["profiles"][0]
+    assert (main["limit_type"], main["limited_until"]) == ("model", NOW + 86_400_000)
+    # When second reaches its usage limit, the walk checks from the top. main's account has quota,
+    # so its check would select it again; it is passed over.
+    hub.limits_replies["second"] = AT_LIMIT
+    await hub.codex_limit_reached("second", LIMIT.format(when="Nov 2nd, 2026 1:00 AM"))
+    assert await chosen() == "third"
+    assert (await view())["profiles"][0]["limit_type"] == "model"
+    # Choosing another Codex model for a role tries the refusing profile again.
+    await command(hub, "runtime.set_role_model", {"role": "review", "backend": "codex", "model": "gpt-6.1-sol",
+                                                  "effort": "high"})
+    assert (await view())["profiles"][0]["limited_until"] is None
+    # Otherwise the profile is tried again after a day.
+    await hub.codex_model_refused("main", REFUSED)
+    hub.now[0] = NOW + 86_400_001
+    assert (await view())["profiles"][0]["limited_until"] is None

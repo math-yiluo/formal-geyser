@@ -37,8 +37,7 @@ def submission_schema(object_type: str) -> dict:
         "properties": {
             "kind": {"const": "lean." + object_type}, "data": record,
             "introduction": {"type": "string", "minLength": 1, "maxLength": 4000},
-            # What integration accepts (Integration._publication_paths). A limit of 200 here made a
-            # worker in the Linux pilot plan three candidates for one 456-file port.
+            # What integration accepts (Integration._publication_paths).
             "repository_paths": {"type": "array", "items": {"type": "string"}, "maxItems": 10000},
             "input_refs": {"type": "array", "items": {"type": "string"}, "maxItems": 200},
             "coauthors": {"type": "array", "items": {"type": "string"}, "maxItems": 32,

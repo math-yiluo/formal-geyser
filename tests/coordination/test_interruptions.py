@@ -96,6 +96,36 @@ async def test_interruption_resume_preserves_identity_fence_snapshot_and_cross_r
     assert (await hub.list_interruptions())[0]["state"] == "resumed"
 
 
+async def test_an_interrupted_attempt_whose_requirement_a_completion_meets_is_parked_and_resumed(hub):
+    # The named task closed on declarations of the published Library, so the requirement binds no
+    # artifact: parking and resuming ask whether the requirement itself still holds.
+    from formal_geyser.coordination.monitoring import read_database
+    from tests.coordination.test_library_completion_evidence import (
+        PATH,
+        PROOF,
+        from_library,
+        library,
+        publish,
+        working,
+    )
+
+    first = await start(hub)
+    await publish(hub, "root")
+    carried = await publish(hub, "carried")
+    library(hub, {PATH: PROOF})
+    await from_library(hub, carried, await working(hub, carried, first))
+    await command(hub, "run.pause", {"run_id": first["id"]})
+    needed = {"key": "result", "task_id": carried["id"], "task_revision": carried["revision"]}
+    old_run, task, worker, origin, payload = await interrupted(hub, contract={
+        "title": "Interrupted dependent work", "objective": "Produce a configuration file.", "requirements": [needed]})
+    parked = await command(hub, "runtime.park_interrupted", payload, RUNNER)
+    [ticket] = read_database(hub.root, old_run["id"])["interruptions"]["tickets"]
+    assert "original_requirement_evidence_changed" not in ticket["blocked_reasons"]
+    attempt = await command(hub, "interruption.resume", {
+        "interruption_id": parked["interruption_id"], "run_id": (await start(hub))["id"]}, RUNNER)
+    assert attempt["worker_id"] == worker["id"] and attempt["id"] != origin["id"]
+
+
 async def test_parked_ticket_reserves_task_and_worker_against_claim_race(hub):
     _, task, worker, origin, payload = await interrupted(hub)
     parked = await command(hub, "runtime.park_interrupted", payload, RUNNER)

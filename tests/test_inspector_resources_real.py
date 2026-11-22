@@ -56,8 +56,8 @@ def test_inspector_handles_data_and_reports_exhaustion_without_rejecting(tmp_pat
 
 
 def test_an_expression_too_large_written_out_is_written_with_its_sharing(tmp_path):
-    # Expr.repr spells out each shared subterm at every use: in the pilot statements written out
-    # ran to 7 GB and took the machine's memory. This type is And applied to itself 40 times over.
+    # Expr.repr spells out each shared subterm at every use. This type is And applied to itself 40
+    # times over.
     if not os.environ.get("FORMAL_GEYSER_TEST_LEAN"):
         pytest.skip("Set FORMAL_GEYSER_TEST_LEAN for real inspector checks")
     lean = Path(os.environ["FORMAL_GEYSER_TEST_LEAN"])

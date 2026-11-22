@@ -31,7 +31,7 @@ CREATE TABLE IF NOT EXISTS native_usage_samples(
 CREATE UNIQUE INDEX IF NOT EXISTS one_live_assignment_per_task ON helper_intents(source_task_id)
  WHERE kind='assignment' AND state IN ('prepared','running','uncertain');
 -- A task's decisions by state and time: admission finds each task's latest one on every pass,
--- which without it read every decision again for each one (1.3 s for 1,733 in the Linux pilot).
+-- which without it would read every decision again for each one.
 CREATE INDEX IF NOT EXISTS helper_intent_task_idx ON helper_intents(kind,source_task_id,state,created_at);
 CREATE UNIQUE INDEX IF NOT EXISTS one_dispatcher ON workers(kind) WHERE kind='dispatcher';
 CREATE TABLE IF NOT EXISTS decision_preferences(
@@ -53,6 +53,8 @@ CREATE TABLE IF NOT EXISTS task_completion_declarations(
  state TEXT NOT NULL,decision_reason TEXT,resolution_json TEXT,created_at INTEGER NOT NULL,decided_at INTEGER);
 CREATE UNIQUE INDEX IF NOT EXISTS one_pending_completion ON task_completion_declarations(task_id)
  WHERE state='pending';
+-- A requirement that names a task reads that task's closed declaration (completion_requirement).
+CREATE INDEX IF NOT EXISTS completion_declaration_task ON task_completion_declarations(task_id,state);
 CREATE TABLE IF NOT EXISTS completion_drains(
  declaration_id TEXT PRIMARY KEY REFERENCES task_completion_declarations(id),
  snapshot_json TEXT NOT NULL,state TEXT NOT NULL DEFAULT 'draining');
@@ -62,6 +64,8 @@ CREATE TABLE IF NOT EXISTS completion_evidence_invalidations(
  artifact_ids_json TEXT NOT NULL,observations_json TEXT NOT NULL,
  repair_task_id TEXT NOT NULL UNIQUE REFERENCES tasks(id),created_at INTEGER NOT NULL);
 CREATE INDEX IF NOT EXISTS completion_invalidation_declaration ON completion_evidence_invalidations(declaration_id);
+-- Every requirement that names a task asks whether that task's evidence was invalidated.
+CREATE INDEX IF NOT EXISTS completion_invalidation_task ON completion_evidence_invalidations(task_id,task_revision);
 CREATE TABLE IF NOT EXISTS artifact_obligations(
  artifact_id TEXT PRIMARY KEY REFERENCES artifacts(id),task_id TEXT NOT NULL,
  predecessor_id TEXT REFERENCES artifacts(id),required INTEGER NOT NULL DEFAULT 1,
@@ -73,8 +77,5 @@ CREATE TABLE IF NOT EXISTS candidate_provenance(
 CREATE TABLE IF NOT EXISTS review_recovery_history(
  id TEXT PRIMARY KEY,review_task_id TEXT NOT NULL,worker_id TEXT NOT NULL,reason TEXT NOT NULL,
  snapshot TEXT,prior_acceptance_json TEXT,created_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS worker_imported_tasks(
- worker_id TEXT NOT NULL REFERENCES workers(id),position INTEGER NOT NULL,title TEXT NOT NULL,
- PRIMARY KEY(worker_id,position));
 """
 

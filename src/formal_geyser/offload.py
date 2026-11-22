@@ -1,10 +1,8 @@
 """CPU-bound file bookkeeping in worker processes, off the Lean service's interpreter lock.
 
-Each check reads, compares, syncs and hashes the whole Library several times. In the Linux
-pilot on 2026-11-03 that Python work, done in the Lean service's own threads, held its one
-interpreter at 120-130% CPU while the machine was 80% idle, and a check's 3.5 s Lake build
-took 71 s. With `configure`, `call` runs such a function in a pool of worker processes;
-without it, in a thread as before. Either way the result is the same function's result.
+Each check reads, compares, syncs and hashes the whole Library several times. With `configure`,
+`call` runs such a function in a pool of worker processes; without it, in a thread. Either way the
+result is the same function's result.
 """
 from __future__ import annotations
 
@@ -50,6 +48,31 @@ def _replace_broken(pool: concurrent.futures.ProcessPoolExecutor) -> None:
         _POOL = concurrent.futures.ProcessPoolExecutor(
             max_workers=_PROCESSES, mp_context=multiprocessing.get_context("forkserver"))
     pool.shutdown(wait=False)
+
+
+def configured() -> bool:
+    """Whether calls run in worker processes."""
+    return _POOL is not None
+
+
+def run(function: Callable[..., Any], *args: Any) -> Any:
+    """`function(*args)` from a thread that may block: in a worker process when a pool is
+    configured, the thread waiting without the interpreter lock; otherwise in this thread. As
+    with call, a worker that dies has the call made again here, so `function` may run twice."""
+    pool = _POOL
+    if pool is None:
+        return function(*args)
+    try:
+        future = pool.submit(function, *args)
+    except (BrokenProcessPool, RuntimeError):
+        _replace_broken(pool)
+        return function(*args)
+    try:
+        return future.result()
+    except BrokenProcessPool:
+        logger.warning("A bookkeeping worker process ended; %s runs in a thread", getattr(function, "__name__", function))
+        _replace_broken(pool)
+        return function(*args)
 
 
 async def call(function: Callable[..., Any], *args: Any) -> Any:

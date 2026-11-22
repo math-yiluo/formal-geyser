@@ -31,15 +31,22 @@ UNREADABLE_HOLDS = {
 ACCOUNT_HOLDS = {
     "usageLimitExceeded": "Usage limit reached: switch the Codex account, then Resume.",
     "unauthorized": "Codex sign-in required: sign in, then Resume.",
+    "codexModelRefused": ("The Codex account refused the model it was asked to run: choose a model it offers, "
+                          "or select a profile whose account offers it, then Resume."),
     "claudeUsageLimit": ("Claude subscription limit reached; usage credits are never used. "
                          "Wait for the limit to reset, then Resume."),
     "claudeSignInRequired": ("Claude sign-in required: run claude with the configured Claude home, "
                              "sign in with /login, then Resume."),
-    "claudeSubscriptionRequired": ("Claude is not signed in with a subscription and API billing is disabled: "
+    "claudeSubscriptionRequired": ("Claude is not signed in with a subscription and API billing is disabled on "
+                                   "this profile (claude.api_key_profiles names the ones billed to a key): "
                                    "remove API credentials, sign in with /login, then Resume."),
+    "claudeApiKeyUnusable": ("A Claude Console or OpenAI API key was refused, missing, or out of credit: write a "
+                             "working key with taskctl backend claude-key, or add credit, then Resume."),
 }
-HOLD_BACKENDS = {"usageLimitExceeded": "codex", "unauthorized": "codex", "claudeUsageLimit": "claude",
-                 "claudeSignInRequired": "claude", "claudeSubscriptionRequired": "claude"}
+HOLD_BACKENDS = {"usageLimitExceeded": "codex", "unauthorized": "codex", "codexModelRefused": "codex",
+                 "claudeUsageLimit": "claude",
+                 "claudeSignInRequired": "claude", "claudeSubscriptionRequired": "claude",
+                 "claudeApiKeyUnusable": "claude"}
 # How long a reading of the machine's sandboxing (`environment_probe`) is reused.
 ENVIRONMENT_SECONDS = 5.0
 
@@ -58,6 +65,8 @@ class FaultIsolation:
         db: Any
         _lifecycle_command: Any
         _helper: Any
+        _wake_again: Any
+        _rewake_cancelled: Any
         _control_scope: Any
         _scope_admits: Any
         _dispatch: Any
@@ -206,7 +215,7 @@ class FaultIsolation:
         """At startup, restore holds whose marker outlived a failed or lost database write.
 
         Runs before anything can report a new hold, so it may also rewrite an ID-less
-        (older or malformed) marker with its hold's ID; Resume then matches it by ID.
+        marker with its hold's ID; Resume then matches it by ID.
         """
         for backend in BACKENDS:
             self._restore_backend_hold(c, backend)
@@ -286,9 +295,7 @@ class FaultIsolation:
 
     def _environment_hold(self) -> dict | None:
         """A hold on both backends while this machine cannot sandbox agents' commands. Unlike an
-        account hold it ends by itself, without Resume, once the machine is fixed. In the pilot
-        WSL turned interop back on under the running service, which had checked it only at its
-        first Codex session: after a restart every Codex session failed its preflight in turn."""
+        account hold it ends by itself, without Resume, once the machine is fixed."""
         probe = self.environment_probe
         if probe is None:
             return None
@@ -446,13 +453,22 @@ class FaultIsolation:
                     if row["kind"] == "recruitment":
                         c.execute("UPDATE task_lifecycle SET decision_helper_id=NULL WHERE decision_helper_id=? "
                                   "AND recruitment_decision='pending'", (row["id"],))
-                    # A cancelled assignment decision is decided again at the next admission.
+                    # A cancelled assignment decision is decided again at the next admission; a
+                    # cancelled wake decision is asked again just below (Waker._rewake_cancelled).
                 self._event(c, "helper.retry_ready", row["id"], {"retained_decision": bool(row["raw_result_json"])})
             except Exception:
                 c.execute("ROLLBACK TO quiet_helper_recovery")
                 logger.exception("Helper recovery will retry for %s", row["id"])
             finally:
                 c.execute("RELEASE quiet_helper_recovery")
+        c.execute("SAVEPOINT cancelled_wake_recovery")
+        try:
+            self._rewake_cancelled(c, run_id, scope)
+        except Exception:
+            c.execute("ROLLBACK TO cancelled_wake_recovery")
+            logger.exception("Wake recovery will retry for run %s", run_id)
+        finally:
+            c.execute("RELEASE cancelled_wake_recovery")
 
     def _retry_admission_failures(self, c, run_id, scope=None):
         rows = c.execute("SELECT e.*,w.current_task_id,w.work_intention FROM events e JOIN workers w ON w.id=e.worker_id "

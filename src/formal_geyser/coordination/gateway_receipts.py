@@ -190,7 +190,9 @@ class GatewayReceipts:
                   (artifact_id, row["worker_id"], row["thread_id"], row["call_id"]))
 
     def _recover_missing_contribution_validation(self, c, artifact_id, native_call=None):
-        """An explicit operator recovery may reconstruct a missing phase from exact receipts."""
+        """An explicit operator recovery binds a held contribution's validation to its exact
+        committed call: the one of the attempt its quiet receipt names, or of several such calls
+        (`validation.identity_held`) the one the operator names."""
         artifact = self._get(c, "artifacts", artifact_id)
         quiet = c.execute("SELECT response_json FROM receipts WHERE command='runtime.quiescent' "
                           "AND json_extract(response_json,'$.directive') IN ('verify','validation_held') "
@@ -200,14 +202,6 @@ class GatewayReceipts:
         if quiet is None:
             raise HubError("VALIDATION_NOT_HELD", "No exact quiet contribution receipt exists for this candidate")
         quiet_attempt = json.loads(quiet[0]).get("attempt_id")
-        if quiet_attempt is None:
-            attempts = c.execute("SELECT id FROM attempts WHERE worker_id=? AND task_id=? AND task_revision=? "
-                                 "AND snapshot=? AND state='submitted' AND ended_at IS NOT NULL",
-                                 (artifact["producer"], artifact["task_id"], artifact["task_revision"], artifact["snapshot"])).fetchall()
-            if len(attempts) != 1:
-                raise HubError("VALIDATION_NOT_HELD", "The old quiet receipt does not identify one exact contribution attempt")
-            quiet_attempt = attempts[0][0]
-        # Only a stopped-service repair of pre-fix receipts uses this query.
         # Match durable execution identity, not a re-derived/normalized content body.
         matches = c.execute("SELECT n.* FROM native_call_receipts n JOIN attempts a ON a.id=n.attempt_id "
                             "WHERE n.worker_id=? AND a.task_id=? AND a.task_revision=? AND a.snapshot=? AND a.id=? "
@@ -329,8 +323,8 @@ class GatewayReceipts:
             c.execute("UPDATE native_call_receipts SET validation_state='queued',"
                       "validation_reason='TaskHub restarted during this validation; it continues outside TaskHub' "
                       "WHERE validation_state='running'")
-            # So did a wait that timed out against the busy service before such a timeout was
-            # known to leave the check there (the Linux pilot's ten stuck candidates).
+            # So did a wait recorded uncertain when it timed out against the busy service: a timeout
+            # leaves the check there.
             c.execute("UPDATE native_call_receipts SET validation_state='queued',"
                       "validation_reason='The service did not answer in time; asking again attaches to the check' "
                       "WHERE validation_state='uncertain' AND validation_result_json IS NULL AND validation_reason IN "
@@ -396,9 +390,8 @@ class GatewayReceipts:
                       "WHERE validation_artifact_id=?", (row["validation_artifact_id"],))
 
     def _end_held_validation(self, c, artifact_id, reason):
-        """A validation that could not finish (uncertain, or blocked on its basis) is obsolete
-        once its candidate can no longer be accepted. In the pilot a withdrawn candidate's
-        uncertain validation otherwise waited for an operator."""
+        """A validation that could not finish (uncertain, or blocked on its basis) is obsolete once
+        its candidate can no longer be accepted."""
         c.execute("UPDATE native_call_receipts SET validation_state='obsolete',validation_reason=? "
                   "WHERE validation_artifact_id=? AND validation_state IN ('uncertain','blocked')",
                   ("The candidate can no longer be accepted: " + reason, artifact_id))
@@ -536,9 +529,7 @@ class GatewayReceipts:
 
     def _requeue_stranded_validations(self, c, run_id, attached) -> None:
         """A 'running' validation that no wait in this TaskHub holds any more goes back as a restart
-        would put it (_recover_native_validations). Its wait ended before it could record why: in
-        the Linux pilot, on a full disk, the report of a finished check could not be kept, nor the
-        state changed, and two validations stayed 'running' with their results in the Lean service."""
+        would put it (_recover_native_validations). Its wait ended before it could record why."""
         survive = None
         for row in c.execute("SELECT n.validation_artifact_id,n.worker_id,n.validation_report_json "
                              "FROM native_call_receipts n JOIN workers w ON w.id=n.worker_id "
@@ -570,10 +561,10 @@ class GatewayReceipts:
             self._requeue_stranded_validations(c, run_id, attached)
             self._queue_due_validations(c, run_id, scope)
             # A queued validation is attached to again whatever its author does, paused or
-            # quarantined included; the author's own activation only finishes interrupted ones first.
-            # The open states select through their partial index (native_validation_open): the
-            # driver asks every couple of seconds, and scanning every receipt (19,229 in the Linux
-            # pilot) took the coordination thread 0.16 s a call when it was otherwise idle.
+            # quarantined included; the author's own activation only finishes interrupted ones
+            # first. The open states select through their partial index (native_validation_open):
+            # the driver asks every couple of seconds, and scanning every receipt on each call would
+            # hold the coordination thread.
             return [dict(row) for row in c.execute(
                 "SELECT n.validation_artifact_id,n.validation_generation,n.validation_state,a.task_id,a.task_revision,"
                 "a.id AS attempt_id,w.id AS worker_id FROM native_call_receipts n "

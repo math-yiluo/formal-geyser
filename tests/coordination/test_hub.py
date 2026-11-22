@@ -24,7 +24,7 @@ from formal_geyser.coordination.models import (
 from .lifecycle_helpers import select_review
 from .publication_helpers import approve as publish_review
 from .publication_helpers import file_payload, new_hub
-from .wait_helpers import legacy_wait
+from .wait_helpers import answer, legacy_wait
 
 OP = Actor(role=Role.OPERATOR)
 RUNNER = Actor(role=Role.RUNNER)
@@ -69,10 +69,13 @@ def checkpoint():
     return {"summary": "Durable checkpoint", "next_action": "Inspect the delivered result", "input_refs": []}
 
 
-def predicate(task, policy=None):
-    policy = policy or task["contract"]["acceptance_policy"]
-    return {"mode": "all", "requirements": [
-        {"key": "result", "task_id": task["id"], "task_revision": task["revision"], "policy": policy}]}
+def predicate(task):
+    """A wait on another task: a subscription, which ends when the waker says so or the task closes."""
+    return {"mode": "all", "subscriptions": [{"task_id": task["id"], "need": "Its accepted result."}]}
+
+
+def requirement(task):
+    return {"key": "result", "task_id": task["id"], "task_revision": task["revision"]}
 
 
 async def quiet(hub, wid):
@@ -195,7 +198,7 @@ async def test_wait_registers_before_slot_is_freed_and_early_result_is_not_lost(
     await accept(hub, result["artifact_id"])
     await close_task(hub, dependency["id"], result["artifact_id"])
     continuation = (await hub.list_continuations())[0]
-    assert continuation["state"] == "eligible"
+    assert (continuation["state"], continuation["wake_reason"]) == ("reconsider", "subscribed_task_done")
     assert (await hub.worker(first["id"]))["state"] == "draining"
     with pytest.raises(HubError, match="quiescent"):
         await command(hub, "continuation.resume", {"continuation_id": parked["continuation_id"], "run_id": run["id"]}, RUNNER)
@@ -228,22 +231,19 @@ async def test_dependency_handoff_preserves_parent_without_global_slot_gate(file
     assert hub.blobs.get_json(resumed["snapshot"])["files"][0]["path"] == "progress.txt"
 
 
-async def test_wait_accepts_preexisting_result_without_missing_wake(file_hub):
+async def test_a_wait_for_an_answer_already_given_holds_at_once(file_hub):
     hub = file_hub
-    dep, parent = await publish(hub, "Dependency"), await publish(hub, "Parent")
-    run, first, second = await start(hub), await worker(hub), await worker(hub)
-    _, dep_actor = await claim(hub, dep, first, run)
-    result = await submit(hub, dep_actor)
-    await accept(hub, result["artifact_id"])
-    await close_task(hub, dep["id"], result["artifact_id"])
-    _, parent_actor = await claim(hub, parent, second, run)
-    await legacy_wait(hub, {"predicate": predicate(dep), "checkpoint": checkpoint()}, parent_actor)
+    parent = await publish(hub, "Parent")
+    run, first = await start(hub), await worker(hub)
+    _, parent_actor = await claim(hub, parent, first, run)
+    request = await command(hub, "message.request", {
+        "request_key": "scope", "title": "Scope", "text": "Which record is meant?"}, parent_actor)
+    await answer(hub, request)
+    await legacy_wait(hub, {"predicate": request["wait_predicate"], "checkpoint": checkpoint()}, parent_actor)
     assert (await hub.list_continuations())[0]["state"] == "eligible"
 
 
 async def test_a_new_wait_replaces_the_workers_earlier_waits_on_the_task(file_hub):
-    # In the Linux pilot a worker woken by one wait paused again while its older waits stayed
-    # open; once they held, each new pause woke it at once.
     hub = file_hub
     parent, first, second = await publish(hub, "Parent"), await publish(hub, "First"), await publish(hub, "Second")
     run, author, other = await start(hub), await worker(hub), await worker(hub)
@@ -260,81 +260,24 @@ async def test_a_new_wait_replaces_the_workers_earlier_waits_on_the_task(file_hu
     assert states == {earlier: "superseded_by_worker", others: "waiting", later["continuation_id"]: "waiting"}
 
 
-async def test_startup_keeps_only_each_workers_newest_wait_on_a_task(file_hub):
+async def test_a_task_requirement_needs_unqualified_acceptance_and_completion(file_hub):
     hub = file_hub
-    parent, dependency = await publish(hub, "Parent"), await publish(hub, "Dependency")
-    run, author = await start(hub), await worker(hub)
-    _, actor = await claim(hub, parent, author, run)
-    kept = await legacy_wait(hub, {"predicate": predicate(dependency), "checkpoint": checkpoint()}, actor)
-    await quiet(hub, author["id"])
-    older = str(uuid4())  # Left by code that kept a worker's earlier waits.
-    await hub.db.call(lambda c: c.execute(
-        "INSERT INTO continuations(id,task_id,task_revision,preferred_worker,predicate_json,checkpoint_json,state,"
-        "origin_attempt,created_at) SELECT ?,task_id,task_revision,preferred_worker,predicate_json,checkpoint_json,"
-        "'eligible',origin_attempt,created_at-1 FROM continuations WHERE id=?", (older, kept["continuation_id"])))
-    root = hub.root
-    await hub.close()
-    reopened = Hub(root)
-    try:
-        states = {item["id"]: item["state"] for item in await reopened.list_continuations()}
-        assert states == {older: "superseded_by_worker", kept["continuation_id"]: "waiting"}
-    finally:
-        await reopened.close()
+    dep = await publish(hub, "Dependency")
+    run, second = await start(hub), await worker(hub)
 
-
-async def test_candidate_wrong_policy_and_qualified_acceptance_do_not_wake(file_hub):
-    hub = file_hub
-    dep, parent = await publish(hub, "Dependency"), await publish(hub, "Parent")
-    run, first, second = await start(hub), await worker(hub), await worker(hub)
-    _, parent_actor = await claim(hub, parent, first, run)
-    await legacy_wait(hub, {"predicate": predicate(dep), "checkpoint": checkpoint()}, parent_actor)
-    await quiet(hub, first["id"])
+    def met():
+        return hub.db.call(lambda c: hub._requirement(c, requirement(dep)))
     _, dep_actor = await claim(hub, dep, second, run)
     output = await submit(hub, dep_actor)
-    assert (await hub.list_continuations())[0]["state"] == "waiting"
+    assert not await met()
     await accept(hub, output["artifact_id"], policy="different.policy@1")
-    assert (await hub.list_continuations())[0]["state"] == "waiting"
+    assert not await met()
     await accept(hub, output["artifact_id"], qualifications=["Unresolved condition"])
-    assert (await hub.list_continuations())[0]["state"] == "waiting"
+    assert not await met()
     await accept(hub, output["artifact_id"])
-    assert (await hub.list_continuations())[0]["state"] == "waiting"
+    assert not await met()  # Accepted, but its task is not completed yet.
     await close_task(hub, dep["id"], output["artifact_id"])
-    assert (await hub.list_continuations())[0]["state"] == "eligible"
-
-
-async def test_a_wake_up_reads_only_the_requirements_that_may_hold(file_hub):
-    # Every suspension, completion and acceptance wakes waiting work: in the Linux pilot 634
-    # waiting requirements were read one by one, 3 s a wake-up, though almost none could hold.
-    hub = file_hub
-    dependencies = [await publish(hub, f"Dependency {number}") for number in range(4)]
-    requirements = [{**predicate(task)["requirements"][0], "key": f"result-{number}"}
-                    for number, task in enumerate(dependencies)]
-    run, author = await start(hub), await worker(hub)
-    parents = {}
-    for mode in ("all", "any"):
-        parents[mode], waiter = await publish(hub, f"Parent waiting for {mode}"), await worker(hub)
-        _, parent_actor = await claim(hub, parents[mode], waiter, run)
-        await legacy_wait(hub, {"predicate": {"mode": mode, "requirements": requirements},
-                                         "checkpoint": checkpoint()}, parent_actor)
-        await quiet(hub, waiter["id"])
-    _, dependency_actor = await claim(hub, dependencies[0], author, run)
-    output = await submit(hub, dependency_actor)
-    await accept(hub, output["artifact_id"])
-    await close_task(hub, dependencies[0]["id"], output["artifact_id"])
-    states = {item["task_id"]: item["state"] for item in await hub.list_continuations()}
-    assert states == {parents["all"]["id"]: "waiting", parents["any"]["id"]: "eligible"}
-    statements: list[str] = []
-
-    def wake(c):
-        c.set_trace_callback(statements.append)
-        try:
-            hub._wake(c)
-        finally:
-            c.set_trace_callback(None)
-    await hub.db.call(wake, write=True)
-    # One read for every requirement at once: three of the four cannot hold, so neither can "all".
-    assert len([sql for sql in statements if "JOIN evidence" in sql]) == 1
-    assert {item["task_id"]: item["state"] for item in await hub.list_continuations()} == states
+    assert await met()
 
 
 async def test_stale_worker_cannot_mutate_after_revision_change(hub):
@@ -398,38 +341,20 @@ async def test_withdrawal_propagates_through_declared_input_graph(hub):
         await accept(hub, first["id"])
 
 
-async def test_withdrawal_makes_a_wait_on_the_artifact_reconsider(hub):
-    source = await command(hub, "artifact.register", {"kind": "source", "data": {}})
-    await accept(hub, source["id"])
-    task, run, w = await publish(hub), await start(hub), await worker(hub)
-    _, actor = await claim(hub, task, w, run)
-    await legacy_wait(hub, {
-        "predicate": {"mode": "all", "requirements": [{"key": "input", "artifact_id": source["id"],
-                                                    "policy": "general.manual@1"}]},
-        "checkpoint": checkpoint()}, actor)
-    await quiet(hub, w["id"])
-    await command(hub, "artifact.withdraw", {"artifact_id": source["id"]})
-    # The artifact can never be accepted again: waiting for it is pointless.
-    [wait] = await hub.list_continuations()
-    assert wait["state"] == "reconsider" and wait["wake_reason"]
-
-
 async def test_a_recorded_replacement_meets_requirements_naming_the_artifact_it_replaces(hub):
-    # In the pilot a statement was rejected for one Markdown remark and resubmitted with the same
-    # Lean: the task that had required the first could never be completed.
     original = await command(hub, "artifact.register", {"kind": "statement", "data": {"lean": 1}})
     replacement = await command(hub, "artifact.register", {"kind": "statement", "data": {"lean": 1, "notes": 2}})
     await accept(hub, original["id"])
     await command(hub, "artifact.withdraw", {"artifact_id": original["id"]})
-    requirement = {"key": "p1-statement", "artifact_id": original["id"], "policy": "general.manual@1"}
+    requirement = {"key": "p1-statement", "artifact_id": original["id"]}
 
     def met(c):
-        return hub._requirement(c, requirement), hub._possible_requirements(c, [requirement])
+        return hub._requirement(c, requirement)
 
     def record(original_id, replacement_id, reason="Resubmitted with the same Lean", actor=OP):
         return command(hub, "artifact.record_replacement",
                        {"original_id": original_id, "replacement_id": replacement_id, "reason": reason}, actor)
-    assert await hub.db.call(met) == (False, set())
+    assert not await hub.db.call(met)
     with pytest.raises(HubError) as error:
         await record(original["id"], replacement["id"])
     assert error.value.code == "REPLACEMENT_NOT_ACCEPTED"
@@ -444,33 +369,33 @@ async def test_a_recorded_replacement_meets_requirements_naming_the_artifact_it_
         await record(original["id"], replacement["id"], actor=RUNNER)
     assert await record(original["id"], replacement["id"]) == {
         "original_id": original["id"], "replacement_id": replacement["id"]}
-    assert await hub.db.call(met) == (True, {("artifact", original["id"])})
+    assert await hub.db.call(met)
 
 
-async def test_a_requirement_names_no_policy_and_a_former_policy_is_ignored(hub):
-    # In the Linux pilot workers named the task's acceptance_policy for every requirement, while
-    # a proof task's outputs were mostly definitions and statements: such a wait never held.
+async def test_a_requirement_names_no_policy(hub):
     artifact = await command(hub, "artifact.register", {"kind": "statement", "data": {"lean": 1}})
     plain = {"key": "statement", "artifact_id": artifact["id"]}
-    wrong = {**plain, "policy": "lean.proof@1"}  # As a stored predicate, or a habit, still names one.
-    assert Requirement.model_validate(wrong).model_dump() == Requirement.model_validate(plain).model_dump()
-    assert "policy" not in Requirement.model_validate(wrong).model_dump()
 
     def met(c):
-        return [hub._requirement(c, r) for r in (plain, wrong)], hub._possible_requirements(c, [plain, wrong])
-    assert await hub.db.call(met) == ([False, False], set())
+        return hub._requirement(c, plain)
+    assert not await hub.db.call(met)
     await accept(hub, artifact["id"])  # Under its own policy, general.manual@1.
-    assert await hub.db.call(met) == ([True, True], {("artifact", artifact["id"])})
+    assert await hub.db.call(met)
     await accept(hub, artifact["id"], policy="other.policy@1", verdict="rejected")
-    assert await hub.db.call(met) == ([True, True], {("artifact", artifact["id"])})  # Unrelated: still accepted.
-    # A task contract takes the former field and ignores it, in its schema too.
-    contract = {"title": "T", "objective": "O", "requirements": [wrong]}
-    Draft202012Validator(TaskContract.model_json_schema()).validate(contract)
-    assert TaskContract.model_validate(contract).requirements[0].model_dump() == {
-        "key": "statement", "task_id": None, "task_revision": None, "artifact_id": artifact["id"]}
+    assert await hub.db.call(met)  # Unrelated: still accepted.
+    # A requirement that names a policy is refused, in the model and in the tool's schema.
+    named = {**plain, "policy": "lean.proof@1"}
+    with pytest.raises(ValueError, match="policy"):
+        Requirement.model_validate(named)
+    assert "policy" not in Requirement.model_json_schema()["properties"]
+    assert not Draft202012Validator(TaskContract.model_json_schema()).is_valid(
+        {"title": "T", "objective": "O", "requirements": [named]})
+    with pytest.raises(HubError) as error:
+        await publish(hub, "Names a policy", requirements=[named])
+    assert error.value.code == "INVALID_INPUT" and "policy" in error.value.message
 
 
-def test_a_former_requirement_policy_is_no_change_of_substance():
+def test_a_contract_substance_is_all_but_its_title_context_and_priority():
     import sqlite3
 
     from formal_geyser.coordination.collaboration import (
@@ -478,10 +403,9 @@ def test_a_former_requirement_policy_is_no_change_of_substance():
         SAME_SUBSTANCE_SQL,
         contract_substance,
     )
-    stored = {"title": "T", "objective": "O", "requirements": [
-        {"key": "k", "task_id": "t1", "task_revision": 1, "artifact_id": None, "policy": "lean.proof@1"}]}
-    revised = {"title": "T2", "objective": "O", "requirements": [
+    stored = {"title": "T", "objective": "O", "priority": 1, "requirements": [
         {"key": "k", "task_id": "t1", "task_revision": 1, "artifact_id": None}]}
+    revised = {**stored, "title": "T2", "context": "More background.", "priority": 3}
     more = {**revised, "requirements": [*revised["requirements"], {"key": "j", "task_id": "t2", "task_revision": 1,
                                                                    "artifact_id": None}]}
     assert contract_substance(stored) == contract_substance(revised) != contract_substance(more)
@@ -505,24 +429,21 @@ async def rejected_candidate(hub, run):
     _, actor = await claim(hub, task, author, run)
     first = (await submit(hub, actor, attempt=1))["artifact_id"]
     await accept(hub, first, review="reject")
-    policy = (await hub.artifact(first))["candidate_binding"]["policy"]
-    return task, author, first, {"key": "result", "artifact_id": first, "policy": policy}
+    return task, author, first, {"key": "result", "artifact_id": first}
 
 
 async def test_a_requirement_naming_a_corrected_candidate_is_met_by_its_newest_version(file_hub):
-    # In the Linux pilot 189 of 207 rejected or withdrawn candidates were corrected with
-    # `replaces`, yet a task that had required one of them could never be claimed or completed.
     hub = file_hub
     run = await start(hub)
     task, author, first, requirement = await rejected_candidate(hub, run)
 
     def met(c):
-        return hub._requirement(c, requirement), hub._possible_requirements(c, [requirement])
+        return hub._requirement(c, requirement)
     _, actor = await claim(hub, task, author, run)
     second = (await submit(hub, actor, replaces=first, attempt=2))["artifact_id"]
-    assert await hub.db.call(met) == (False, set())  # The correction still awaits its review.
+    assert not await hub.db.call(met)  # The correction still awaits its review.
     await accept(hub, second)
-    assert await hub.db.call(met) == (True, {("artifact", first)})
+    assert await hub.db.call(met)
     dependent, other = await publish(hub, "Dependent task", requirements=[requirement]), await worker(hub)
     _, actor = await claim(hub, dependent, other, run)
     result = (await submit(hub, actor, attempt=3))["artifact_id"]
@@ -533,66 +454,40 @@ async def test_a_requirement_naming_a_corrected_candidate_is_met_by_its_newest_v
 
 
 async def test_a_requirement_on_a_revision_is_met_by_one_that_only_adds_requirements(file_hub):
-    # In the Linux pilot a task's revision 3 only added a requirement to revision 1, and a task
-    # whose original revision required revision 1 could never be completed with revision 3's proof.
     hub = file_hub
     source = await command(hub, "artifact.register", {"kind": "source", "data": {}})
     await accept(hub, source["id"])
-    added = {"key": "source", "artifact_id": source["id"], "policy": "general.manual@1"}
+    added = {"key": "source", "artifact_id": source["id"]}
     run = await start(hub)
 
-    async def proved(title, first, second):
-        """A task published as `first`, revised to `second`, proved and completed; the requirement
-        on its first revision."""
-        task = await publish(hub, title, **first)
-        await command(hub, "task.revise", {"task_id": task["id"], "contract": contract(title, **second)})
+    async def proved(title, *revisions, names=1):
+        """A task published as the first of `revisions`, revised to each later one, proved and
+        completed at the last; the requirement on its revision `names`."""
+        task = await publish(hub, title, **revisions[0])
+        for later in revisions[1:]:
+            await command(hub, "task.revise", {"task_id": task["id"], "contract": contract(title, **later)})
         _, actor = await claim(hub, await hub.task(task["id"]), await worker(hub), run)
         result = await submit(hub, actor)
         await accept(hub, result["artifact_id"])
         await close_task(hub, task["id"], result["artifact_id"])
         assert (await hub.task(task["id"]))["state"] == "done"
-        return {"key": "result", "task_id": task["id"], "task_revision": 1,
-                "policy": task["contract"]["acceptance_policy"]}
+        return {"key": "result", "task_id": task["id"], "task_revision": names}
     stronger = await proved("Strengthened provider", {}, {"requirements": [added]})
     weaker = await proved("Weakened provider", {"requirements": [added]}, {})
-    assert await hub.db.call(lambda c: (hub._requirement(c, stronger), hub._requirement(c, weaker))) == (True, False)
+    dropped = await proved("Provider that dropped an addition", {}, {"requirements": [added]}, {}, names=2)
 
-
-async def test_a_wait_naming_a_rejected_candidate_follows_its_corrections(file_hub):
-    hub = file_hub
-    run = await start(hub)
-    task, author, first, requirement = await rejected_candidate(hub, run)
-
-    async def wait_on_first(objective):
-        dependent, waiter = await publish(hub, "Dependent task", objective=objective), await worker(hub)
-        _, actor = await claim(hub, dependent, waiter, run)
-        await legacy_wait(hub, {"predicate": {"mode": "all", "requirements": [requirement]},
-                                         "checkpoint": checkpoint()}, actor)
-        await quiet(hub, waiter["id"])
-        return dependent["id"]
-
-    async def wait_of(task_id):
-        [wait] = [item for item in await hub.list_continuations() if item["task_id"] == task_id]
-        return wait["state"], wait["wake_reason"]
-
-    async def correct(predecessor, review):
-        _, actor = await claim(hub, task, author, run)
-        corrected = (await submit(hub, actor, replaces=predecessor))["artifact_id"]
-        await accept(hub, corrected, review=review)
-        return corrected
-    rejected_wait = await wait_on_first("Use the first correction of the software artifact.")
-    second = await correct(first, "reject")
-    # The version the wait now stands for was rejected: its worker reconsiders it.
-    assert await wait_of(rejected_wait) == ("reconsider", "candidate_rejected")
-    accepted_wait = await wait_on_first("Use the second correction of the software artifact.")
-    assert await wait_of(accepted_wait) == ("waiting", None)
-    await correct(second, "approve")
-    assert await wait_of(accepted_wait) == ("eligible", "requirements_satisfied")
+    def read(c):
+        return [(bool(hub._results_meeting(c, item)), hub._requirement(c, item)) for item in (stronger, weaker, dropped)]
+    by_its_proof, met = zip(*await hub.db.call(read))
+    # The proof of a revision that asks less answers neither earlier revision. The completion
+    # answers for the first revision all the same: the two differ in a requirement only, and
+    # closing the task checked the first revision's requirement with the current ones
+    # (completion_requirement). A requirement added in a second revision and dropped in the third
+    # was never checked.
+    assert by_its_proof == (True, False, False) and met == (True, True, False)
 
 
 async def test_a_resubmission_of_the_same_files_corrects_the_rejected_candidate_it_names_none(file_hub):
-    # In the Linux pilot 5 corrections of the same files by the same author named no `replaces`;
-    # of the 192 that named one, 176 had such a candidate, always the one named.
     hub = file_hub
     run = await start(hub)
     task, author = await publish(hub), await worker(hub)
@@ -804,7 +699,7 @@ async def test_prerequisite_ids_are_frozen_into_attempt_and_result(file_hub):
     hub = file_hub
     source = await command(hub, "artifact.register", {"kind": "source", "data": {}})
     await accept(hub, source["id"])
-    requirements = [{"key": "precondition", "artifact_id": source["id"], "policy": "general.manual@1"}]
+    requirements = [{"key": "precondition", "artifact_id": source["id"]}]
     task, run, w = await publish(hub, requirements=requirements), await start(hub), await worker(hub)
     _, actor = await claim(hub, task, w, run)
     result = await submit(hub, actor)
@@ -850,7 +745,7 @@ async def test_unrelated_policy_rejection_preserves_other_acceptance(hub):
     record = await hub.artifact(artifact["id"])
     assert record["accepted"]
     task = await publish(hub, requirements=[{
-        "key": "input", "artifact_id": artifact["id"], "policy": "general.manual@1"}])
+        "key": "input", "artifact_id": artifact["id"]}])
     await claim(hub, task, await worker(hub), await start(hub))
 
 
@@ -942,27 +837,19 @@ async def test_revocation_during_drain_cannot_be_validated_on_a_new_basis(file_h
     assert not [item for item in await hub.list_artifacts() if item.get("task_id") == task["id"]]
 
 
-async def test_resumed_context_exposes_exact_artifact_from_old_revision(file_hub):
+async def test_context_exposes_exact_required_artifact_from_old_revision(file_hub):
     hub = file_hub
-    provider, consumer = await publish(hub, "Provider"), await publish(hub, "Consumer")
+    provider = await publish(hub, "Provider")
     run, w1, w2 = await start(hub), await worker(hub), await worker(hub)
     _, actor = await claim(hub, provider, w1, run)
     result = await submit(hub, actor)
     await accept(hub, result["artifact_id"])
+    consumer = await publish(hub, "Consumer", requirements=[{"key": "result", "artifact_id": result["artifact_id"]}])
     _, actor = await claim(hub, consumer, w2, run)
-    initial = await hub.context(w2["id"])
-    await command(hub, "context.ack", {"worker_id": w2["id"], "packet_id": initial["packet_id"]}, actor)
     await command(hub, "task.revise", {"task_id": provider["id"], "contract": contract("Provider revised")})
-    waiting = await legacy_wait(hub, {
-        "predicate": {"requirements": [{"key": "result", "artifact_id": result["artifact_id"],
-                                        "policy": provider["contract"]["acceptance_policy"]}]},
-        "checkpoint": checkpoint()}, actor)
-    await quiet(hub, w2["id"])
-    await command(hub, "continuation.resume", {
-        "continuation_id": waiting["continuation_id"], "run_id": run["id"]}, RUNNER)
     packet = await hub.context(w2["id"])
     assert result["artifact_id"] in [item["id"] for item in packet["inputs"]]
-    assert packet["resume_requirements"][0]["artifact_ids"] == [result["artifact_id"]]
+    assert packet["requirements"][0]["artifact_ids"] == [result["artifact_id"]]
     old = await hub.task(provider["id"], revision=1)
     assert old["contract"]["title"] == "Provider"
     assert old["artifacts"][0]["id"] == result["artifact_id"]
@@ -983,8 +870,6 @@ async def test_withdrawn_direct_input_marks_task_for_reconciliation(hub):
 
 
 async def test_task_set_aside_for_a_candidate_input_returns_once_it_is_published(file_hub):
-    # Task 06e70c66 in the Linux pilot: revised to read a candidate under review, it stayed set
-    # aside after the publication, and every claim was refused for three days.
     hub = file_hub
     provider, consumer = await publish(hub, "Provider"), await publish(hub, "Consumer")
     run, author, other = await start(hub), await worker(hub), await worker(hub)
@@ -1053,10 +938,9 @@ async def test_withdrawal_and_revision_notify_only_the_open_tasks_naming_them(hu
     provider = await publish(hub, "Provider")
     direct = await publish(hub, "Direct input", inputs=[source["id"]])
     named = await publish(hub, "Requires the provider", requirements=[
-        {"key": "result", "task_id": provider["id"], "task_revision": 1,
-         "policy": provider["contract"]["acceptance_policy"]}])
+        {"key": "result", "task_id": provider["id"], "task_revision": 1}])
     unrelated = await publish(hub, "Requires another artifact", requirements=[
-        {"key": "other", "artifact_id": loose["id"], "policy": provider["contract"]["acceptance_policy"]}])
+        {"key": "other", "artifact_id": loose["id"]}])
 
     async def notified(reason):
         return await hub.db.call(lambda c: sorted(row[0] for row in c.execute(

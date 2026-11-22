@@ -156,6 +156,29 @@ async def test_a_fresh_instance_takes_the_core_with_the_same_task_ids(exported, 
         await target.close()
 
 
+async def test_a_migrated_import_keeps_no_list_of_the_bundles_library(exported, tmp_path):
+    bundle, _, tasks = exported
+    plain = await new_hub(tmp_path / "plain", files=LIBRARY)
+    moved = await new_hub(tmp_path / "moved", files=LIBRARY)
+    try:
+        summary = await import_core(plain, bundle)
+        record = plain.state_dir / "core-transfer" / summary["bundle_id"]
+        assert "migrated" not in summary and (record / "library.json").is_file()
+        summary = await import_core(moved, bundle, migrated=True)
+        record = moved.state_dir / "core-transfer" / summary["bundle_id"]
+        assert summary["migrated"] is True and summary["tasks"] == 3
+        assert json.loads((record / "import.json").read_text(encoding="utf-8"))["migrated"] is True
+        assert sorted(path.name for path in record.iterdir()) == [
+            "core.json", "history-tasks.jsonl", "import.json", "references.json", "started.json"]
+        for name in ("root", "child", "waiting"):
+            context = (await moved.task(tasks[name]["id"]))["contract"]["context"]
+            assert "The Library of this instance is not the previous instance's" in context
+        assert "The Library of this instance" not in (await plain.task(tasks["root"]["id"]))["contract"]["context"]
+    finally:
+        await plain.close()
+        await moved.close()
+
+
 async def test_an_instance_with_records_of_its_own_is_refused(exported, tmp_path):
     bundle, _, _ = exported
     target = await new_hub(tmp_path / "busy", files=LIBRARY)
@@ -207,8 +230,18 @@ def test_a_carried_contract_names_what_stayed_behind_and_binds_the_new_environme
     assert context.startswith("Earlier notes.") and "revision 3, waiting" in context
     assert "published in the Library this instance starts from (Langlands/A.lean, Langlands/A.md)" in context
     assert "staged and not carried over" in context and "retired in the previous instance" in context
+    assert "was changed between the two" not in context
     crowded = carried_contract({**entry, "contract": {**entry["contract"], "context": "x" * (CONTEXT_LIMIT - 300)}},
                                carried, references, {"env-old"}, "2026-11-08")
+    assert len(crowded["context"]) <= CONTEXT_LIMIT
+    # After a migration the task is told that its Library is another one, and a published result is
+    # named by the paths it had in the previous Library.
+    moved = carried_contract(entry, carried, references, {"env-old"}, "2026-11-08", migrated=True)["context"]
+    assert "The Library of this instance is not the previous instance's" in moved
+    assert "published in the previous instance's Library (Langlands/A.lean, Langlands/A.md)" in moved
+    assert "the Library this instance starts from" not in moved
+    crowded = carried_contract({**entry, "contract": {**entry["contract"], "context": "x" * (CONTEXT_LIMIT - 300)}},
+                               carried, references, {"env-old"}, "2026-11-08", migrated=True)
     assert len(crowded["context"]) <= CONTEXT_LIMIT
 
 
@@ -237,6 +270,36 @@ async def test_a_lean_instance_must_start_from_the_bundles_library(exported, tmp
         with pytest.raises(HubError) as caught:
             _check_library(hub, bundle)
         assert caught.value.code == "CORE_LIBRARY_MISMATCH" and caught.value.details["changed"] == ["Notes/Intro.md"]
+        # A migrated Library: only the operator's word admits it, and then it is taken as it is.
+        lean, pair = "Example/A.lean", "Example/A.md"  # The fixture's Library has no Lean source: this bundle gets one.
+        sources = {**sources, lean: b"theorem a : True := trivial\n", pair: b"# A\nA true statement.\n"}
+        manifest = json.loads((bundle / "library.json").read_text(encoding="utf-8"))
+        manifest["files"] += [{"path": path, "sha256": hub.blobs.put(sources[path])} for path in (lean, pair)]
+        (bundle / "library.json").write_text(json.dumps(manifest), encoding="utf-8")
+        migrated = {**sources, **starter, lean: b"theorem a : True := by trivial\n"}
+        initialized(migrated)
+        with pytest.raises(HubError) as caught:
+            _check_library(hub, bundle)
+        assert caught.value.code == "CORE_LIBRARY_MISMATCH" and caught.value.details["changed"] == [lean]
+        assert "--migrated" in caught.value.message
+        assert _check_library(hub, bundle, migrated=True) == "env-new"
+        # Markdown rewritten, a pair removed, a pair added under another name: all as the operator left them.
+        reorganized = {path: body for path, body in migrated.items() if path not in (lean, pair)}
+        reorganized.update({"Notes/Intro.md": b"# Another Library\n", "Example/Renamed.lean": migrated[lean],
+                            "Example/Renamed.md": b"# Renamed\n"})
+        initialized(reorganized)
+        with pytest.raises(HubError) as caught:
+            _check_library(hub, bundle)
+        assert caught.value.details["counts"] == [2, 2, 1]
+        assert _check_library(hub, bundle, migrated=True) == "env-new"
+        # It reads nothing of the bundle's Library.
+        (bundle / "library.json").unlink()
+        assert _check_library(hub, bundle, migrated=True) == "env-new"
+        # An instance that is not ready is refused whatever the operator says.
+        marker.write_text(json.dumps({"format": 1, "state": "preparing"}), encoding="utf-8")
+        with pytest.raises(HubError) as caught:
+            _check_library(hub, bundle, migrated=True)
+        assert caught.value.code == "CORE_TARGET_NOT_READY"
     finally:
         await hub.close()
 
@@ -262,3 +325,24 @@ def test_taskctl_exports_and_imports_a_core(tmp_path):
     for destination in (bundle, old / "bundle"):
         refused = runner.invoke(app, ["--project", str(old), "export-core", str(destination)])
         assert refused.exit_code == 1
+
+
+async def test_the_export_carries_the_vendored_packages_beside_the_library(tmp_path):
+    files = {"Extra/A.lean": b"import Extra.B\n", "Extra/B.lean": b"", "LICENSE": b"License.\n"}
+    source = await new_hub(tmp_path / "old", files=LIBRARY)
+    try:
+        commit = source._repository().store_package(source.blobs, "Extra", source.blobs.put_json({"files": [
+            {"path": path, "sha256": source.blobs.put(body)} for path, body in sorted(files.items())]}),
+            "Vendored package Extra\n")
+        export_core(tmp_path / "old", tmp_path / "bundle")
+    finally:
+        await source.close()
+    # Where `taskctl init --from-library BUNDLE/library` takes them from.
+    beside = tmp_path / "bundle" / "library" / "external"
+    assert {path.relative_to(beside).as_posix(): path.read_bytes() for path in beside.rglob("*")
+            if path.is_file()} == {"Extra/" + name: body for name, body in files.items()}
+    library = json.loads((tmp_path / "bundle" / "library.json").read_text(encoding="utf-8"))
+    assert library["packages"] == [{"name": "Extra", "commit": commit, "files": 3}]
+    # The Library's own files are listed as before, and the packages are not among them.
+    assert {item["path"] for item in library["files"]} >= set(LIBRARY)
+    assert not [item for item in library["files"] if item["path"].startswith("external/")]

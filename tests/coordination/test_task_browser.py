@@ -272,8 +272,6 @@ async def test_task_browser_keeps_completed_reviews_and_terminal_member_labels(b
 
 @pytest.mark.asyncio
 async def test_summaries_read_together_are_those_read_alone_in_eight_statements(browser):
-    # The dashboard's overview summarized each of 573 tasks with its own statements every two
-    # seconds in the pilot: 4,519 statements and 22 to 31 s a poll on the busy service.
     from formal_geyser.coordination.task_browser import (
         _TASK_ROWS,
         _running_ids,
@@ -362,7 +360,7 @@ async def test_compact_overview_keeps_referenced_memberships_without_large_task_
     assert "artifacts" not in page["items"][0]
     assert len(str(page)) < 12_000
 
-    legacy = await read(browser, "/v1/overview")
+    legacy = await read(browser, "/v1/overview", compact="false")
     assert len(legacy["tasks"]) == 10
     full = next(item for item in legacy["tasks"] if item["id"] == task["id"])
     assert full["contract"]["context"] == marker * 1400

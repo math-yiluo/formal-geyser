@@ -1,12 +1,11 @@
 """Keep the library .olean files that checks import resident in memory.
 
 A Lean process maps the compiled files of everything it imports. When their pages are not
-in memory the import reads them from disk: in one measurement a check with typical Mathlib
-imports took 182 s instead of 13.6 s, and `import Mathlib` 469 s instead of 30 s. The
-service is long-running, so it maps the import closure of the library modules recent checks
-used, most used first and within a budget, and touches every page now and then. The pages
-are the same file pages every Lean process maps, so they stay resident for all of them. A
-mapping holds no file descriptor: Mathlib alone has thousands of .olean files.
+in memory the import reads them from disk, which takes many times as long as an import from
+memory. The service is long-running, so it maps the import closure of the library modules
+recent checks used, most used first and within a budget, and touches every page now and then.
+The pages are the same file pages every Lean process maps, so they stay resident for all of
+them. A mapping holds no file descriptor: Mathlib alone has thousands of .olean files.
 """
 from __future__ import annotations
 
@@ -92,9 +91,7 @@ class WarmSet:
             seen: set[str] = set()
             while pending:
                 module = pending.pop()
-                # A chosen closure is not walked again: walking each start's closure in full
-                # read the same Mathlib headers for every one of hundreds of imports, about
-                # 0.6 of a core in the Linux pilot.
+                # A chosen closure is not walked again.
                 if module in seen or module in kept:
                     continue
                 seen.add(module)

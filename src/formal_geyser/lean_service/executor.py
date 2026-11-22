@@ -34,14 +34,14 @@ from ..registry import (
     file_sha256,
     read_snapshot,
 )
-from ..schemas import EnvironmentRecord, LeanName
+from ..schemas import EnvironmentRecord, LeanModule, LeanName
 from ..tooling import LeanTooling, failed_check_verdict, replay_helper
 
 EXECUTOR_VERSION = 1
 
 
 class Inspection(StrictModel):
-    module: LeanName
+    module: LeanModule
     declaration: LeanName
     statement: LeanName | None = None
 
@@ -52,7 +52,7 @@ class CheckRequest(StrictModel):
     snapshot: str | None = None  # Frozen source: an official check.
     directory: str | None = None  # Working files, read in place: a development check.
     overlay: str | None = None  # A draft's working files, which take the place of the directory's.
-    modules: Annotated[list[LeanName], Field(min_length=1, max_length=MAX_SNAPSHOT_FILES)]
+    modules: Annotated[list[LeanModule], Field(min_length=1, max_length=MAX_SNAPSHOT_FILES)]
     kernel_replay: bool = True
     inspections: Annotated[list[Inspection], Field(max_length=20)] = []
 
@@ -108,10 +108,8 @@ def working_sources(directory: Path, *, max_files: int, max_bytes: int) -> dict[
     Links, hidden directories and build or tool directories are not followed; private
     notes and shared drafts live in hidden or separate directories.
 
-    The walk holds each directory open and opens each file in it without following a link, so
-    a link swapped in meanwhile is refused, never read. It took a third of the Lean service's
-    CPU in the Linux pilot to resolve each file's path component by component instead: a
-    worker's directory has a thousand Lean files.
+    The walk holds each directory open and opens each file in it without following a link, so a link
+    swapped in meanwhile is refused, never read.
     """
     from ..coordination.draft_paths import is_draft_path
     from ..coordination.graph_paths import is_graph_path
@@ -154,16 +152,137 @@ def working_sources(directory: Path, *, max_files: int, max_bytes: int) -> dict[
     return result
 
 
+class _SourceTree:
+    """One working directory's .lean files, opened one by one by relative path as working_sources
+    reads them: no link is followed, in the path or at its end, and what working_sources leaves
+    out (hidden, build and tool directories, shared drafts and graphs at the top) is not found."""
+
+    def __init__(self, directory: Path):
+        from ..coordination.draft_paths import is_draft_path
+        from ..coordination.graph_paths import is_graph_path
+
+        root = directory.resolve()
+        if not root.is_dir() or directory.is_symlink():
+            raise RegistryError("The source directory does not exist or is a link")
+        self._top_skipped = lambda name: is_draft_path(name) or is_graph_path(name)
+        self._folders: dict[str, int | None] = {"": os.open(str(root), os.O_RDONLY | os.O_DIRECTORY)}
+
+    def close(self) -> None:
+        for handle in self._folders.values():
+            if handle is not None:
+                os.close(handle)
+        self._folders.clear()
+
+    def _folder(self, relative: str) -> int | None:
+        """The open directory `relative`, or None if it is not there or is not source."""
+        if relative in self._folders:
+            return self._folders[relative]
+        parent, _, name = relative.rpartition("/")
+        above = self._folder(parent)
+        handle = None
+        if above is not None and not (name.startswith(".") or name.casefold() in SKIPPED_DIRECTORIES
+                                      or (not parent and self._top_skipped(name))):
+            try:
+                info = os.stat(name, dir_fd=above, follow_symlinks=False)
+            except FileNotFoundError:
+                info = None
+            if info is not None and stat.S_ISLNK(info.st_mode):
+                raise RegistryError("Linked directories cannot be Lean source")
+            if info is not None and stat.S_ISDIR(info.st_mode):
+                handle = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=above)
+        self._folders[relative] = handle
+        return handle
+
+    def read(self, relative: str, remaining: int) -> bytes | None:
+        """The file's bytes, or None if the directory has no such source; more than `remaining`
+        bytes is an error, as in working_sources."""
+        if not _lean_paths([relative]):
+            return None
+        relative_path(relative)
+        parent, _, name = relative.rpartition("/")
+        folder = self._folder(parent)
+        if folder is None:
+            return None
+        try:
+            info = os.stat(name, dir_fd=folder, follow_symlinks=False)
+        except FileNotFoundError:
+            return None
+        if stat.S_ISLNK(info.st_mode):
+            raise ValueError("Linked artifact paths are not allowed")
+        if not stat.S_ISREG(info.st_mode) or info.st_size > remaining:
+            raise RegistryError("The Lean sources exceed the snapshot byte limit")
+        handle = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=folder)
+        with open(handle, "rb") as stream:
+            body = stream.read(remaining + 1)
+        if len(body) > remaining:
+            raise RegistryError("The Lean sources exceed the snapshot byte limit")
+        return body
+
+
+def closure_sources(directory: Path, overlay: Path | None, modules: list[str], *, max_files: int,
+                    max_bytes: int) -> tuple[dict[str, bytes], set[str]]:
+    """The requested modules and the project modules they import, read in place, and the modules
+    they import from outside the project. A development check of a module compiles nothing else, so
+    nothing else is read. A draft's files (`overlay`) take the place of the directory's."""
+    from ..mathematical_artifacts import module_imports
+
+    trees = [_SourceTree(tree) for tree in ((overlay, directory) if overlay is not None else (directory,))]
+    try:
+        sources: dict[str, bytes] = {}
+        outside: set[str] = set()
+        total = 0
+        pending = list(reversed(modules))
+        seen: set[str] = set()
+        while pending:
+            module = pending.pop()
+            if module in seen:
+                continue
+            seen.add(module)
+            try:
+                path = module_path(module)
+            except ValueError:
+                outside.add(module)  # Not a name a project file can have: Lean reports it.
+                continue
+            body = None
+            for tree in trees:
+                body = tree.read(path, max_bytes - total)
+                if body is not None:
+                    break
+            if body is None:
+                if module in modules:
+                    raise RegistryError(f"Missing source module: {module}")
+                outside.add(module)
+                continue
+            if len(sources) >= max_files:
+                raise RegistryError("The source has more Lean files than the snapshot limit")
+            total += len(body)
+            sources[path] = body
+            try:
+                pending.extend(sorted(module_imports(body.decode("utf-8-sig")), reverse=True))
+            except (ValueError, UnicodeDecodeError):
+                continue  # The check reports it.
+        return dict(sorted(sources.items())), outside
+    finally:
+        for tree in trees:
+            tree.close()
+
+
 def prepared_sources(blobs: str, snapshot: str | None, directory: str | None, overlay: str | None,
-                     max_files: int, max_bytes: int, modules: list[str]) -> tuple[dict[str, bytes], dict[str, Any],
-                                                                                 dict[str, float]]:
+                     max_files: int, max_bytes: int, modules: list[str],
+                     closure: bool = False) -> tuple[dict[str, bytes], dict[str, Any], dict[str, float]]:
     """A check's sources, their digest and library imports, the places that turn the heartbeat
     limit off, and each step's seconds. It reads and scans the whole Library, so run_check runs
-    it in one bookkeeping call (offload)."""
+    it in one bookkeeping call (offload). With `closure`, for a development check that a session
+    serves, the sources are only the modules and the project modules they import
+    (closure_sources), and the digest and the library imports are theirs."""
     timings: dict[str, float] = {}
+    outside: set[str] | None = None
     with timed(timings, "sources"):
         if snapshot is not None:
             sources = snapshot_sources(BlobStore(Path(blobs)), snapshot, max_files=max_files, max_bytes=max_bytes)
+        elif closure:
+            sources, outside = closure_sources(Path(str(directory)), Path(overlay) if overlay is not None else None,
+                                               modules, max_files=max_files, max_bytes=max_bytes)
         else:
             sources = working_sources(Path(str(directory)), max_files=max_files, max_bytes=max_bytes)
             if overlay is not None:
@@ -176,7 +295,7 @@ def prepared_sources(blobs: str, snapshot: str | None, directory: str | None, ov
     found: dict[str, Any] = {}
     with timed(timings, "digest"):
         found["sources_sha256"] = digest({path: hashlib.sha256(body).hexdigest() for path, body in sources.items()})
-        found["library_imports"] = sorted(library_imports(sources))
+        found["library_imports"] = sorted(library_imports(sources) if outside is None else outside)
     with timed(timings, "heartbeats"):
         found["unlimited"] = unlimited_heartbeats(sources, modules)
     return sources, found, timings
@@ -203,8 +322,7 @@ def project_closure(sources: dict[str, bytes], modules: list[str]) -> set[str]:
 
 
 # Lean's heartbeat limit bounds each declaration's elaboration; turned off, one that does not end
-# runs without end. In the Linux pilot a development check with `maxHeartbeats 0` ran for over 20
-# minutes and grew to 14 GB before it was cancelled. A finite limit, however high, still ends.
+# runs without end. A finite limit, however high, still ends.
 _UNLIMITED_HEARTBEATS = re.compile(r"\bset_option\s+(?:synthInstance\.)?maxHeartbeats\s+0(?![0-9_.])")
 UNLIMITED_HEARTBEATS = ("`set_option maxHeartbeats 0` turns Lean's heartbeat limit off, so a declaration whose "
                         "elaboration does not end runs without end; the Lean service does not run it. A timeout "
@@ -242,6 +360,8 @@ def unlimited_heartbeats(sources: dict[str, bytes], modules: list[str]) -> list[
     messages = []
     for module in sorted(project_closure(sources, modules)):
         path = module_path(module)
+        if b"maxHeartbeats" not in sources[path]:
+            continue  # Nothing to find: its comments need not be blanked.
         code = _without_comments(sources[path].decode("utf-8-sig", errors="replace"))
         for match in _UNLIMITED_HEARTBEATS.finditer(code):
             line = code.count("\n", 0, match.start()) + 1
@@ -336,7 +456,8 @@ def memory_limited(request: CheckRequest, lane: str, limit_gib: float, observed:
                   "bound by heartbeats, may grow without bound.")
     if not by_system:
         stopped = f"Stopped: a Lean process held {held}, past the limit of {limit_gib:g} GiB"
-    # The process error makes a client reading results with earlier code take it as unavailable too.
+    # The process error makes a reader that does not know `memory_limited` take it as unavailable
+    # too.
     compilation = {"ok": False, "proof_accepted": False, "validation_method": "lean-service", "reason": reason,
                    "process": {"memory_limited": True, "memory": observed, "error": stopped,
                                **({"ended_by_system": True} if by_system else {})},
@@ -352,7 +473,8 @@ def memory_limited(request: CheckRequest, lane: str, limit_gib: float, observed:
     return found
 
 
-def _timed_out(result: dict) -> bool:
+def timed_out(result: dict) -> bool:
+    """Whether one of the check's processes, or its session check, was stopped at its time."""
     compilation = result.get("compilation") or {}
     reports = [compilation, compilation.get("kernel_replay") or {}, *result.get("inspections", [])]
     return any((report.get("process") or {}).get("timed_out") for report in reports)
@@ -406,7 +528,9 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
                     sessions=None, owner: str | None = None, time_limit: float | None = None,
                     time_limit_reason: str | None = None, build_slots: int | None = None) -> dict:
     """The check's result; a rejection of the input is a result too. A development check of one
-    module goes to the owner's resident session when `sessions` can serve it. Sources that turn
+    module goes to the owner's resident session when `sessions` can serve it, and any other
+    development check builds in that session's directory; both read only the modules and the
+    project modules they import. Sources that turn
     Lean's heartbeat limit off are refused unrun. `time_limit` is the seconds of the check's own
     time, its suspended time not counted: whichever of its Lean processes, or its session check,
     is running when it runs out is stopped, and the check ends unavailable with
@@ -435,21 +559,30 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
             result["definitive"] = False
             return result
         limits = environment.limits
-        preparing = time.monotonic()
-        sources, found, steps = await offload.call(
-            prepared_sources, request.blobs, request.snapshot, request.directory, request.overlay,
-            limits.snapshot_file_limit, limits.snapshot_bytes, list(request.modules))
-        # Handing the sources back counts toward reading them.
-        steps["sources"] = round(steps["sources"] + max(0.0, time.monotonic() - preparing - sum(steps.values())), 3)
-        timings.update(steps)
-        result["sources_sha256"], result["library_imports"] = found["sources_sha256"], found["library_imports"]
-        unlimited = found["unlimited"]
+        served = sessions is not None and bool(owner) and sessions.eligible(request)
+        # A development check no server answers builds in its worker's own directory.
+        private = sessions is not None and bool(owner) and not served and sessions.buildable(request)
+
+        async def prepare(closure: bool) -> tuple[dict[str, bytes], list[dict]]:
+            preparing = time.monotonic()
+            sources, found, steps = await offload.call(
+                prepared_sources, request.blobs, request.snapshot, request.directory, request.overlay,
+                limits.snapshot_file_limit, limits.snapshot_byte_limit, list(request.modules), closure)
+            # Handing the sources back counts toward reading them.
+            steps["sources"] = round(steps["sources"] + max(0.0, time.monotonic() - preparing - sum(steps.values())), 3)
+            for step, seconds in steps.items():
+                timings[step] = round(timings.get(step, 0.0) + seconds, 3)
+            result["sources_sha256"], result["library_imports"] = found["sources_sha256"], found["library_imports"]
+            return sources, found["unlimited"]
+
+        # A development check reads only its modules and the project modules they import.
+        sources, unlimited = await prepare(served or private)
         if unlimited:
             result["compilation"] = _refused(request, sources, unlimited, reason=UNLIMITED_HEARTBEATS)
             result["inspections"] = []
             result["definitive"] = definitive(result)
             return result
-        if sessions is not None and owner and sessions.eligible(request):
+        if served:
             from .sessions import CheckTimedOut, SessionFailed
 
             try:
@@ -474,9 +607,20 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
                 return result
             except SessionFailed as error:
                 result["session_fallback"] = str(error)  # The ordinary build answers instead.
+                unavailable = getattr(runner, "session_unavailable", None)
+                if callable(unavailable):
+                    unavailable()  # It takes no place in the session pool any more.
+                # A build slot holds the whole project: read all of it, as a check no session serves.
+                sources, unlimited = await prepare(False)
+                if unlimited:
+                    result["compilation"] = _refused(request, sources, unlimited, reason=UNLIMITED_HEARTBEATS)
+                    result["inspections"] = []
+                    result["definitive"] = definitive(result)
+                    return result
         compiling = time.monotonic()
-        async with tooling.compilation(sources, request.modules, kernel_replay=request.kernel_replay,
-                                       threads=threads) as compilation:
+        async with (sessions.build(tooling, request, sources, owner=owner, threads=threads) if private
+                    else tooling.compilation(sources, request.modules, kernel_replay=request.kernel_replay,
+                                             threads=threads)) as compilation:
             timings["compilation"] = round(time.monotonic() - compiling, 3)
             result["compilation"] = compilation
             result["inspections"] = []
@@ -490,7 +634,7 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
             releasing = time.monotonic()
         # Releasing the slot also waits for the cache maintenance that ran beside the build.
         timings["release"] = round(time.monotonic() - releasing, 3)
-        if time_limit is not None and remaining() <= 1.0 and _timed_out(result):
+        if time_limit is not None and remaining() <= 1.0 and timed_out(result):
             result["compilation"]["reason"] = time_limit_reason or stopped_reason("", time_limit)
         # The registered environment is unchanged after the build too.
         with timed(timings, "library_check"):

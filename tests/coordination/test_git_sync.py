@@ -89,8 +89,11 @@ class MemoryTransport:
             raise GitSyncError("Synthetic offline remote")
         return self.branches.get(branch)
 
-    def files(self, commit):
-        return dict(self.commits[commit])
+    def files(self, commit, directory=None):
+        files = dict(self.commits[commit])
+        if directory is None:
+            return files
+        return {name[len(directory) + 1:]: body for name, body in files.items() if name.startswith(directory + "/")}
 
     async def _publish(self, branch, files, expected_head, message):
         if self.branches.get(branch) != expected_head:

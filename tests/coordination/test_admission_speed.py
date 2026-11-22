@@ -1,7 +1,4 @@
-"""Admission reads only what it may admit and leaves Library checkouts to the activation.
-
-In the Linux pilot one selection ran about 1,100 statements, each slow on the busy coordination
-thread, and every admission waited about 20 s for its worker's Library checkout."""
+"""Admission reads only what it may admit and leaves Library checkouts to the activation."""
 import asyncio
 
 from formal_geyser.coordination.batch_integration import BATCH_DELAY_MS
@@ -141,8 +138,6 @@ async def admission_cost(hub, run, monkeypatch):
 
 
 async def test_with_every_session_in_use_admission_reads_no_open_task(batch_case, monkeypatch):  # noqa: F811
-    # In the pilot (Codex 45 of 45, 26 open tasks, 43 idle workers) each pass read every open
-    # task in full to place nobody: about 800 statements, two to three seconds.
     hub, run, _ = batch_case
     await open_pool(hub, run, sessions=1)
     result, statements, read = await admission_cost(hub, run, monkeypatch)
@@ -150,8 +145,8 @@ async def test_with_every_session_in_use_admission_reads_no_open_task(batch_case
 
 
 async def test_while_a_decision_runs_admission_reads_no_task_that_waits_for_one(batch_case, monkeypatch):  # noqa: F811
-    # With free sessions and idle workers, every pass during a decision read each open task in
-    # full and checked each idle worker for each: about 6,100 statements for 26 tasks and 43 workers.
+    # With free sessions and idle workers, a pass during a decision reads no open task in full and
+    # does not check each idle worker for each task.
     hub, run, _ = batch_case
     pool = await open_pool(hub, run, sessions=100)
     monkeypatch.setattr(hub, "_spacing_blocked", lambda c: set())
@@ -164,8 +159,7 @@ async def test_while_a_decision_runs_admission_reads_no_task_that_waits_for_one(
 
 
 async def test_a_pass_during_a_decision_does_not_grow_with_the_open_tasks(batch_case, monkeypatch):  # noqa: F811
-    # Each open task's decisions and executors were read one task at a time: about 1,000
-    # statements a pass that admitted nothing with the pilot's 323 open tasks.
+    # A pass reads the open tasks' decisions and executors together, not one task at a time.
     hub, run, _ = batch_case
     await open_pool(hub, run, sessions=100, tasks=4)
     monkeypatch.setattr(hub, "_spacing_blocked", lambda c: set())

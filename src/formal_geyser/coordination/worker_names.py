@@ -228,11 +228,9 @@ class WorkerNames:
 
     def _display_names(self, c) -> dict[str, str]:
         """Every agent's display name, by ID. A name is fixed when its worker is created (numbers
-        are immutable), so only the workers added since the last call are read: every tool result
-        is presented with these names, and reading all 1,858 of the Linux pilot's workers each
-        time took 2-3 s a call, 60-70 calls in 5 minutes (and up to 30 s each for 3,100 workers
-        while snapshots held the interpreter lock). The mapping returned is shared and never
-        changed; a new one replaces it."""
+        are immutable), so only the workers added since the last call are read: every tool result is
+        presented with these names. The mapping returned is shared and never changed; a new one
+        replaces it."""
         lock = self.__dict__.setdefault("_display_name_lock", threading.Lock())
         with lock:
             seen, last, names = self.__dict__.get("_display_name_cache", (0, None, {}))

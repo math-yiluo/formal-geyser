@@ -24,9 +24,8 @@ HISTORY_RETRY_SECONDS = 30.0
 # and so are integration checkouts no batch uses, at once when a batch lets one go
 # (batch_integration.reclaim_integration_workspaces).
 RECLAIM_SECONDS = 600.0
-# A run whose passes start nothing (paused, or every account held or full) is looked at again
-# after 1, 2, 4 and 8 s, then every IDLE_MAX_SECONDS, until a command wakes it. Every second, as
-# before, an idle run read its controls three times and checked all due work (Linux pilot).
+# A run whose passes start nothing (paused, or every account held or full) is looked at again after
+# 1, 2, 4 and 8 s, then every IDLE_MAX_SECONDS, until a command wakes it.
 IDLE_MAX_SECONDS = 10.0
 WAKE_COMMANDS = frozenset({
     "task.publish", "task.revise", "task.retire", "task.pause", "task.wait",
@@ -41,8 +40,7 @@ WAKE_COMMANDS = frozenset({
     "task.complete.feedback", "task.complete.feedback_unavailable", "task.complete.finalize", "task.complete.cancel",
     "task.leave", "task.invite_back", "helper.reconcile", "task.claim",
 })
-# The operator's commands that claim work for a worker. Only a pass launches the claim: in the
-# Linux pilot a task.join left Worker 303's claim running for eight hours without an activation.
+# The operator's commands that claim work for a worker. Only a pass launches the claim.
 CLAIM_COMMANDS = frozenset({"task.join", "task.claim"})
 
 

@@ -1,4 +1,5 @@
-"""Claude Code workers through the pinned Agent SDK, billed only to a Claude subscription.
+"""Claude Code workers through the pinned Agent SDK, billed to a Claude subscription, or on an
+API key profile to its Claude Console key.
 
 Each activation starts ``claude_bridge`` as an owned process tree. The bridge speaks the
 app-server subset that CodexHarness already drives (turns, tool calls, usage, compaction,
@@ -66,30 +67,41 @@ class ClaudeHarness(CodexHarness):
     # Claude Code's compaction summarizes the conversation's inputs too: the next tool result
     # brings the current task view again.
     compaction_keeps_inputs = False
-    # The subscription profile this activation signs in with (claude_profiles); its usage limits
-    # are reported for it.
+    # The profile this activation signs in with (claude_profiles); its usage limits are reported
+    # for it.
     claude_profile: str | None = None
+    # An API key profile's key file, which Claude Code reads itself; None on a subscription profile.
+    claude_api_key: str | None = None
+    # Whose key that is (claude_profiles.key_provider): on "openai" the session runs on the
+    # configured OpenAI model through a gateway of its own, which reads the key (claude_bridge).
+    claude_provider: str | None = None
 
     def __init__(self, config: ClaudeConfig, *, command: Sequence[str] | None = None,
                  prepared_environment: dict[str, Any] | None = None, protected: Sequence[str] = ()):
         super().__init__(config, command=command, prepared_environment=prepared_environment,  # type: ignore[arg-type]
                          protected=protected)
         self._rate_limit_handler: Callable[[dict[str, Any]], Awaitable[None]] | None = None
+        self._cost_handler: Callable[[dict[str, Any]], Awaitable[None]] | None = None
 
     def set_rate_limit_handler(self, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
         """Receive each change of a usage window's state that Claude Code reports."""
         self._rate_limit_handler = handler
 
+    def set_cost_handler(self, handler: Callable[[dict[str, Any]], Awaitable[None]]) -> None:
+        """Receive the dollars each turn on an API key profile spent ({"costUsd": ...})."""
+        self._cost_handler = handler
+
     async def _notification(self, method: str, params: dict[str, Any]) -> None:
-        if method != "account/rateLimit":
+        handlers = {"account/rateLimit": self._rate_limit_handler, "account/cost": self._cost_handler}
+        if method not in handlers:
             await super()._notification(method, params)
             return
-        if (self._rate_limit_handler is not None and self.session is not None
-                and params.get("threadId") == self.session.thread_id):
+        handler = handlers[method]
+        if handler is not None and self.session is not None and params.get("threadId") == self.session.thread_id:
             try:
-                await self._rate_limit_handler(params)
+                await handler(params)
             except Exception as error:
-                # Usage is observation: a turn never fails for it.
+                # Usage and spending are observation: a turn never fails for them.
                 logger.warning("Claude usage observation failed: %s", type(error).__name__)
 
     @staticmethod
@@ -104,6 +116,18 @@ class ClaudeHarness(CodexHarness):
         if not self.config.home:
             raise ValueError("claude.home must name the directory that holds the Claude subscription sign-in")
         return Path(self.config.home).expanduser().resolve()
+
+    def _openai_params(self) -> dict[str, Any] | None:
+        """The bridge's `openai` parameters on an OpenAI profile: the key file the gateway reads,
+        the models and their limits and prices; None on any other profile."""
+        if self.claude_provider != "openai":
+            return None
+        gateway = self.config.openai
+        if gateway is None or self.claude_api_key is None:
+            raise ValueError("An OpenAI profile needs [claude.openai] and its key file")
+        return {"keyFile": self.claude_api_key, "model": gateway.model, "smallModel": gateway.small_model,
+                "baseUrl": gateway.base_url, "efforts": dict(gateway.efforts),
+                "models": {name: spec.model_dump(mode="json") for name, spec in gateway.models.items()}}
 
     def process_environment(self) -> dict[str, str]:
         """The bridge's environment: no API-billing credential, only the configured sign-in home."""
@@ -134,14 +158,17 @@ class ClaudeHarness(CodexHarness):
         workspace.mkdir(parents=True, exist_ok=True)
         environment = self.process_environment()
         Path(environment["CLAUDE_CONFIG_DIR"]).mkdir(parents=True, exist_ok=True)
+        openai = self._openai_params()
         rpc = await self._start_host(workspace, environment)
         effective: dict[str, Any] = {
             "backend": "claude", "sdk_version": self.config.sdk_version,
             "cli_version": self.config.cli_version, "executable": self.config.executable,
-            "model": self.config.model, "effort": self.config.effort,
+            "model": openai["model"] if openai is not None else self.config.model, "effort": self.config.effort,
+            "provider": self.claude_provider,
             "allowed_domains": list(self.config.allowed_domains), "protected_reads": list(self.protected),
             "workspace": str(workspace), "instructions": instructions,
             "claude_home": environment["CLAUDE_CONFIG_DIR"], "claude_profile": self.claude_profile,
+            "claude_api_key_file": self.claude_api_key,
         }
         self._record_environment(effective, thread_id, tools)
         try:
@@ -161,6 +188,10 @@ class ClaudeHarness(CodexHarness):
                 "cliPath": self.config.executable, "cliVersion": self.config.cli_version,
                 "maxFrameBytes": self.config.max_frame_bytes,
             }
+            if openai is not None:
+                params["openai"] = openai
+            elif self.claude_api_key is not None:
+                params["apiKeyFile"] = self.claude_api_key
             if thread_id is None:
                 method = "thread/start"
                 params["tools"] = list(tools)

@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from .collaboration import completion_requirement, requirement_where
 from .config import codex_profiles_equal, load_config
 from .content import NativeContentStore
 from .local_operator import bearer, loopback_url
@@ -86,30 +87,21 @@ def _rows(connection: sqlite3.Connection, sql: str, values=()) -> list[dict]:
 
 
 def _collaboration_rows(connection: sqlite3.Connection) -> dict[str, dict]:
-    return {row["task_id"]: dict(row) for row in connection.execute("SELECT * FROM task_collaboration")}
+    return {row["task_id"]: dict(row) for row in connection.execute("SELECT task_id,host_task_id FROM task_collaboration")}
 
 
 def _requirement_holds(connection: sqlite3.Connection, requirement: dict) -> bool:
-    completion = ""
-    if requirement.get("artifact_id"):
-        # The artifact's newest version, as the hub reads it.
-        where, arguments = "a.id=(" + LATEST_VERSION_SQL + ")", [requirement["artifact_id"]]
-    else:
-        where, arguments = "a.task_id=? AND a.task_revision=?", [
-            requirement.get("task_id"), requirement.get("task_revision")
-        ]
-        completion = (
-            " AND EXISTS(SELECT 1 FROM candidate_bindings cb WHERE cb.artifact_id=a.id AND cb.completion=1)"
-            " AND NOT EXISTS(SELECT 1 FROM attempts active WHERE active.task_id=a.task_id "
-            "AND active.task_revision=a.task_revision AND active.ended_at IS NULL)"
-        )
+    """Whether the requirement is met, by the hub's own conditions: an accepted artifact
+    (requirement_where), or the named task's standing completion (completion_requirement).
+    The hub also checks that the artifacts' inputs are still available."""
+    where, arguments = requirement_where(requirement)
     return connection.execute(
         "SELECT 1 FROM artifacts a JOIN evidence e ON e.artifact_id=a.id WHERE "
-        + where + completion + " AND a.status='accepted' AND e.verdict='accepted' "
+        + where + " AND a.status='accepted' AND e.verdict='accepted' "
         "AND e.qualifications_json='[]' AND e.sequence=(SELECT MAX(e2.sequence) "
         "FROM evidence e2 WHERE e2.artifact_id=a.id AND e2.policy=e.policy) LIMIT 1",
         arguments,
-    ).fetchone() is not None
+    ).fetchone() is not None or completion_requirement(connection, requirement) is not None
 
 
 def _blocked_requirement(connection: sqlite3.Connection, requirement: dict) -> dict | None:
@@ -139,6 +131,9 @@ def _blocked_requirement(connection: sqlite3.Connection, requirement: dict) -> d
             (requirement.get("task_id"), requirement.get("task_revision")),
         ).fetchone() is None:
             reason["code"] = "provider_revision_missing"
+        elif row["state"] == "done" and connection.execute(
+                "SELECT 1 FROM completion_evidence_invalidations WHERE task_id=?", (requirement.get("task_id"),)).fetchone():
+            reason["code"] = "provider_evidence_invalidated"  # Its completion no longer stands: a repair task has it.
         elif row["current_revision"] != requirement.get("task_revision"):
             reason["code"] = "historical_provider_receipt_missing"
         elif row["state"] == "retired":
@@ -250,7 +245,10 @@ def _read_interruptions(connection: sqlite3.Connection, project: Path) -> dict:
                 )
                 if matches and _requirement_holds(connection, {"artifact_id": ref}):
                     return True
-            return False
+            # Met at the claim by the named task's completion (the hub's _interruption_inputs): the
+            # attempt bound the results it cites, which are none when it cites the Library alone.
+            cited = completion_requirement(connection, requirement)
+            return cited is not None and set(cited["artifact_ids"]).issubset(artifacts)
 
         contract_row = connection.execute(
             "SELECT contract_json FROM task_revisions WHERE task_id=? AND revision=?",
@@ -268,13 +266,7 @@ def _read_interruptions(connection: sqlite3.Connection, project: Path) -> dict:
             prior = connection.execute(
                 "SELECT predicate_json FROM continuations WHERE id=?", (row["continuation_id"],)
             ).fetchone()
-            if prior:
-                predicate = json.loads(prior["predicate_json"])
-                # A wait on subscriptions, validations or an answer has no requirement to re-check.
-                checks = [bound(req) for req in predicate.get("requirements", [])]
-                if checks and not (all(checks) if predicate.get("mode", "all") == "all" else any(checks)):
-                    reasons.append("original_wait_evidence_changed")
-            else:
+            if not prior:
                 reasons.append("original_wait_unavailable")
         snapshot = row["snapshot"]
         if not isinstance(snapshot, str) or re.fullmatch(r"[0-9a-f]{64}", snapshot) is None:
@@ -348,7 +340,7 @@ def read_database(project: Path, run_id: str | None = None) -> dict[str, Any]:
             turns = _rows(connection,
                 "SELECT * FROM turn_intents WHERE state IN ('prepared','sending','bound','uncertain') "
                 "AND (? IS NULL OR run_id=?) ORDER BY created_at,id", (selected_id, selected_id))
-            continuations = _read_continuations(connection, tasks, dependency_edges)
+            continuations = _read_continuations(connection, tasks)
             events = _rows(connection,
                 "SELECT sequence,kind,object_id,task_id,worker_id,created_at "
                 "FROM events ORDER BY sequence DESC LIMIT 30")
@@ -454,7 +446,7 @@ def _read_tasks(connection: sqlite3.Connection, project: Path, dependency_edges:
             runnable = sum(bool(m["executor"] and m["runnable"] and m["state"] == "idle"
                                 and m["active_attempt"] is None) for m in members)
             row["collaboration"] = {
-                "host_task_id": team["host_task_id"], "governance": team["governance"],
+                "host_task_id": team["host_task_id"],
                 "member_count": len(members), "runnable_members": runnable,
                 "members": members[:100], "members_truncated": len(members) > 100,
                 "pending_reviews": pending_reviews[:100],
@@ -516,33 +508,26 @@ def _read_workers(connection: sqlite3.Connection, run_id: str | None) -> list[di
     return workers
 
 
-def _read_continuations(connection: sqlite3.Connection, tasks: list[dict],
-                        dependency_edges: dict[str, set[str]]) -> list[dict]:
-    """Open waits and what blocks them, also recorded on their tasks."""
+def _read_continuations(connection: sqlite3.Connection, tasks: list[dict]) -> list[dict]:
+    """Open waits, also recorded on their tasks. A wait names no task or artifact requirement, so
+    nothing outside blocks it: what it waits for is its own (a subscription, a submission's result,
+    an answer)."""
     continuations = _rows(connection,
         "SELECT id,task_id,task_revision,preferred_worker,state,wake_reason,created_at,predicate_json "
         "FROM continuations WHERE state IN ('waiting','eligible','reconsider') ORDER BY created_at,id")
     task_map = {task["id"]: task for task in tasks}
     for continuation in continuations:
         predicate = json.loads(continuation.pop("predicate_json"))
-        reasons = _blocked_reasons(connection, predicate.get("requirements", []))
         continuation["wait_mode"] = predicate.get("mode", "all")
-        if continuation["wait_mode"] == "any" and len(reasons) < len(predicate.get("requirements", [])):
-            reasons = []
-        continuation["blocked_reasons"] = reasons
+        continuation["blocked_reasons"] = []
         task = task_map.get(continuation["task_id"])
         if (task and task.get("collaboration")
                 and task["current_revision"] == continuation["task_revision"]):
             task.setdefault("member_waits", []).append({
                 "worker_id": continuation["preferred_worker"], "continuation_id": continuation["id"],
                 "state": continuation["state"], "wait_mode": continuation["wait_mode"],
-                "blocked_reasons": reasons,
+                "blocked_reasons": [],
             })
-        if (task and task["current_revision"] == continuation["task_revision"]
-                and not task.get("collaboration")):
-            task["blocked_reasons"].extend(reasons)
-            if continuation["wait_mode"] == "all" and task["state"] in {"ready", "waiting"}:
-                dependency_edges.setdefault(task["id"], set()).update(_dependency_targets(reasons))
     return continuations
 
 

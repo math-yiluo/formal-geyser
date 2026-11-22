@@ -46,7 +46,7 @@ class Outliving(GeneralPlugin):
 
 
 def finished(hub, artifact_id):
-    return hub.db.call(lambda c: hub._satisfied(c, {"mode": "all", "requirements": [], "validations": [artifact_id]}, waiter=None))
+    return hub.db.call(lambda c: hub._satisfied(c, {"mode": "all", "validations": [artifact_id]}, waiter=None))
 
 
 async def test_a_long_validation_is_queued_reported_and_finished_by_the_driver(native_runtime):

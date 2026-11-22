@@ -18,7 +18,7 @@ import os
 import shutil
 import time
 from collections import deque
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 from uuid import uuid4
@@ -29,42 +29,71 @@ from ..coordination.storage import collected_thread_call, digest
 from ..lake_dedupe import SlotDeduper
 from ..process import ProcessRunner, process_environment
 from . import machine as machine_module
-from .executor import JobSpec, content_key, memory_limited, run_check, stopped_reason
+from .executor import JobSpec, content_key, memory_limited, run_check, stopped_reason, timed_out
 from .osjobs import JobGroup
+from .permits import Held, Permits, stand_in
 from .sandbox import Unsandboxed
-from .scheduler import CLASSES, GIB, Job, Machine, Policy, plan, rank
+from .scheduler import (
+    CLASSES,
+    GIB,
+    Job,
+    Machine,
+    Policy,
+    allowances,
+    idle_allowances,
+    plan,
+    rank,
+    spare_memory,
+)
 from .sessions import SessionPool
 from .store import Store
 from .warm import WarmSet
 
 logger = logging.getLogger(__name__)
-# Per Lean process, until jobs like it have been measured. In the Linux pilot a measured check's
-# peak was 1.3 GiB private and 1.4 to 1.7 GiB committed, nearly whatever it checked: these are
-# its 90th percentiles, and the least a Lean process is assumed to take is below them.
+# What the operator may change while the service runs (LeanService.set_settings), and what takes
+# a restart of the service to change. The operator's values are kept in the store and stand in
+# for project.toml's until they are reset.
+LIVE_SETTINGS = ("integrator_first", "integrator_min_threads", "integrator_spare_threads", "integrator_threads",
+                 "validation_threads", "validation_idle_threads", "validation_slots", "per_owner", "compile_threads")
+RESTART_SETTINGS = ("compile_permits",)
+# Per Lean process, until jobs like it have been measured.
 DEFAULT_MEMORY, DEFAULT_COMMIT = 27 * GIB // 20, 33 * GIB // 20  # 1.35 and 1.65 GiB
 MIN_MEMORY, MIN_COMMIT = GIB, 5 * GIB // 4
+# A development check that a resident session serves is sized by what its session held.
+SESSION_MEMORY, SESSION_COMMIT = MIN_MEMORY, MIN_COMMIT  # One on modules no session has measured.
+SESSION_MIN_MEMORY, SESSION_MIN_COMMIT = GIB // 2, 3 * GIB // 4
+# A job's committed memory is its private memory, resident or swapped out, and the scheduler
+# compares its size with exactly that. A recorded size is taken at no more than this many times the
+# job's memory.
+COMMIT_OVER_MEMORY = 1.5
 DEFAULT_SECONDS = {"interactive": 60.0, "official": 180.0, "integrator": 900.0}
 SAFETY = 1.15  # Estimates are the last observed peak with this margin.
-CLIENT_SECONDS = 60.0  # A development check nobody has asked about for this long is abandoned.
+# A development check nobody has asked about for this long is abandoned. A waiting client asks every
+# 25 s (client.POLL_SECONDS), asks again after a poll that timed out for as long as this
+# (client.UNANSWERED_SECONDS), and cancels the check itself when it stops waiting; this is for a
+# client that is gone. It must outlast a client that only stands still.
+CLIENT_SECONDS = 300.0
 SAMPLE_SECONDS = 10.0
 TICK_SECONDS = 1.0
 # A validation's build keeps the threads its CPU over this long shows it uses, plus one
 # (_release_idle_threads): its Lake build may start no more processes than it was given, so this
 # overcommits the machine by at most a validation's few threads (validation_threads).
 RELEASE_WINDOW_SECONDS = 120.0
+# A build that kept fewer threads than it started with has them back once its CPU over this long
+# shows it uses what it kept: its Lake may still start as many processes as it was started with.
+REGAIN_WINDOW_SECONDS = 20.0
 # A reading of free memory serves this long while the next ones fail; past it free memory is
 # unknown and nothing starts or resumes: taken as unlimited, it would start every queued check.
 MEASUREMENT_SECONDS = 30.0
 # A job's cgroup that could not be removed is tried again after this long, doubling to the most.
 CLEANUP_SECONDS, CLEANUP_MAX_SECONDS = 5.0, 300.0
-# A job that could not start (its scratch directory could not be made: on 2026-11-05 the Linux
-# pilot's disk was full) stays queued and is tried again after this long, doubling to the most;
+# A job that could not start stays queued and is tried again after this long, doubling to the most;
 # meanwhile other jobs may start.
 START_RETRY_SECONDS, START_RETRY_MAX_SECONDS = 1.0, 60.0
-# bwrap, which the Codex sandbox runs, refuses a command of more than 9,000 arguments in all. On
-# 2026-11-01 a validation in the Linux pilot passed one Lake target for each of 9,429 modules (the
-# Library's 8,674 and a candidate's 755) and failed before Lean ran. A longer command reads its
-# arguments from a file instead (argument_file_command).
+# bwrap, which the Codex sandbox runs, refuses a command of more than 9,000 arguments in all. A
+# longer command reads its arguments from a file instead (argument_file_command). Its shell still
+# hands them to the program in one exec, which Linux limits to 2 MiB of arguments and environment: a
+# build names only the modules no other one imports (lake_build.lake_targets).
 ARGUMENT_FILE_LIMIT = 1000
 # A job's cgroup may hold, in memory, `process_memory_gib` for each of its threads and this much
 # beside: the Library .olean pages it reads are charged to the first cgroup that reads them, and
@@ -123,10 +152,18 @@ async def carried_out(awaitable):
 
 
 def estimate_key(spec: JobSpec) -> str:
-    """Jobs on the same modules; a job nothing like has run yet takes the defaults."""
+    """Whose measurements size the job: development checks of the same modules, or the same
+    frozen snapshot checked again. A job nothing like has run yet takes the defaults.
+
+    A check of a snapshot names every module of the Library, so by its modules it would share its
+    history with every candidate on the same Library, whatever each changed. By its snapshot, a
+    candidate tried again is sized as it measured, and no other candidate is."""
     request = spec.request
+    if request.snapshot is not None:
+        return digest({"kind": spec.kind, "snapshot": request.snapshot, "replay": request.kernel_replay,
+                       "inspections": len(request.inspections)})
     return digest({"kind": spec.kind, "modules": sorted(request.modules), "replay": request.kernel_replay,
-                   "inspections": len(request.inspections), "official": request.snapshot is not None})
+                   "inspections": len(request.inspections), "official": False})
 
 
 def threads_in_use(samples, assigned: int, window: float = RELEASE_WINDOW_SECONDS) -> int | None:
@@ -137,6 +174,18 @@ def threads_in_use(samples, assigned: int, window: float = RELEASE_WINDOW_SECOND
         return None
     cores = (samples[-1][1] - samples[0][1]) / (samples[-1][0] - samples[0][0])
     return min(assigned, max(1, math.ceil(cores) + 1))
+
+
+def cores_used(samples, window: float) -> float | None:
+    """The cores a running job used over the last `window` seconds or a little more, from its
+    samples (monotonic time and CPU seconds); None until they span that long."""
+    if len(samples) < 2:
+        return None
+    latest, cpu = samples[-1]
+    for at, before in reversed(samples):
+        if latest - at >= window:
+            return (cpu - before) / (latest - at)
+    return None
 
 
 class ServiceJob:
@@ -156,6 +205,14 @@ class ServiceJob:
         self.memory_limited: int | None = None  # What its largest process held when it was stopped for it.
         self.peak_observed = 0  # The most private memory its processes and borrowed sessions held at a sample.
         self.borrowed: list[JobGroup] = []  # A resident session's processes, while this job uses them.
+        # The most its borrowed sessions held at a sample, private and committed: they size the
+        # next check of the same modules (_record).
+        self.peak_borrowed = self.peak_borrowed_commit = 0
+        # What its session checks (worker, directory) if a resident session serves it, and whether
+        # its run still has to reach that session: it then takes a place in the pool (_session_places).
+        request = spec.request
+        self.session_key = (str(row["owner"]), SessionPool.directory_of(request)) if sched.session else None
+        self.session_claim = False
         self.suspended_since: float | None = None
         self.run_paused_base = 0.0  # Suspended seconds before the current run started.
         self.peak_committed = 0
@@ -164,9 +221,22 @@ class ServiceJob:
         self.cpu_samples: deque[tuple[float, float]] = deque()
         self.start_failures = 0  # In a row; a start resets it.
         self.start_retry_at = 0.0  # A queued job whose start failed is not started before then.
+        # Its current run: the threads it started with, the most private memory its own processes
+        # held (read as its cgroup is released), and whether it was stopped for want of memory.
+        self.run_threads = 0
+        self.run_peak = 0
+        self.exhausted = False
+        self.run_starved = 0.0  # What the permits counted of `starved` in its current run.
+        # With compile permits: the seconds it had processes waiting for a permit and none running,
+        # in all its runs. They count as its suspended time does: not toward a time limit.
+        self.starved = 0.0
 
     def paused_total(self, now: float) -> float:
         return self.row["suspended_seconds"] + (now - self.suspended_since if self.suspended_since else 0.0)
+
+    def idle_total(self, now: float) -> float:
+        """The seconds it could not run: suspended, or waiting for a permit with nothing running."""
+        return self.paused_total(now) + self.starved
 
 
 @dataclass
@@ -194,8 +264,9 @@ class JobRunner:
         self.session_kills = 0
 
     def paused_seconds(self) -> float:
-        """How long the job has been suspended in all, which a time limit leaves out."""
-        return self.job.paused_total(self.service.clock())
+        """How long the job has been suspended, or kept waiting for a permit with nothing of it
+        running, in all: a time limit leaves that out."""
+        return self.job.idle_total(self.service.clock())
 
     def memory_stop(self) -> tuple[str, float, int] | None:
         """When the service stopped the job for its memory: its lane, the limit in GiB and what
@@ -204,8 +275,13 @@ class JobRunner:
             return None
         return self.job.sched.lane, self.service.config.process_memory_gib, self.job.memory_limited
 
+    def session_unavailable(self) -> None:
+        """No session serves the job after all: it takes no place in the pool."""
+        self.job.session_claim = False
+
     def borrow(self, group: JobGroup) -> None:
         """While the job uses a resident session, suspending the job suspends the session too."""
+        self.job.session_claim = False
         self.job.borrowed.append(group)
         self._kills_at_borrow[id(group)] = group.oom_kills()
         if self.job.sched.state == "suspended":
@@ -239,7 +315,8 @@ class JobRunner:
         # The sandbox lets a process write its working directory, so a process that needs no
         # particular one, such as a version probe, runs in the job's scratch directory.
         lake = Path(job.spec.request.blobs).parent / "lake"
-        if not any(Path(cwd).resolve().is_relative_to(root.resolve()) for root in (lake / "workspaces", job.scratch)):
+        if not any(Path(cwd).resolve().is_relative_to(root.resolve())
+                   for root in (lake / "workspaces", lake / "sessions", job.scratch)):
             cwd = job.scratch
         temporary = job.scratch / "tmp"
         temporary.mkdir(parents=True, exist_ok=True)
@@ -250,34 +327,58 @@ class JobRunner:
         for directory in writable:
             # Created here, so that the sandbox can grant them.
             directory.mkdir(parents=True, exist_ok=True)
-        arguments = None
-        if len(argv) > ARGUMENT_FILE_LIMIT:
-            argv, arguments = argument_file_command(argv, temporary)
+        permits, permit, arguments = getattr(service, "permits", None), None, None
         try:
+            if permits is not None and build:
+                # Lake starts wide, from the stand-in toolchain, and each of its compiles asks
+                # for a permit (permits.py); the scheduler decides how many run.
+                registered = Path(argv[0])
+                argv = [str(await asyncio.to_thread(service.stand_in_lake, job, registered)), *argv[1:]]
+                environment.update(await asyncio.to_thread(functools.partial(
+                    permits.build, job.id, job.scratch / "permits", root=Path(cwd), lean=registered.with_name("lean"))))
+                environment["LEAN_NUM_THREADS"] = str(service.width(job.sched))
+            elif permits is not None:
+                permit = await permits.acquire(job.id)  # A Lean process the check starts itself.
+            if len(argv) > ARGUMENT_FILE_LIMIT:
+                argv, arguments = argument_file_command(argv, temporary)
             command, environment = service.sandbox.wrap(argv, cwd=Path(cwd), env=environment, writable=writable)
-            base = job.paused_total(service.clock())
+            base = job.idle_total(service.clock())
             return await service.process_runner.run(
                 command, cwd=cwd, timeout=timeout, output_limit=output_limit, env=environment, stdin=stdin,
-                group=job.group, register=False, paused=lambda: job.paused_total(service.clock()) - base)
+                group=job.group, register=False, paused=lambda: job.idle_total(service.clock()) - base)
         finally:
             if arguments is not None:
                 arguments.unlink(missing_ok=True)
+            if permits is not None:
+                if build:
+                    await asyncio.to_thread(permits.built, job.id)
+                else:
+                    permits.release(job.id, permit)
             if build:
                 # The rest of the check runs one Lean process at a time.
                 job.sched.shape = "single"
-                if job.sched.assigned > 1:
-                    job.sched.assigned = 1
-                    service.wake()
+                if permits is None:
+                    job.sched.elastic = None  # What an Integrator's build kept while it lent threads.
+                    if job.sched.assigned > 1:
+                        job.sched.assigned = 1
+                        service.wake()
 
 
 class LeanService:
     def __init__(self, root: Path, config: LeanServiceConfig | None = None, *, sandbox=None, runner=None,
                  measure=None, threads: int | None = None, clock=time.time, session_command=None):
         self.root = Path(root).resolve()
-        self.config = config or LeanServiceConfig()
+        self.base_config = config or LeanServiceConfig()  # As project.toml has it.
         self.state_dir = self.root / ".task-based" / "lean-service"
         self.state_dir.mkdir(parents=True, exist_ok=True)
-        self.store = Store(self.state_dir / "service.sqlite3", result_days=self.config.result_days)
+        self.store = Store(self.state_dir / "service.sqlite3", result_days=self.base_config.result_days)
+        # The operator's settings stand in for project.toml's (set_settings); `config` is what
+        # the service runs with.
+        stored = self.store.settings()
+        self.paused_lanes: set[str] = set(stored.pop("paused_lanes", [])) & set(CLASSES)
+        self.overrides: dict[str, Any] = {name: value for name, value in stored.items()
+                                          if name in LIVE_SETTINGS + RESTART_SETTINGS}
+        self.config = self._configured(LIVE_SETTINGS + RESTART_SETTINGS)
         self.deduper = SlotDeduper(self.root / ".task-based" / "objects" / "lake")
         self.sandbox = sandbox or Unsandboxed()
         self.process_runner = runner or ProcessRunner()
@@ -296,7 +397,21 @@ class LeanService:
         self._memory_unknown = False
         self.policy = Policy(per_owner=self.config.per_owner, aging_seconds=self.config.aging_minutes * 60,
                              validation_slots=self.config.validation_slots,
-                             validation_threads=self.config.validation_threads)
+                             validation_threads=self.config.validation_threads,
+                             validation_idle_threads=self.config.validation_idle_threads or 0,
+                             integrator_threads=self.config.integrator_threads,
+                             integrator_first=self.config.integrator_first,
+                             integrator_spare_threads=self.config.integrator_spare_threads,
+                             compile_threads=self.config.compile_threads,
+                             paused_lanes=frozenset(self.paused_lanes),
+                             large_memory=machine_module.large_memory(self.config.large_memory_gib,
+                                                                      self.config.service_memory_gib))
+        # With `compile_permits`, every Lean process of a job asks before it runs (permits.py).
+        self.permits: Permits | None = (Permits(self.state_dir / "permits", compile_threads=self.config.compile_threads)
+                                        if self.config.compile_permits else None)
+        self._held: dict[str, Held] = {}  # What each job's processes held and asked for at the last decision.
+        self._integrator_has_machine = False
+        self._spared: set[str] = set()  # The development checks that go on while it has (scheduler.allowances).
         self._wake = asyncio.Event()
         self._tasks: list[asyncio.Task] = []
         self._closing = False
@@ -307,9 +422,12 @@ class LeanService:
         # Seconds the event loop ran the sampling timer late, in all: blocking work on the loop
         # delays every running job, and each job's result gives its share (`event_loop_lag`).
         self.loop_lag = 0.0
+        # A session's server keeps the threads a single Lean process is given, though its checks
+        # are charged one: it elaborates one file, and rarely uses a second core.
         self.sessions = SessionPool(sandbox=self.sandbox, limit=self.config.sessions,
                                     idle_seconds=self.config.session_idle_minutes * 60, command=session_command,
-                                    group_limits=job_memory_limits(self.config, 1))
+                                    group_limits=job_memory_limits(self.config, 1),
+                                    threads=self.policy.single_threads)
         self.warm_changed = asyncio.Event()
 
     # Lifecycle
@@ -327,8 +445,20 @@ class LeanService:
             estimate = await self._estimate(spec)
             job = ServiceJob(row, spec, self._sched(row["id"], spec, estimate, row["submitted_at"]))
             job.sched.requeues = row["requeues"]
+            # What each of its processes held before it was stopped, and the threads it may start
+            # with if that was for want of memory (_stopped).
+            job.sched.held_each = row.get("held_each") or 0
+            job.sched.held_processes = row.get("held_processes") or 0
+            job.sched.narrowed = row.get("thread_limit") or 0
+            # What the operator set for it stays with it.
+            job.sched.pinned, job.sched.paused = row.get("pinned_at"), bool(row.get("paused"))
+            self._size_threads(job)
             self.jobs[job.id] = job
             await self._write(job, "state", "requeues", "last_polled_at")
+        if self.permits is not None:
+            for module, (memory, seconds) in (await asyncio.to_thread(self.store.module_sizes)).items():
+                self.permits.sizes[module], self.permits.seconds[module] = memory, seconds
+            self.permits.start()
         self._tasks = [asyncio.create_task(self._schedule_loop(), name="lean-service-schedule"),
                        asyncio.create_task(self._sample_loop(), name="lean-service-sample")]
         self.wake()
@@ -348,6 +478,9 @@ class LeanService:
         for task in removing:
             task.cancel()
         await asyncio.gather(*removing, return_exceptions=True)
+        if self.permits is not None:
+            await asyncio.to_thread(self.permits.stop)
+            await self._keep_sizes()
         for group in [*(job.group for job in self.jobs.values() if job.group is not None),
                       *(item.group for item in self.lingering.values())]:
             try:
@@ -425,7 +558,7 @@ class LeanService:
                 "blocking": job.sched.blocking, "state": state, "outcome": job.row.get("outcome"),
                 "submitted_at": job.row["submitted_at"], "started_at": job.sched.started_at,
                 "threads": job.sched.assigned, "requeues": job.row["requeues"],
-                "suspensions": job.row["suspensions"]}
+                "suspensions": job.row["suspensions"], **self._controls(job)}
         if state == "queued":
             queued = sorted((item.sched for item in self.jobs.values() if item.sched.state == "queued"),
                             key=lambda item: rank(item, self.clock(), self.policy))
@@ -452,14 +585,155 @@ class LeanService:
                                                                if job.sched.state == "running"),
                 **self._last, "counts": counts, "sessions": self.sessions.status(),
                 "jobs": [{"id": job.id, "lane": job.sched.lane, "owner": job.row["owner"], "label": job.row["label"],
+                          # With compile permits `threads` is what its processes may hold, and `held`
+                          # (below) what they were given.
                           "state": job.sched.state, "threads": job.sched.assigned, "blocking": job.sched.blocking,
                           "seconds": now - (job.sched.started_at if job.sched.state != "queued" and job.sched.started_at
                                             else job.row["submitted_at"]),
-                          "private_memory": job.sched.observed_memory} for job in jobs],
+                          "private_memory": job.sched.observed_memory,
+                          # With compile permits: its processes that wait for one.
+                          **({"held": self._held[job.id].used, "waiting": self._held[job.id].waiting}
+                             if job.id in self._held else {}),
+                          **self._controls(job)}
+                         for job in jobs],
+                "settings": self.settings(),
+                "compile_permits": self.permits is not None,
+                "integrator_has_machine": self._integrator_has_machine,
                 "cleanup": [{"id": job_id, "threads": item.threads, "seconds": now - item.since}
                             for job_id, item in self.lingering.items()],
                 "unwritten": len(self._unwritten),
                 "warm": self.warm.status() if self.warm is not None else None}
+
+    # The operator's settings and controls
+
+    def _configured(self, names) -> LeanServiceConfig:
+        """project.toml's settings with the operator's values of `names` in their place."""
+        return self.base_config.model_copy(update={name: value for name, value in self.overrides.items()
+                                                   if name in names})
+
+    def settings(self) -> dict[str, Any]:
+        """Each setting the operator may change: its value, whether that is the operator's or
+        project.toml's, and what project.toml says. One that takes a restart also says what the
+        service runs with until then; `paused_lanes` is the operator's alone."""
+        items: dict[str, Any] = {}
+        for name in LIVE_SETTINGS + RESTART_SETTINGS:
+            configured, changed = getattr(self.base_config, name), name in self.overrides
+            items[name] = {"value": self.overrides[name] if changed else configured, "configured": configured,
+                           "source": "operator" if changed else "config",
+                           **({"running": getattr(self.config, name)} if name in RESTART_SETTINGS else {})}
+        items["paused_lanes"] = {"value": sorted(self.paused_lanes), "configured": [],
+                                 "source": "operator" if self.paused_lanes else "config"}
+        return items
+
+    async def set_settings(self, changes: dict[str, Any]) -> dict[str, Any]:
+        """The operator changes settings: a value, or None to give one back to project.toml. They
+        are kept in the store, so they outlast the service's restarts. All but `compile_permits`
+        hold from the next decision on; thread limits reach a job when it next starts, and at
+        once the builds that run by permit."""
+        if not isinstance(changes, dict) or not changes:
+            raise ValueError("Name the settings to change")
+        unknown = sorted(set(changes) - set(LIVE_SETTINGS) - set(RESTART_SETTINGS) - {"paused_lanes"})
+        if unknown:
+            raise ValueError("Not a setting the operator changes here: " + ", ".join(unknown))
+        overrides, lanes = dict(self.overrides), set(self.paused_lanes)
+        for name, value in changes.items():
+            if name == "paused_lanes":
+                lanes = set(value or [])
+                if not isinstance(value or [], list) or not lanes <= set(CLASSES):
+                    raise ValueError("paused_lanes is a list of " + ", ".join(sorted(CLASSES)))
+            elif value is None:
+                overrides.pop(name, None)
+            else:
+                overrides[name] = value
+        # Checked as project.toml's own values are: one wrong value changes nothing.
+        checked = LeanServiceConfig.model_validate({**self.base_config.model_dump(), **overrides})
+        overrides = {name: getattr(checked, name) for name in overrides}
+        for name in changes:
+            value = sorted(lanes) if name == "paused_lanes" else overrides.get(name)
+            await asyncio.to_thread(self.store.set_setting, name, value or None if name == "paused_lanes" else value)
+        self.overrides, self.paused_lanes = overrides, lanes
+        self.config = self._configured(LIVE_SETTINGS).model_copy(update={
+            name: getattr(self.config, name) for name in RESTART_SETTINGS})
+        self.policy = replace(
+            self.policy, per_owner=self.config.per_owner, validation_slots=self.config.validation_slots,
+            validation_threads=self.config.validation_threads,
+            validation_idle_threads=self.config.validation_idle_threads or 0,
+            integrator_threads=self.config.integrator_threads, integrator_first=self.config.integrator_first,
+            integrator_spare_threads=self.config.integrator_spare_threads,
+            compile_threads=self.config.compile_threads, paused_lanes=frozenset(lanes))
+        if self.permits is not None:
+            self.permits.compile_threads = max(1, self.config.compile_threads)
+        for job in self.jobs.values():
+            self._size_threads(job)
+        logger.warning("The operator changed Lean service settings: %s", ", ".join(
+            f"{name}={changes[name]!r}" for name in sorted(changes)))
+        self.wake()
+        return self.settings()
+
+    def _controls(self, job: ServiceJob) -> dict[str, Any]:
+        """What the operator set for one job, for its views."""
+        return {"pinned": job.sched.pinned is not None, "paused": job.sched.paused, "most": job.sched.most(),
+                **({"thread_cap": job.row["thread_cap"]} if job.row.get("thread_cap") else {})}
+
+    def _size_threads(self, job: ServiceJob) -> None:
+        """Give a job the most threads it may hold as the settings now say, or as the operator
+        said for it (`thread_cap`). A job that runs without permits keeps what its Lake was
+        started with; one that runs by permit follows at the next decision."""
+        sched = job.sched
+        if sched.state == "running" and self.permits is None:
+            return
+        threads, floor = self._thread_limits(job.spec.lane, len(job.spec.request.modules), sched.processes, sched.session)
+        cap = job.row.get("thread_cap")
+        sched.threads = max(1, min(self.threads, cap)) if cap else threads
+        sched.min_threads = min(floor, sched.threads)
+
+    def _job(self, job_id: str) -> ServiceJob:
+        job = self.jobs.get(job_id)
+        if job is None:
+            raise KeyError(job_id)
+        return job
+
+    async def pin(self, job_id: str, pinned: bool) -> dict[str, Any]:
+        """Put a job first in its class, behind the jobs pinned before it; or take the pin away."""
+        job = self._job(job_id)
+        if pinned != (job.sched.pinned is not None):
+            job.sched.pinned = self.clock() if pinned else None
+            job.row["pinned_at"] = job.sched.pinned
+            await self._write(job, "pinned_at")
+            self.wake()
+        return self.view(job)
+
+    async def pause(self, job_id: str, paused: bool) -> dict[str, Any]:
+        """Keep a job from starting, or freeze it if it runs, until the operator lets it go on."""
+        job = self._job(job_id)
+        if paused != job.sched.paused:
+            if paused and job.sched.state == "running":
+                await self._suspend(job, "operator")  # If it cannot be frozen it runs on, unpaused.
+            job.sched.paused = paused
+            job.row["paused"] = int(paused)
+            await self._write(job, "paused")
+            self.wake()
+        return self.view(job)
+
+    async def set_threads(self, job_id: str, threads: int | None) -> dict[str, Any]:
+        """The most threads one job may hold, in place of its class's; None gives it back to the
+        settings. It reaches the job when it next starts, and at once a build that runs by permit."""
+        job = self._job(job_id)
+        if threads is not None and (isinstance(threads, bool) or not isinstance(threads, int) or threads < 1):
+            raise ValueError("threads is a whole number from 1, or null")
+        job.row["thread_cap"] = None if threads is None else min(self.threads, threads)
+        await self._write(job, "thread_cap")
+        self._size_threads(job)
+        self.wake()
+        return self.view(job)
+
+    async def requeue(self, job_id: str) -> dict[str, Any]:
+        """Stop a job's run and queue it again, at the head of its class: what its build has
+        compiled stays in its slot and the cache."""
+        job = self._job(job_id)
+        if job.sched.state != "queued":
+            await self._requeue(job, "the operator queued it again")
+        return self.view(job)
 
     async def telemetry(self, hours: float) -> dict[str, Any]:
         return await asyncio.to_thread(self.store.telemetry, self.clock() - hours * 3600)
@@ -467,36 +741,55 @@ class LeanService:
     # Scheduling
 
     async def _estimate(self, spec: JobSpec) -> dict | None:
-        # Jobs on the same modules only. The lane's last job is no estimate: in the Linux pilot a
-        # cached check left 16 MB for every new interactive check, and 14 started at once.
+        # Jobs on the same modules only. The lane's last job is no estimate.
         return await asyncio.to_thread(self.store.estimate, estimate_key(spec))
 
     def _sched(self, job_id: str, spec: JobSpec, estimate: dict | None, submitted_at: float) -> Job:
         modules = len(spec.request.modules)
+        # A resident session serves it (executor.run_check): one module elaborated in a server
+        # that is already there or starts for it.
+        session = bool(self.config.sessions and spec.owner and SessionPool.eligible(spec.request))
         if estimate is not None:
             processes = max(1, estimate["processes"])
             # A check that Lake answered from its cache measures next to nothing; the next one on
-            # the same modules may rebuild them.
-            memory = max(MIN_MEMORY, int(estimate["memory"] * SAFETY))
-            commit = max(MIN_COMMIT, int(estimate["committed"] * SAFETY))
+            # the same modules may rebuild them. A session's check is measured with its session.
+            memory = max(SESSION_MIN_MEMORY if session else MIN_MEMORY, int(estimate["memory"] * SAFETY))
+            commit = max(SESSION_MIN_COMMIT if session else MIN_COMMIT,
+                         min(int(estimate["committed"] * SAFETY), int(memory * COMMIT_OVER_MEMORY)))
             seconds = max(1.0, estimate["seconds"])
+        elif session:
+            processes, memory, commit = 1, SESSION_MEMORY, SESSION_COMMIT
+            seconds = DEFAULT_SECONDS[spec.lane]
         else:
             processes, memory, commit = modules, DEFAULT_MEMORY, DEFAULT_COMMIT
             seconds = DEFAULT_SECONDS[spec.lane]
         processes = max(1, min(self.threads, processes))
-        if spec.lane == "integrator":
+        if session:
+            processes = 1
+        threads, floor = self._thread_limits(spec.lane, modules, processes, session)
+        return Job(id=job_id, lane=spec.lane, owner=spec.owner, shape="build", threads=threads, min_threads=floor,
+                   memory=memory, commit=commit, processes=processes, seconds=seconds, blocking=spec.blocking,
+                   submitted_at=submitted_at, session=session)
+
+    def _thread_limits(self, lane: str, modules: int, processes: int, session: bool) -> tuple[int, int]:
+        """The most threads a job of this kind may hold, and the fewest it starts with."""
+        if session:
+            threads = 1
+        elif lane == "integrator":
             threads = self.policy.integrator_threads
         else:
             threads = max(self.policy.single_threads, processes) if modules > 1 else self.policy.single_threads
-        if spec.lane == "official":
+        if lane == "official":
             # Lake restores nearly all of it from its cache (LeanServiceConfig.validation_threads).
             threads = min(threads, self.policy.validation_threads)
         threads = min(self.threads, threads)
-        return Job(id=job_id, lane=spec.lane, owner=spec.owner, shape="build", threads=threads,
-                   min_threads=max(1, min(threads, self.threads // 4)) if processes > 1 and spec.lane != "official"
-                   else 1,
-                   memory=memory, commit=commit, processes=processes, seconds=seconds, blocking=spec.blocking,
-                   submitted_at=submitted_at)
+        # The Integrator's build of the whole tree waits for a quarter of the machine, or for
+        # `integrator_min_threads`: the threads it starts with are the ones it keeps. With compile
+        # permits it starts at once and takes threads as they come free. A development check starts
+        # with whatever fits, one process if need be.
+        floor = self.config.integrator_min_threads or self.threads // 4
+        return threads, (max(1, min(threads, floor))
+                         if processes > 1 and lane == "integrator" and self.permits is None else 1)
 
     async def _upgrade(self, job: ServiceJob, spec: JobSpec) -> None:
         """A second request for the same input may need it sooner."""
@@ -531,11 +824,36 @@ class LeanService:
             return None
         config = self.config
         held = sum(item.threads for item in self.lingering.values())
+        places, reserved = self._session_places()
         return Machine(threads=max(0, self.threads - held), memory=memory, commit=commit,
                        reserve=int(config.reserve_gib * GIB),
                        commit_reserve=int(config.commit_reserve_gib * GIB),
                        low_watermark=int(config.low_watermark_gib * GIB),
-                       critical_watermark=int(config.critical_watermark_gib * GIB))
+                       critical_watermark=int(config.critical_watermark_gib * GIB),
+                       session_places=places, session_reserved=reserved)
+
+    def _session_places(self) -> tuple[int | None, int]:
+        """Mark each queued session check whose worker has a live session (`warm`), tell the pool
+        whose sessions are expected, and count the new sessions that may start now
+        (Machine.session_places, session_reserved). A check that started and has not reached its
+        session yet is counted: its session is expected if it lives, and takes a place if not."""
+        if not self.config.sessions:
+            return None, 0
+        expected: set[tuple[str, str]] = set()
+        starting: set[tuple[str, str]] = set()
+        for job in self.jobs.values():
+            key = job.session_key
+            if key is None:
+                continue
+            if job.sched.state == "queued":
+                job.sched.warm = self.sessions.warm(*key)
+                if job.sched.warm:
+                    expected.add(key)
+            elif job.session_claim:
+                (expected if self.sessions.warm(*key) else starting).add(key)
+        self.sessions.expected = expected
+        places, reserved = self.sessions.places()
+        return max(0, places - len(starting)), reserved
 
     async def _schedule_loop(self) -> None:
         while True:
@@ -558,6 +876,14 @@ class LeanService:
         if machine is None:
             return
         now = self.clock()
+        allowed: dict[str, int] = {}
+        if self.permits is not None:
+            # What each job's processes may hold comes before any start: running work first.
+            self._held = self.permits.demand()
+            allowed, self._integrator_has_machine, self._spared = allowances(
+                [job.sched for job in self.jobs.values()], self._held, machine.threads, now, self.policy)
+            for each in self.jobs.values():
+                self._account(each, allowed.get(each.id))
         # A job queued again waits while its previous run's cgroup is lingering, and one that could
         # not start waits until it is tried again.
         actions = plan([job.sched for job in self.jobs.values()
@@ -578,13 +904,115 @@ class LeanService:
             except Exception:
                 # The rest of the decision is still carried out; the next one tries this again.
                 logger.exception("Lean job %s: %s failed; it is retried", job.id, action.kind)
+        if self.permits is not None:
+            self._permit(machine, allowed, now)
+
+    def _account(self, job: ServiceJob, allowed: int | None) -> None:
+        """With compile permits, before a plan: the job holds the threads its processes may hold
+        (scheduler.allowances), is sized by the processes it runs, and its measurements follow
+        what the permits saw."""
+        sched, held = job.sched, self._held.get(job.id)
+        if held is not None:
+            job.starved += max(0.0, held.starved - job.run_starved)
+            job.run_starved = held.starved
+            # How many processes it ran at once, which is what sizes one of them (_stopped,
+            # _record): with `compile_threads` above one its threads are more than its processes.
+            if held.processes > job.run_threads:
+                job.run_threads = held.processes
+                job.row["threads"] = max(job.row["threads"] or 0, held.processes)
+            # At its most threads, its waiting processes wait for its own (Job.waiting).
+            sched.waiting = held.overdue if held.used < sched.most() else 0
+        self._size(job)
+        if allowed is not None:
+            # It may hold less than its processes do (the Integrator's builds, above the spare
+            # threads): until those end it counts at what it holds.
+            sched.assigned = max(allowed, held.used if held is not None else 0)
+        elif held is not None and sched.state == "suspended":
+            # What its frozen processes hold is what a resume needs free, not what it was allowed
+            # while it had processes waiting.
+            sched.assigned = max(1, held.used)
+
+    def _size(self, job: ServiceJob) -> None:
+        """With compile permits: the job is sized by the processes it runs (Job.elastic). A build
+        holds its compiles, each sized by its module, and Lake itself with the gates of the
+        compiles that wait: what the job holds beyond what its compiles were last measured at.
+        Without that, a build whose compiles neared their sizes would look outgrown, and a quarter
+        of what it held would be kept free for it."""
+        sched, held = job.sched, self._held.get(job.id)
+        if held is None:
+            return
+        if not held.used:
+            # None of its processes runs by permit now. A check in a resident session runs without
+            # one and stays sized as a whole, and so does a job that is suspended. A build or a
+            # validation that runs holds what is seen of it: the process it starts next asks for its
+            # permit and is let in by the memory there is then. Sized as a whole, validations that
+            # wait for a build slot would keep the memory of whole validations from other work.
+            sched.elastic = ((sched.observed_memory, sched.observed_commit)
+                             if sched.state == "running" and not sched.session else None)
+        elif held.own:
+            sched.elastic = (held.expected, held.expected)  # Processes that nobody measures one by one.
+        else:
+            sched.elastic = (held.expected + max(0, sched.observed_memory - held.measured),
+                             held.expected + max(0, sched.observed_commit - held.measured))
+
+    def _permit(self, machine: Machine, allowed: dict[str, int], now: float) -> None:
+        """With compile permits, after a plan was carried out: give the builds that still wait
+        the threads no queued job took, and hand the decision to the permits. The memory that may
+        still be let in is counted from what the permits hold now, not from what they held before
+        the plan was carried out: what was granted meanwhile would be let in twice."""
+        assert self.permits is not None
+        decided = set(allowed)
+        scheds = [job.sched for job in self.jobs.values()]
+        if not self._integrator_has_machine:
+            allowed = idle_allowances(scheds, self._held, allowed, machine.threads, now, self.policy)
+        running = sorted((sched for sched in scheds if sched.state == "running"),
+                         key=lambda sched: rank(sched, now, self.policy))
+        self._held = self.permits.demand()
+        may = {}
+        for sched in running:
+            may[sched.id] = allowed.get(sched.id, max(1, sched.assigned))
+            held = self._held.get(sched.id)
+            sched.assigned = max(may[sched.id], held.used if held is not None else 0)  # As in _account.
+        for job in self.jobs.values():
+            self._size(job)
+        measured = self.measure()
+        if measured is not None:
+            machine = replace(machine, memory=measured[0], commit=measured[1])
+        memory, commit = spare_memory(scheds, machine)
+        # While the Integrator has the machine nothing else is given a permit, but for the
+        # development checks within the spare threads: those that ran at the decision
+        # (allowances), and those the plan has just started, which it started within them.
+        blocked = {sched.id for sched in running
+                   if self._integrator_has_machine and sched.lane != "integrator" and sched.id not in self._spared
+                   and not (sched.lane == "interactive" and sched.id not in decided)}
+        self.permits.allow(may, order=[sched.id for sched in running], blocked=blocked, memory=memory, commit=commit)
+
+    def width(self, sched: Job) -> int:
+        """With compile permits: the most threads the job's processes may ever hold, which is how
+        wide its Lake build starts."""
+        if sched.lane == "integrator":
+            # All of the machine: what its compiles may hold is the allowance's to say, so the
+            # operator can widen a build that runs (set_settings, set_threads). The compiles
+            # beyond its allowance wait at the gate.
+            return self.threads
+        most = max(sched.threads, self.policy.validation_idle_threads) if sched.lane == "official" else sched.threads
+        return max(1, min(self.threads, min(most, sched.narrowed) if sched.narrowed else most))
+
+    def stand_in_lake(self, job: ServiceJob, lake: Path) -> Path:
+        """The Lake to start in place of the registered `lake`: the stand-in toolchain's, whose
+        compiler asks for a permit (permits.stand_in)."""
+        return stand_in(self.state_dir / "permits" / "toolchains", lake.with_name("lean"), lake,
+                        str(job.spec.request.environment.get("lake_executable_sha256")))
 
     async def _start(self, job: ServiceJob, threads: int) -> None:
         """Start the job's run. Its state changes only once its cgroup and scratch directory exist,
         together with the task of its run; until then a failure leaves it queued, holding nothing."""
         now = self.clock()
+        if self.permits is not None:
+            threads = 1  # Its processes take theirs as they ask (permits.py).
         try:
-            group = await asyncio.to_thread(functools.partial(JobGroup, **job_memory_limits(self.config, threads)))
+            group = await asyncio.to_thread(functools.partial(
+                JobGroup, **job_memory_limits(self.config, threads if self.permits is None else self.width(job.sched))))
         except OSError as error:
             # No process of the job may run outside its cgroup: it ends, unavailable.
             logger.error("Lean job %s could not start: %s", job.id, error)
@@ -601,12 +1029,22 @@ class LeanService:
             await self._not_started(job, group, error)
             return
         job.group, job.scratch, job.start_failures, job.start_retry_at = group, scratch, 0, 0.0
+        job.session_claim = job.session_key is not None  # Until its run reaches its session, or cannot.
         job.sched.state, job.sched.assigned, job.sched.started_at = "running", threads, now
         job.sched.observed_memory = job.sched.observed_commit = 0
+        job.run_threads, job.run_peak, job.exhausted = threads, 0, False
+        job.run_starved = 0.0
+        job.sched.waiting, job.sched.elastic = 0, None
         job.cpu_samples.clear()
-        job.run_paused_base = job.paused_total(now)
+        job.run_paused_base = job.idle_total(now)
         job.runnable.set()
-        job.task = asyncio.create_task(self._run(job, threads), name="lean-job-" + job.id)
+        most = threads
+        if self.permits is not None:
+            self.permits.add(job.id, estimate=job.sched.need(1)[0], pids=group.pids)
+            # The most Lean processes its check starts at once by itself (a kernel replay's): its
+            # threads, or fewer once it was stopped for want of memory with more. Each asks first.
+            most = max(1, min(job.sched.threads, job.sched.narrowed or job.sched.threads))
+        job.task = asyncio.create_task(self._run(job, most), name="lean-job-" + job.id)
         # However the run ends, the next decision looks at it (_recover).
         job.task.add_done_callback(lambda _: self.wake())
         job.row.update(state="running", started_at=now, threads=max(job.row["threads"], threads))
@@ -689,6 +1127,7 @@ class LeanService:
         if task is None or task.done():
             return
         logger.warning("Lean job %s is stopped and queued again: %s", job.id, reason)
+        job.exhausted = reason == "memory_exhausted"
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
 
@@ -753,13 +1192,16 @@ class LeanService:
         cannot be removed: it is then kept, lingering, with the job's threads and scratch."""
         if job.id in self.lingering:
             return False
+        if self.permits is not None:
+            await asyncio.to_thread(self.permits.remove, job.id)
         group, job.group = job.group, None
         if group is not None:
             try:
                 usage = await asyncio.to_thread(group.usage)
                 job.cpu_seconds += usage.cpu_seconds
-                job.peak_committed = max(job.peak_committed, usage.peak_committed_memory)
+                job.peak_committed = max(job.peak_committed, usage.committed_memory)
                 job.row["peak_private_memory"] = max(job.row.get("peak_private_memory") or 0, group.peak_private_memory)
+                job.run_peak = max(job.run_peak, group.peak_private_memory)
             except Exception:
                 logger.exception("Lean job %s: its last measurement failed", job.id)
             try:
@@ -824,12 +1266,37 @@ class LeanService:
                                                    job.memory_limited), "completed")
             return
         job.task = None
-        job.sched.state, job.sched.assigned, job.sched.started_at = "queued", 0, None
-        job.sched.requeues += 1
+        job.session_claim = False
+        sched = job.sched
+        # It starts over sized at least at what it held in this run: no job on its modules has
+        # ended to size it. The run could have as many processes as it had threads; each of those
+        # counts at what one held, and a process it takes beyond them at the ordinary size
+        # (Job.need). A run that held no more than it was sized at changes nothing: one stopped
+        # early with more threads than the run before it must not spread that run's size over
+        # them. One that held more raises each figure, so that the job is sized at no less than
+        # any of its runs held with the processes it had.
+        ran = max(1, min(job.run_threads, sched.processes))
+        if job.run_peak > sched.need(ran)[0]:
+            sched.held_each = max(sched.held_each, job.run_peak // ran)
+            sched.held_processes = max(sched.held_processes, ran)
+        if job.exhausted:
+            # Stopped for want of memory, it starts over with half the threads: with as many it
+            # takes the memory again, and is stopped again.
+            sched.narrowed = max(sched.min_threads, job.run_threads // 2)
+            logger.warning("Lean job %s starts over with at most %d of the %d threads it had: stopped for want of "
+                           "memory, it held %.1f GiB", job.id, sched.narrowed, job.run_threads, job.run_peak / GIB)
+        job.exhausted = False
+        sched.state, sched.assigned, sched.started_at = "queued", 0, None
+        sched.requeues += 1
+        sched.observed_memory = sched.observed_commit = 0
+        sched.waiting, sched.elastic = 0, None
         job.suspended_since = None
         job.runnable.set()
-        job.row.update(state="queued", requeues=job.row["requeues"] + 1)
-        await self._write(job, "state", "requeues", "suspended_seconds")
+        # The next start of the service reads its size and its threads from its row.
+        job.row.update(state="queued", requeues=job.row["requeues"] + 1, held_each=sched.held_each or None,
+                       held_processes=sched.held_processes or None, thread_limit=sched.narrowed or None)
+        await self._write(job, "state", "requeues", "suspended_seconds", "peak_private_memory", "held_each",
+                          "held_processes", "thread_limit")
         self.wake()
 
     async def _finish(self, job: ServiceJob, result: dict | None, outcome: str) -> None:
@@ -856,11 +1323,12 @@ class LeanService:
         # The result stands when the cgroup lingers: the processes that gave it were confirmed
         # ended (ProcessRunner), and the cgroup keeps its threads until it is removed.
         await self._release(job)
-        run_seconds =((now - job.sched.started_at - (job.paused_total(now) - job.run_paused_base))
+        run_seconds = (max(0.0, now - job.sched.started_at - (job.idle_total(now) - job.run_paused_base))
                        if job.sched.started_at else None)
         definitive = bool(result and result.get("definitive")) and outcome == "completed"
         fields = {"state": "done", "outcome": outcome, "result": result, "definitive": int(definitive),
                   "finished_at": now, "run_seconds": run_seconds, "cpu_seconds": job.cpu_seconds,
+                  "threads": job.row["threads"],
                   "peak_private_memory": job.row.get("peak_private_memory"),
                   "peak_committed_memory": job.peak_committed or None,
                   "suspended_seconds": job.paused_total(now)}
@@ -870,17 +1338,25 @@ class LeanService:
             roots = [Path(root["path"]) for root in job.spec.request.environment.get("library_roots", [])]
             if self.warm.note(roots, set(result["library_imports"])):
                 self.warm_changed.set()
-        # A run stopped for its memory sizes nothing: it did not end on its own.
-        if (outcome == "completed" and run_seconds is not None and job.row.get("peak_private_memory")
-                and job.memory_limited is None):
+        # A run stopped for its memory or at its time limit sizes nothing: it did not end on its
+        # own, and what it held is what a step that does not end grew to. A check that a session
+        # served is sized with what its session held: nothing of it ran in its own cgroup.
+        own = job.row.get("peak_private_memory") or 0
+        if (outcome == "completed" and run_seconds is not None and (own or job.peak_borrowed)
+                and job.memory_limited is None and not timed_out(result or {})):
             compilation = (result or {}).get("compilation") or {}
-            processes = max(1, min(job.row["threads"] or 1, len(compilation.get("built_modules") or []) or 1))
+            built = len(compilation.get("built_modules") or []) or 1
+            # Its peak is what the processes it ran at once held together. `processes` is how many
+            # it could run at once, the modules it had to build: kept as the threads it happened
+            # to get, a validation that rebuilt many modules with few threads would get as few
+            # again.
+            ran = max(1, min(job.row["threads"] or 1, built))
             try:
                 await asyncio.to_thread(
                     self.store.record_estimate, job.row["estimate_key"],
-                    memory=job.row["peak_private_memory"] // processes,
-                    committed=(job.peak_committed or job.row["peak_private_memory"]) // processes,
-                    processes=processes, seconds=run_seconds)
+                    memory=(own + job.peak_borrowed) // ran,
+                    committed=(max(job.peak_committed, own) + job.peak_borrowed_commit) // ran,
+                    processes=max(1, min(self.threads, built)), seconds=run_seconds)
             except Exception as error:
                 # An estimate only sizes later jobs; the next similar job measures again.
                 logger.warning("Lean job %s: its measurements were not kept (%s: %s)", job.id,
@@ -950,12 +1426,17 @@ class LeanService:
         if job.group is not group:
             return
         job.sched.observed_memory, job.sched.observed_commit = usage.private_memory, usage.committed_memory
+        held = held_commit = 0
         for session_group in list(job.borrowed):
             borrowed = await asyncio.to_thread(session_group.usage)
-            job.sched.observed_memory += borrowed.private_memory
-            job.sched.observed_commit += borrowed.committed_memory
+            held += borrowed.private_memory
+            held_commit += borrowed.committed_memory
+        job.sched.observed_memory += held
+        job.sched.observed_commit += held_commit
+        job.peak_borrowed = max(job.peak_borrowed, held)
+        job.peak_borrowed_commit = max(job.peak_borrowed_commit, held_commit)
         job.peak_observed = max(job.peak_observed, job.sched.observed_memory)
-        job.peak_committed = max(job.peak_committed, usage.peak_committed_memory)
+        job.peak_committed = max(job.peak_committed, usage.committed_memory)  # Private memory, resident or swapped.
         job.row["peak_private_memory"] = max(job.row.get("peak_private_memory") or 0, group.peak_private_memory)
         samples, now = job.cpu_samples, time.monotonic()
         if samples and usage.cpu_seconds < samples[-1][1]:
@@ -965,19 +1446,46 @@ class LeanService:
             samples.popleft()  # The first stays the latest one at least a window old.
 
     def _release_idle_threads(self, job: ServiceJob) -> None:
-        """A validation's build keeps only the threads it uses, as every job keeps one once its build
-        has ended: its threads go back to the queue. In the Linux pilot a validation whose one new
-        module took more than half an hour to compile held 31 of the 32 threads while it used one
-        core, and 131 jobs waited."""
+        """A validation's or the Integrator's build keeps only the threads it uses, as every job
+        keeps one once its build has ended: its threads go back to the queue. Its Lake may still
+        start as many processes as the build was started with, so once it uses what it kept, it has
+        back what it uses, up to that number: the threads counted for it follow its work both ways.
+        With compile permits a job holds what its processes were given, and none of this applies."""
         sched = job.sched
-        if sched.lane != "official" or sched.shape != "build" or sched.state != "running" or sched.assigned <= 1:
+        if (self.permits is not None or sched.lane == "interactive" or sched.shape != "build"
+                or sched.state != "running"):
             return
-        keep = threads_in_use(job.cpu_samples, sched.assigned)
-        if keep is not None and keep < sched.assigned:
+        cores = cores_used(job.cpu_samples, REGAIN_WINDOW_SECONDS)
+        lately = 0 if cores is None else math.ceil(cores) + 1  # The threads its last seconds show it uses.
+        keep = threads_in_use(job.cpu_samples, sched.assigned) if sched.assigned > 1 else None
+        if keep is not None and max(keep, lately) < sched.assigned:
+            keep = max(keep, lately)
             logger.info("Lean job %s keeps %d of its %d threads: its build used %d or fewer for %.0f s",
                         job.id, keep, sched.assigned, keep - 1, RELEASE_WINDOW_SECONDS)
+            if sched.lane == "integrator" and sched.elastic is None:
+                # Its threads go back to the queue; the memory its build may take with all the
+                # processes it started with stays its own, as it was before it gave any back.
+                sched.elastic = sched.need(max(job.run_threads, sched.assigned))
             sched.assigned = keep
             self.wake()
+        elif min(job.run_threads, lately) > sched.assigned:
+            logger.info("Lean job %s has %d of its %d threads back: its build used %.1f cores for %.0f s",
+                        job.id, min(job.run_threads, lately), job.run_threads, cores, REGAIN_WINDOW_SECONDS)
+            sched.assigned = min(job.run_threads, lately)
+            self.wake()
+
+    async def _keep_sizes(self) -> None:
+        """With compile permits: what the compiles that ended since the last call held goes into
+        the store, to size each module's next compile after a restart too."""
+        measured = self.permits.finished() if self.permits is not None else []
+        if not measured:
+            return
+        try:
+            await asyncio.to_thread(self.store.record_modules, measured)
+        except Exception as error:
+            # They only size later compiles; the modules are measured again when they compile again.
+            logger.warning("The sizes of %d compiled modules were not kept (%s: %s)", len(measured),
+                           type(error).__name__, error)
 
     async def _limit_memory(self, job: ServiceJob) -> None:
         """Stop a running job one of whose Lean processes holds more than `process_memory_gib`: it
@@ -1016,8 +1524,8 @@ class LeanService:
                         self._release_idle_threads(job)
                         await self._limit_memory(job)
                     except Exception:
-                        # One job's failed measurement costs neither the others' nor the rest
-                        # of this tick: in the Linux pilot half the checks were never measured.
+                        # One job's failed measurement costs neither the others' nor the rest of
+                        # this tick.
                         logger.exception("Measuring Lean job %s failed; it is retried", job.id)
                     if (job.sched.lane == "interactive" and not job.abandoned and not job.done.is_set()
                             and now - (job.row.get("last_polled_at") or now) > CLIENT_SECONDS):
@@ -1039,6 +1547,7 @@ class LeanService:
                         running=sum(job.sched.state == "running" for job in jobs),
                         queued=sum(job.sched.state == "queued" for job in jobs),
                         suspended=sum(job.sched.state == "suspended" for job in jobs))
+                    await self._keep_sizes()
                 if now - last_prune >= 3600:
                     last_prune = now
                     await asyncio.to_thread(self.store.prune, now)

@@ -205,3 +205,20 @@ async def test_receipt_prepared_before_filtering_remains_acknowledgeable(project
         old_id, case.actor.worker_id, epoch, ids[0], sha, case.hub.clock())), write=True)
     await ack(case, {"packet_id": old_id})
     assert (await case.hub.context(case.actor.worker_id))["after_sequence"] == ids[0]
+
+
+def test_packet_sizes_add_exactly():
+    """Hub.context keeps a packet's size as updates are added instead of serializing it again
+    for each; that rests on canonical JSON's sizes adding exactly."""
+    def size(value):
+        return len(canonical(value).encode("utf-8"))
+    items = [{"sequence": 9, "kind": "talk.received", "payload": {"text": "Grüße, 证明 ✓", "n": [1, 2.5, None]}},
+             {"sequence": 10, "kind": "x", "object_id": None, "payload": {}},
+             {"sequence": 123456, "kind": "review.submitted", "payload": {"nested": {"z": True, "a": "q\"uote"}}}]
+    for count in range(len(items) + 1):
+        updates = items[:count]
+        assert size(updates) == 2 + sum(map(size, updates)) + max(0, count - 1)
+        packet = {"task": {"id": "t", "title": "Ü"}, "updates": updates, "through_sequence": 123456789}
+        rest = size({**packet, "updates": []}) - 2 - size(packet["through_sequence"])
+        assert size(packet) == rest + size(updates) + size(packet["through_sequence"])
+

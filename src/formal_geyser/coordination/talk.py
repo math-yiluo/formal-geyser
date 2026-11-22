@@ -46,6 +46,11 @@ CREATE TABLE IF NOT EXISTS peer_message_kinds(
  kind TEXT NOT NULL CHECK(kind IN ('question','answer')),answers TEXT REFERENCES peer_messages(id),
  CHECK((kind='answer')=(answers IS NOT NULL)));
 CREATE INDEX IF NOT EXISTS peer_answer_idx ON peer_message_kinds(answers) WHERE answers IS NOT NULL;
+-- A question that its addressee read without answering while its asker waits: how often it was
+-- delivered again, when last, and when it was closed without an answer (Hub._offer_unanswered_questions).
+CREATE TABLE IF NOT EXISTS peer_question_offers(
+ question_id TEXT PRIMARY KEY REFERENCES peer_messages(id),offers INTEGER NOT NULL,
+ offered_at INTEGER NOT NULL,closed_at INTEGER);
 CREATE TABLE IF NOT EXISTS peer_append_intents(
  message_id TEXT PRIMARY KEY REFERENCES peer_messages(id),content_json TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS peer_deliveries(
@@ -61,7 +66,7 @@ CREATE TABLE IF NOT EXISTS message_delivery_holds(
  thread_id TEXT,turn_id TEXT,input_id TEXT,state TEXT NOT NULL,
  reason TEXT,created_at INTEGER NOT NULL,PRIMARY KEY(kind,delivery_id));
 -- A worker's unresolved deliveries: admission asks for each idle worker on every pass, which
--- without it read every hold (16,351 in the Linux pilot) for each one.
+-- without it reads every hold for each one.
 CREATE INDEX IF NOT EXISTS message_hold_worker_idx ON message_delivery_holds(worker_id,state);
 """
 
@@ -152,7 +157,7 @@ class PeerTalk:
         if recipient == sender:
             raise HubError("INVALID_RECIPIENT", "Messages require another project worker", 422)
         self._get(c, "workers", recipient)
-        # A notice keeps the hash it had before messages had kinds, so its replays still match.
+        # A notice's hash names no kind, so a replay of a notice sent without one still matches.
         request_hash = digest({"recipient_id": recipient, "text": text,
                                **({"kind": kind, "answers": question} if kind != "notice" else {})})
         prior = c.execute("SELECT * FROM peer_messages WHERE sender_id=? AND client_message_id=?",

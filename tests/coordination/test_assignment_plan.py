@@ -32,8 +32,7 @@ from tests.coordination.publication_helpers import new_hub
 from tests.coordination.test_collaborative_core import claim, machine, publish, stage
 
 PLAN = AssignmentConfig(worker_backends=["codex", "claude"],
-                        worker_rotation=["conservative", "conservative", "aggressive", "aggressive"],
-                        reviewer_backend="codex", integrator_backend="codex")
+                        worker_rotation=["conservative", "conservative", "aggressive", "aggressive"])
 
 
 async def command(hub, name, payload=None):
@@ -49,6 +48,25 @@ def claude_available(monkeypatch):
 async def planned(tmp_path, **settings):
     initialize(tmp_path, ProjectConfig(**settings))
     return Hub(tmp_path)
+
+
+async def test_the_operators_mode_for_new_workers_comes_before_the_plans(tmp_path):
+    hub = await planned(tmp_path, assignment=PLAN)
+    try:
+        assert (await hub.rotation_settings())["new_workers"] == {
+            "choice": None, "mode": "conservative", "source": "plan"}
+        chosen = await command(hub, "runtime.set_new_worker_rotation", {"mode": "aggressive"})
+        assert chosen["new_workers"] == {"choice": "aggressive", "mode": "aggressive", "source": "operator"}
+        workers = [await command(hub, "worker.register") for _ in range(2)]
+        assert [(w["worker_number"], w["rotation_mode"]) for w in workers] == [(0, "aggressive"), (1, "aggressive")]
+        # Without the choice the plan applies again, by the worker's number.
+        cleared = await command(hub, "runtime.set_new_worker_rotation", {"mode": None})
+        assert cleared["new_workers"] == {"choice": None, "mode": "aggressive", "source": "plan"}
+        assert (await command(hub, "worker.register"))["rotation_mode"] == "aggressive"  # Worker 2.
+        assert (await command(hub, "worker.register"))["rotation_mode"] == "aggressive"  # Worker 3.
+        assert (await command(hub, "worker.register"))["rotation_mode"] == "conservative"  # Worker 4.
+    finally:
+        await hub.close()
 
 
 async def test_the_plan_sets_each_new_agents_backend_and_rotation_by_role_and_number(tmp_path):
@@ -74,7 +92,7 @@ async def test_the_plan_sets_each_new_agents_backend_and_rotation_by_role_and_nu
 
 async def test_reviewers_can_rotate_conservatively_while_workers_rotate_aggressively(tmp_path):
     hub = await planned(tmp_path, rotation=RotationConfig(mode="aggressive"),
-                        assignment=AssignmentConfig(reviewer_backend="codex", reviewer_rotation="conservative"))
+                        assignment=AssignmentConfig(reviewer_rotation="conservative"))
     try:
         worker = await command(hub, "worker.register")
         reviewer = await command(hub, "worker.register", {"kind": "review"})
@@ -89,10 +107,27 @@ async def test_reviewers_can_rotate_conservatively_while_workers_rotate_aggressi
         await hub.close()
 
 
+async def test_workers_planned_on_each_backend_rotate_at_their_backends_context_size(tmp_path):
+    hub = await planned(tmp_path, rotation=RotationConfig(mode="aggressive", claude_context_tokens=140_000),
+                        assignment=AssignmentConfig(worker_backends=["codex", "claude"]))
+    try:
+        codex, claude = [await command(hub, "worker.register") for _ in range(2)]
+        assert (codex["backend"], claude["backend"]) == ("codex", "claude")
+        for agent in (codex, claude):
+            await hub.db.call(lambda c, agent=agent: c.execute(
+                "UPDATE workers SET thread_id=? WHERE id=?", ("thread-" + agent["id"], agent["id"])), write=True)
+        # 120k is past Codex's built-in 100k and under the 140k project.toml gives Claude.
+        assert await hub.request_rotation(claude["id"], "thread-" + claude["id"], 120_000, None) is None
+        assert (await hub.request_rotation(codex["id"], "thread-" + codex["id"], 120_000, None))["context_limit"] == 100_000
+        assert (await hub.request_rotation(claude["id"], "thread-" + claude["id"], 140_001, None))["context_limit"] == 140_000
+    finally:
+        await hub.close()
+
+
 def test_reviewers_and_the_integrator_can_have_their_own_effort():
     codex = CodexConfig(effort="xhigh", review_effort="max", integrator_effort="max")
     assert [codex.effort_for(kind) for kind in ("ordinary", "review", "integrator")] == ["xhigh", "max", "max"]
-    # Unset is unchosen: a reviewer no longer takes the workers' effort.
+    # Unset is unchosen: a reviewer does not take the workers' effort.
     assert ClaudeConfig(effort="xhigh").effort_for("review") is None
 
 
@@ -132,8 +167,6 @@ async def test_the_operators_choice_applies_where_the_plan_leaves_the_backend_op
 
 
 async def test_reviewers_and_the_integrator_run_on_codex_when_workers_run_on_claude(tmp_path):
-    # The Mac pilot, 2026-11-08: workers on Claude, no backend named for the other roles, and its
-    # first candidate's reviewer was made on Claude, where no reviewer model is chosen.
     hub = await planned(tmp_path, new_worker_backend="claude")
     try:
         assert (await command(hub, "worker.register"))["backend"] == "claude"
@@ -148,10 +181,11 @@ async def test_reviewers_and_the_integrator_run_on_codex_when_workers_run_on_cla
 
 
 @pytest.mark.parametrize("role", ["reviewer_backend", "integrator_backend"])
-def test_a_plan_cannot_put_reviewers_or_the_integrator_on_claude(role):
-    with pytest.raises(ValidationError, match="run on Codex"):
-        AssignmentConfig(**{role: "claude"})
-    AssignmentConfig(**{role: "codex"})  # Older project files say so; that still loads.
+@pytest.mark.parametrize("backend", ["claude", "codex"])
+def test_a_plan_names_no_backend_for_reviewers_or_the_integrator(role, backend):
+    # They run on Codex whatever workers use, so the plan has no such key.
+    with pytest.raises(ValidationError, match=role):
+        AssignmentConfig(**{role: backend})
 
 
 async def test_a_full_backend_holds_new_worker_sessions_but_never_a_review(tmp_path):

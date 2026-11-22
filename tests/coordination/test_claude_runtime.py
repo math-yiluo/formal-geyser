@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import shlex
 import sys
 from pathlib import Path
 
@@ -100,6 +101,28 @@ def test_settings_keep_the_protected_paths_from_every_read(tmp_path):
     assert f"Read(//{sign_in.as_posix().lstrip('/')})" in worker["permissions"]["deny"]
 
 
+def test_an_api_key_profile_has_claude_code_read_its_key_file_which_commands_cannot(tmp_path):
+    key = tmp_path / "claude home" / "api-keys" / "console"
+    key.parent.mkdir(parents=True)
+    worker = settings_for(workspace=tmp_path / "work", home=tmp_path / "home", allowed_domains=["*"], api_key=key)
+    # Claude Code runs the helper itself, through the shell: the path is quoted.
+    assert worker["apiKeyHelper"] == "cat " + shlex.quote(str(key)) and "'" in worker["apiKeyHelper"]
+    assert str(key.parent) in worker["sandbox"]["filesystem"]["denyRead"]
+    assert f"Read(//{key.parent.as_posix().lstrip('/')}/**)" in worker["permissions"]["deny"]
+    assert "apiKeyHelper" not in settings_for(workspace=tmp_path / "work", home=tmp_path / "home", allowed_domains=["*"])
+
+
+def test_a_results_cost_is_the_larger_of_its_total_and_its_models_costs():
+    from types import SimpleNamespace
+
+    def result(total, models=None):
+        return SimpleNamespace(total_cost_usd=total, model_usage=models)
+    assert claude_bridge.cost_reading(result(0.5, {"a": {"costUSD": 0.25}, "b": {"costUSD": 0.5}})) == 0.75
+    assert claude_bridge.cost_reading(result(1.0, {"a": {"costUSD": 0.25}})) == 1.0
+    assert claude_bridge.cost_reading(result(None, {"a": {"inputTokens": 3}})) is None
+    assert claude_bridge.cost_reading(result(float("nan"), {"a": {"costUSD": True}})) is None
+
+
 class FakePeer:
     def __init__(self, reply=None):
         self.notifications: list[tuple[str, dict]] = []
@@ -128,7 +151,7 @@ async def _bridge(tmp_path, monkeypatch, scenario="complete", account=None, **pa
     assert bridge.handle is not None
     opened = await bridge.handle("thread/start", {
         "cwd": str(tmp_path / "work"), "instructions": "Work carefully.", "tools": dynamic_tools(),
-        "allowedDomains": ["*"], "cliVersion": "2.1.286", **params})
+        "allowedDomains": ["*"], "cliVersion": "2.1.323", **params})
     return bridge, home, opened
 
 
@@ -149,6 +172,8 @@ async def test_a_turn_relays_tools_usage_and_compaction_in_the_harness_vocabular
     assert options.setting_sources == [] and options.strict_mcp_config and options.verbatim_prompts
     assert options.env["CLAUDE_CODE_DISABLE_FAST_MODE"] == "1"
     assert options.env["CLAUDE_CODE_DISABLE_BACKGROUND_TASKS"] == "1"
+    # Every Bash command's shell runs `exec 0</dev/null` first (test_claude_bash_stdin).
+    assert options.env["CLAUDE_ENV_FILE"] == str(claude_bridge.BASH_ENV_FILE)
     assert set(options.mcp_servers["taskhub"]["instance"]) == {"taskhub_actions", "taskhub_call"}
     started = await _turn(bridge)
     turn_id = started["turn"]["id"]
@@ -213,6 +238,192 @@ async def test_an_api_key_at_turn_start_or_paid_overage_stops_the_turn(tmp_path,
         await bridge.close()
 
 
+def _key(tmp_path) -> str:
+    key = tmp_path / "claude-home" / "api-keys" / "console"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    return str(key)
+
+
+async def test_an_api_key_profile_bills_its_key_and_reports_what_each_activation_spent(tmp_path, monkeypatch):
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="priced", account=fake.KEYED,
+                                         apiKeyFile=_key(tmp_path))
+    options = fake.STATE["clients"][-1].options
+    assert options.env["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] == "60000"
+    assert json.loads(options.settings)["apiKeyHelper"] == "cat " + shlex.quote(_key(tmp_path))
+    await _turn(bridge)
+    costs = [params["costUsd"] for method, params in bridge.peer.notifications if method == "account/cost"]
+    # The session's first activation spent all the result reports: the larger of 0.75 and 0.5 + 0.25.
+    assert costs == [0.75] and read_session(home, opened["thread"]["id"])["cost_usd"] == 0.75
+    assert bridge.peer.notifications[-1][1]["turn"]["status"] == "completed"
+    await bridge.close()
+    # A later activation is charged the growth over the reading kept; a ledger that started afresh, all of it.
+    for kept, expected in ((0.5, 0.25), (2.0, 0.75)):
+        bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="priced", account=fake.KEYED,
+                                             apiKeyFile=_key(tmp_path))
+        bridge.record["cost_usd"] = kept
+        await _turn(bridge)
+        assert [params["costUsd"] for method, params in bridge.peer.notifications if method == "account/cost"] == [expected]
+        await bridge.close()
+    # A subscription profile keeps the reading (so a conversation later moved onto a key is charged
+    # from then on) but reports no spending; neither does a record without a kept reading.
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="priced")
+    await _turn(bridge)
+    assert "account/cost" not in bridge.peer.methods() and bridge.record["cost_usd"] == 0.75
+    await bridge.close()
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="priced", account=fake.KEYED,
+                                         apiKeyFile=_key(tmp_path))
+    del bridge.record["cost_usd"]
+    await _turn(bridge)
+    assert "account/cost" not in bridge.peer.methods() and bridge.record["cost_usd"] == 0.75
+    await bridge.close()
+
+
+async def test_an_api_key_profile_sends_nothing_without_its_key(tmp_path, monkeypatch):
+    # The subscription sign-in (or nothing) where the profile's key should be: no prompt is sent.
+    for account in (None, {}):
+        with pytest.raises(BridgeError) as unusable:
+            await _bridge(tmp_path, monkeypatch, account=account, apiKeyFile=_key(tmp_path))
+        assert unusable.value.code == "claudeApiKeyUnusable"
+    with pytest.raises(BridgeError, match="absolute path"):
+        await _bridge(tmp_path, monkeypatch, account=fake.KEYED, apiKeyFile="api-keys/console")
+    # A key on a subscription profile is still refused.
+    with pytest.raises(BridgeError) as keyed:
+        await _bridge(tmp_path, monkeypatch, account={"subscriptionType": "max", **fake.KEYED})
+    assert keyed.value.code == "claudeSubscriptionRequired"
+    assert all(not client.prompts for client in fake.STATE["clients"])
+    # A turn whose init reports another credential stops at once.
+    bridge, _, _ = await _bridge(tmp_path, monkeypatch, scenario="priced", account=fake.KEYED, apiKeyFile=_key(tmp_path))
+    fake.STATE["account"] = {"apiKeySource": "ANTHROPIC_API_KEY"}
+    await _turn(bridge)
+    assert [params["error"].get("code") for method, params in bridge.peer.notifications
+            if method == "error"] == ["claudeApiKeyUnusable"]
+    assert fake.STATE["clients"][-1].interrupted.is_set()
+    await bridge.close()
+
+
+async def test_on_an_api_key_profile_no_credit_sets_it_aside_and_a_rate_limit_ends_only_the_turn(tmp_path, monkeypatch):
+    for scenario, expected in (("credit", ["claudeApiKeyUnusable"]), ("throttled", [None])):
+        bridge, _, _ = await _bridge(tmp_path, monkeypatch, scenario=scenario, account=fake.KEYED,
+                                     apiKeyFile=_key(tmp_path))
+        await _turn(bridge)
+        errors = [params["error"] for method, params in bridge.peer.notifications if method == "error"]
+        assert [error.get("code") for error in errors] == expected
+        # A rejected rate-limit event on a key interrupts nothing: Claude Code reports the failure.
+        assert not fake.STATE["clients"][-1].interrupted.is_set()
+        assert bridge.peer.notifications[-1][1]["turn"]["status"] == "failed"
+        await bridge.close()
+    # The same errors on a subscription profile hold Claude.
+    bridge, _, _ = await _bridge(tmp_path, monkeypatch, scenario="credit")
+    await _turn(bridge)
+    assert [params["error"].get("code") for method, params in bridge.peer.notifications
+            if method == "error"] == ["claudeUsageLimit"]
+    await bridge.close()
+
+
+def _openai(tmp_path) -> dict:
+    """The bridge's `openai` parameters for a profile whose key file holds a key."""
+    key = tmp_path / "claude-home" / "openai-keys" / "pro"
+    key.parent.mkdir(parents=True, exist_ok=True)
+    key.write_text("sk-test-key\n", encoding="ascii")
+    return {"keyFile": str(key), "model": "gpt-test", "smallModel": None, "baseUrl": "https://api.openai.test/v1",
+            "efforts": {}, "models": {"gpt-test": {"context_tokens": 400_000, "max_output_tokens": None,
+                                                   "input_usd": 2.0, "cached_input_usd": 0.5, "output_usd": 10.0}}}
+
+
+def _openai_answers(monkeypatch, *answers) -> list[dict]:
+    """OpenAI, played for every gateway the bridge starts: the requests it gets, answered in turn."""
+    import httpx
+
+    from formal_geyser.coordination.runtime import openai_gateway
+
+    requests: list[dict] = []
+
+    async def handler(request):
+        requests.append(json.loads(request.content))
+        return answers[len(requests) - 1]
+
+    class Played(openai_gateway.OpenAIGateway):
+        def __init__(self, settings, **_):
+            super().__init__(settings, transport=httpx.MockTransport(handler))
+    monkeypatch.setattr(openai_gateway, "OpenAIGateway", Played)
+    return requests
+
+
+GPT_USAGE = {"input_tokens": 1000, "input_tokens_details": {"cached_tokens": 600}, "output_tokens": 50}
+
+
+async def test_an_openai_profile_runs_claude_code_on_openai_through_a_gateway_of_its_own(tmp_path, monkeypatch):
+    import httpx
+
+    answer = {"status": "completed", "usage": GPT_USAGE, "output": [
+        {"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": "opaque"},
+        {"type": "message", "id": "msg_1", "role": "assistant", "content": [{"type": "output_text", "text": "Done on GPT."}]}]}
+    requests = _openai_answers(monkeypatch, httpx.Response(200, json=answer))
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="gateway", account=fake.KEYED,
+                                         openai=_openai(tmp_path), model="claude-opus-5-5", effort="high")
+    assert opened["model"] == "gpt-test"
+    options = fake.STATE["clients"][-1].options
+    assert options.model == "gpt-test" and options.env["CLAUDE_CODE_MAX_CONTEXT_TOKENS"] == "400000"
+    assert options.env["ANTHROPIC_BASE_URL"].startswith("http://127.0.0.1:")
+    settings = json.loads(options.settings)
+    token = Path(shlex.split(settings["apiKeyHelper"])[1])
+    # Claude Code reads the session's token; no sandboxed command can, nor the OpenAI key.
+    assert token.read_text().strip() == bridge.gateway.token and token.parent.name.startswith("tbg-")
+    assert str(token.parent) in settings["sandbox"]["filesystem"]["denyRead"]
+    if sys.platform != "win32":
+        assert token.parent.stat().st_mode & 0o777 == 0o700
+    await _turn(bridge, "Say done.")
+    assert fake.STATE["gateway"].status_code == 200
+    assert requests[0]["model"] == "gpt-test" and requests[0]["reasoning"] == {"effort": "high"}
+    assert requests[0]["input"][-1] == {"role": "user", "content": [{"type": "input_text", "text": "Say done."}]}
+    texts = [params["item"]["text"] for method, params in bridge.peer.notifications
+             if method == "item/completed" and params["item"]["type"] == "agentMessage"]
+    assert texts == ["Done on GPT."]
+    # What OpenAI's response cost at the configured prices, not Claude Code's guess (0.0013).
+    costs = [params["costUsd"] for method, params in bridge.peer.notifications if method == "account/cost"]
+    assert costs == [pytest.approx((400 * 2.0 + 600 * 0.5 + 50 * 10.0) / 1e6)]
+    assert (home / "task-based" / "sessions" / (opened["thread"]["id"] + ".openai.jsonl")).is_file()
+    await bridge.close()
+    assert not token.parent.exists()
+
+
+async def test_an_openai_key_out_of_credit_sets_its_profile_aside_in_openais_words(tmp_path, monkeypatch):
+    import httpx
+
+    quota = {"error": {"message": "You exceeded your current quota", "type": "insufficient_quota",
+                       "code": "insufficient_quota"}}
+    _openai_answers(monkeypatch, httpx.Response(429, json=quota))
+    bridge, _, _ = await _bridge(tmp_path, monkeypatch, scenario="gateway", account=fake.KEYED, openai=_openai(tmp_path))
+    await _turn(bridge)
+    errors = [params["error"] for method, params in bridge.peer.notifications if method == "error"]
+    assert [error.get("code") for error in errors] == ["claudeApiKeyUnusable"]
+    assert errors[0]["message"].startswith("OpenAI: ") and "exceeded your current quota" in errors[0]["message"]
+    await bridge.close()
+    # Claude Code without the gateway's token: nothing is sent; nor with a Console key besides.
+    with pytest.raises(BridgeError) as unusable:
+        await _bridge(tmp_path, monkeypatch, account={}, openai=_openai(tmp_path))
+    assert unusable.value.code == "claudeApiKeyUnusable" and "OpenAI gateway" in str(unusable.value)
+    with pytest.raises(BridgeError, match="not both"):
+        await _bridge(tmp_path, monkeypatch, account=fake.KEYED, openai=_openai(tmp_path), apiKeyFile=_key(tmp_path))
+
+
+def test_the_harness_gives_an_openai_profile_the_gateway_and_others_none(tmp_path):
+    from formal_geyser.coordination.models import OpenAIGatewayConfig, OpenAIModelConfig
+
+    config = ClaudeConfig(home=str(tmp_path), profiles=["main", "pro"], openai_profiles=["pro"],
+                          openai=OpenAIGatewayConfig(model="gpt-test", models={
+                              "gpt-test": OpenAIModelConfig(context_tokens=400_000, input_usd=2.0)}))
+    harness = ClaudeHarness(config)
+    assert harness._openai_params() is None
+    harness.claude_provider, harness.claude_api_key = "openai", str(tmp_path / "openai-keys" / "pro")
+    params = harness._openai_params()
+    assert params is not None and params["keyFile"] == harness.claude_api_key and params["model"] == "gpt-test"
+    assert params["models"]["gpt-test"]["context_tokens"] == 400_000 and params["baseUrl"] == "https://api.openai.com/v1"
+    harness.claude_api_key = None
+    with pytest.raises(ValueError, match="key file"):
+        harness._openai_params()
+
+
 async def test_the_hook_confines_writes_and_refuses_unsandboxed_commands(tmp_path, monkeypatch):
     work = tmp_path / "work"
     work.mkdir()
@@ -248,7 +459,7 @@ async def test_claude_is_shown_a_lenient_taskhub_call_and_the_runner_gets_the_ex
     bridge.turn = claude_bridge.Turn("turn-1", {})
     calls = bridge.peer.calls
     text = {"recipient_id": "Worker 1", "text": "Hello"}
-    # Claude wrote the operation's fields beside operation, or arguments as JSON text (88 refusals a day).
+    # Claude may write the operation's fields beside operation, or arguments as JSON text.
     for written in ({"operation": "talk_send", **text}, {"operation": "talk_send", "arguments": json.dumps(text)},
                     {"operation": "talk_send", "arguments": {"text": "Hello"}, "recipient_id": "Worker 1"},
                     {"operation": "talk_send", "arguments": text}):
@@ -303,6 +514,90 @@ async def test_resume_reopens_the_recorded_session_and_a_fork_is_refused(tmp_pat
     assert sorted((home / "task-based" / "sessions").iterdir()) == sessions
     with pytest.raises(BridgeError):
         await Bridge(fake).handle("thread/resume", {"cwd": str(tmp_path), "threadId": "not-a-uuid"})
+
+
+async def _resumed_turn(tmp_path, home, session_id, restored):
+    """Resume the session and run one "ledger" turn whose cost ledger held `restored` before it."""
+    fake.select("ledger")
+    fake.STATE["restored"] = restored
+    bridge = Bridge(fake)
+    bridge.peer = FakePeer()
+    await bridge.handle("thread/resume", {"cwd": str(tmp_path / "work"), "threadId": session_id,
+                                          "instructions": "", "allowedDomains": []})
+    await _turn(bridge)
+    await bridge.close()
+    totals = [params["tokenUsage"]["total"]["totalTokens"] for method, params in bridge.peer.notifications
+              if method == "thread/tokenUsage/updated"]
+    return totals, read_session(home, session_id)
+
+
+async def _session_of_one_turn(tmp_path, monkeypatch):
+    """A session whose one turn ran (380 tokens, the cost ledger's reading too) and was saved."""
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch)
+    session_id = opened["thread"]["id"]
+    await _turn(bridge)
+    await bridge.close()
+    transcript = home / "projects" / claude_bridge.PROJECT_DIR_NAME / (session_id + ".jsonl")
+    transcript.parent.mkdir(parents=True)
+    transcript.write_text(json.dumps({"uuid": "u-1", "type": "user", "parentUuid": None}) + "\n", encoding="utf-8")
+    record = read_session(home, session_id)
+    assert record["usage"]["totalTokens"] == record["ledger"]["totalTokens"] == 380
+    return home, session_id
+
+
+# What the first turn's ledger held, in Claude Code's spelling: restored on resume, it is 380 tokens.
+FIRST_LEDGER = fake._usage(220, 50, 110)
+
+
+@pytest.mark.parametrize("restored,charged", [
+    # Claude Code restored the session's ledger: only its growth (the request and 5 unseen output tokens).
+    (FIRST_LEDGER, 165),
+    # The ledger started afresh: the whole reading is this turn's.
+    ({}, 165),
+])
+async def test_a_resumed_turn_is_charged_its_own_tokens_not_the_restored_ledger(
+        tmp_path, monkeypatch, restored, charged):
+    home, session_id = await _session_of_one_turn(tmp_path, monkeypatch)
+    totals, record = await _resumed_turn(tmp_path, home, session_id, restored)
+    # The request (160) is reported as it is made; the result adds what no message showed.
+    assert totals == [540, 380 + charged]
+    assert record["usage"]["totalTokens"] == 380 + charged
+    assert record["ledger"]["totalTokens"] == (545 if restored else 165) and "ledger_pending" not in record
+
+
+async def test_a_record_without_a_kept_reading_charges_only_the_turns_messages(tmp_path, monkeypatch):
+    home, session_id = await _session_of_one_turn(tmp_path, monkeypatch)
+    record = read_session(home, session_id)
+    del record["ledger"]  # A record without a kept reading.
+    claude_bridge.write_session(home, record)
+    totals, record = await _resumed_turn(tmp_path, home, session_id, FIRST_LEDGER)
+    # The reading (545) cannot be split, so only the request counts; the reading is kept for the next turn.
+    assert totals == [540] and record["usage"]["totalTokens"] == 540
+    assert record["ledger"]["totalTokens"] == 545
+
+
+async def test_a_turn_ended_without_counts_keeps_the_reading_and_the_next_result_covers_it(tmp_path, monkeypatch):
+    home, session_id = await _session_of_one_turn(tmp_path, monkeypatch)
+    totals, record = await _resumed_turn(tmp_path, home, session_id, None)
+    assert totals == [540] and record["usage"]["totalTokens"] == 540
+    assert record["ledger"]["totalTokens"] == 380 and record["ledger_pending"]["totalTokens"] == 160
+    # Claude Code saved the counted turn too, and restores both: the next turn is charged its own 165.
+    totals, record = await _resumed_turn(tmp_path, home, session_id, fake._usage(320, 60, 160))
+    assert totals == [700, 705] and record["usage"]["totalTokens"] == 705
+    assert record["ledger"]["totalTokens"] == 705 and "ledger_pending" not in record
+
+
+def test_ledger_growth_falls_back_to_the_last_reading_and_then_to_a_fresh_ledger():
+    reading = usage_totals(fake._usage(300, 20, 100))  # 420 tokens
+    baseline = usage_totals(fake._usage(200, 10, 50))  # 260
+    pending = usage_totals(fake._usage(150, 15))  # More output than the reading's growth: not restored
+    # Restored with the pending tokens: their growth past both.
+    assert claude_bridge.ledger_growth(reading, baseline, usage_totals(fake._usage(50, 5)))["totalTokens"] == 105
+    # Restored as saved at the last result: the growth past it.
+    assert claude_bridge.ledger_growth(reading, baseline, pending)["totalTokens"] == 160
+    # Below the last reading: a fresh ledger, all of it this activation's.
+    assert claude_bridge.ledger_growth(baseline, reading)["totalTokens"] == 260
+    assert claude_bridge.ledger_growth(reading, None) is None
 
 
 def _harness(tmp_path, scenario, account=None):
@@ -372,6 +667,37 @@ async def test_harness_holds_claude_dispatch_when_the_subscription_is_missing(tm
     with pytest.raises(RpcRemoteError):
         await harness.open(workspace=tmp_path / "work", thread_id=None, tools=dynamic_tools(), instructions="")
     assert [record["code"] for record in records] == ["claudeSignInRequired"]
+    assert harness.process_quiet
+
+
+async def test_harness_runs_an_api_key_profiles_turn_and_reports_its_spending(tmp_path):
+    harness = _harness(tmp_path, "priced", account=fake.KEYED)
+    harness.claude_api_key = _key(tmp_path)
+    spent = []
+
+    async def on_cost(info):
+        spent.append(info["costUsd"])
+    harness.set_cost_handler(on_cost)
+    await harness.open(workspace=tmp_path / "work", thread_id=None, tools=dynamic_tools(), instructions="")
+
+    async def ignore(*_):
+        return None
+
+    outcome = await harness.run_turn("Do the task.", on_tool=ignore, on_usage=ignore, on_started=ignore)
+    assert outcome.status == "completed" and spent == [0.75]
+
+
+async def test_harness_sets_an_api_key_profile_aside_when_its_key_is_missing(tmp_path):
+    harness = _harness(tmp_path, "complete")  # The subscription's account, where the key should be.
+    harness.claude_api_key = _key(tmp_path)
+    records = []
+
+    async def control(record):
+        records.append(record)
+    harness.set_control_handler(control)
+    with pytest.raises(RpcRemoteError):
+        await harness.open(workspace=tmp_path / "work", thread_id=None, tools=dynamic_tools(), instructions="")
+    assert [record["code"] for record in records] == ["claudeApiKeyUnusable"]
     assert harness.process_quiet
 
 

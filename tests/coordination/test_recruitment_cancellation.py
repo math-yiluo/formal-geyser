@@ -28,6 +28,16 @@ async def recruitment(native_runtime):
     return case, source, intent
 
 
+async def test_a_run_with_nothing_due_asks_no_writer_job(native_runtime, monkeypatch):
+    """The run driver asks every few seconds; with no recruitment due, a read connection answers."""
+    case = await native_runtime()
+
+    async def writer(*args, **kwargs):
+        raise AssertionError("a writer job")
+    monkeypatch.setattr(case.hub.db, "call", writer)
+    assert await case.hub.due_recruitment_intents(case.run["id"]) == []
+
+
 async def leave(case, source, intent):
     return await command(case.hub, "task.leave", {"task_id": intent["source_task_id"],
         "worker_id": source["worker_id"], "permanent": True,

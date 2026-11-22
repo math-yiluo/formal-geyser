@@ -1,5 +1,5 @@
-"""Pauses since 2026-11-07: what ends them, and the graph of tasks waiting on tasks, which a new
-subscription must keep free of cycles."""
+"""Pauses: what ends them, and the graph of tasks waiting on tasks, which a new subscription must
+keep free of cycles."""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -81,7 +81,7 @@ async def test_a_pause_takes_no_requirements_and_needs_a_condition(hub):
     with pytest.raises(HubError) as error:
         await pause(hub, actor, {"subscriptions": [{"task_id": source["id"]}]})
     assert error.value.code == "INVALID_INPUT"
-    # An empty requirement list, as a question's wait_predicate once carried, is no requirement.
+    # An empty requirement list beside a question's wait_predicate is no requirement.
     request = await command(hub, "message.request", {
         "request_key": "scope", "title": "Scope", "text": "Which record is meant?"}, actor)
     assert request["wait_predicate"] == {"external_response_id": request["id"]}

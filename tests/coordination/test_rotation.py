@@ -6,18 +6,22 @@ import json
 from uuid import uuid4
 
 import pytest
+from pydantic import ValidationError
 
-from formal_geyser.coordination.config import initialize
+from formal_geyser.coordination import rotation as rotation_policy
+from formal_geyser.coordination.config import initialize, load_config
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.hub import Hub
-from formal_geyser.coordination.models import Actor, Command, ProjectConfig, Role
+from formal_geyser.coordination.models import Actor, Command, ProjectConfig, Role, RotationConfig
 from formal_geyser.coordination.runtime import (
     ScriptedAction,
     ScriptedHarness,
     ScriptedTurn,
     WorkerRunner,
 )
+from formal_geyser.coordination.runtime import claude as claude_runtime
 from formal_geyser.coordination.runtime.handoff import handoff_path
+from formal_geyser.coordination.runtime.runner import Activation
 from tests.coordination.lifecycle_helpers import idle_worker, record_saved_turn, resolve_recruitment
 
 OPERATOR, RUNNER = Actor(role=Role.OPERATOR), Actor(role=Role.RUNNER)
@@ -26,6 +30,12 @@ LARGE = {"totalTokens": 130_000, "lastTokenUsage": {"inputTokens": 125_000, "cac
                                                      "totalTokens": 125_500}}
 SMALL = {"totalTokens": 21_000, "lastTokenUsage": {"inputTokens": 20_000, "cachedInputTokens": 15_000,
                                                    "totalTokens": 20_500}}
+
+
+def request_of(context):
+    """A usage sample whose latest request had this much context."""
+    return {"totalTokens": context + 5_000, "lastTokenUsage": {
+        "inputTokens": context, "cachedInputTokens": context - 5_000, "totalTokens": context + 500}}
 
 
 async def grown_conversation(hub, run):
@@ -53,6 +63,19 @@ async def project(tmp_path):
         await hub.close()
 
 
+@pytest.fixture
+def usage_recorded_at_once(monkeypatch):
+    """Each usage sample is recorded, and its reminder prepared, before the scripted turn goes on.
+    The runner records samples beside the turn, so a reminder may otherwise ride on a later tool
+    result than the turn's first."""
+    queue = Activation._usage
+
+    async def recorded(self, sample):
+        await queue(self, sample)
+        await self.usage_writer
+    monkeypatch.setattr(Activation, "_usage", recorded)
+
+
 def write_handoff(hub, worker_id, task_id, next_step="Stage the pair."):
     target = hub.workspace(worker_id) / handoff_path(task_id)
     target.parent.mkdir(parents=True, exist_ok=True)
@@ -77,9 +100,12 @@ async def rotations(hub):
 async def test_the_rotation_mode_is_global_with_a_per_worker_override(project):
     hub, _, _ = project
     assert await hub.rotation_settings() == {"mode": "conservative", "source": "config",
-                                             "idle_minutes": 40, "context_tokens": 100_000,
+                                             "idle_minutes": 40,
+                                             "new_workers": {"choice": None, "mode": "conservative", "source": "project"},
                                              "idle_by_backend": {"codex": {"minutes": 40, "source": "config"},
-                                                                 "claude": {"minutes": 40, "source": "config"}}}
+                                                                 "claude": {"minutes": 40, "source": "config"}},
+                                             "context_by_backend": {"codex": {"tokens": 100_000, "source": "default"},
+                                                                    "claude": {"tokens": 130_000, "source": "default"}}}
     chosen = await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
     assert chosen["mode"] == "aggressive" and chosen["source"] == "operator"
     assert (await hub.backend_status())["rotation"]["mode"] == "aggressive"
@@ -95,6 +121,49 @@ async def test_the_rotation_mode_is_global_with_a_per_worker_override(project):
             await command(hub, name, payload)
     with pytest.raises(HubError):
         await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"}, RUNNER)
+
+
+async def test_the_operators_mode_for_new_workers_is_each_later_workers_own(project):
+    hub, _, _ = project
+    before = await command(hub, "worker.register")
+    chosen = await command(hub, "runtime.set_new_worker_rotation", {"mode": "aggressive"})
+    assert chosen["new_workers"] == {"choice": "aggressive", "mode": "aggressive", "source": "operator"}
+    assert chosen["mode"] == "conservative"  # The project mode, which reviewers follow, is unchanged.
+    assert (await hub.backend_status())["rotation"]["new_workers"]["choice"] == "aggressive"
+    workers = [await command(hub, "worker.register") for _ in range(2)]
+    assert [worker["rotation_mode"] for worker in workers] == ["aggressive", "aggressive"]
+    assert (await hub.worker(workers[0]["id"]))["effective_rotation_mode"] == "aggressive"
+    reviewer = await command(hub, "worker.register", {"kind": "review"})
+    assert reviewer["rotation_mode"] is None
+    assert (await hub.worker(reviewer["id"]))["effective_rotation_mode"] == "conservative"
+    assert (await hub.worker(before["id"]))["rotation_mode"] is None  # Existing workers keep theirs.
+    # A later choice reaches only workers created after it; a worker's own mode holds for all its turns.
+    await command(hub, "runtime.set_new_worker_rotation", {"mode": "conservative"})
+    assert (await command(hub, "worker.register"))["rotation_mode"] == "conservative"
+    assert (await hub.worker(workers[1]["id"]))["effective_rotation_mode"] == "aggressive"
+    cleared = await command(hub, "runtime.set_new_worker_rotation", {"mode": None})
+    assert cleared["new_workers"] == {"choice": None, "mode": "conservative", "source": "project"}
+    assert (await command(hub, "worker.register"))["rotation_mode"] is None
+    events = await hub.db.call(lambda c: [json.loads(row[0])["mode"] for row in c.execute(
+        "SELECT payload_json FROM events WHERE kind='runtime.new_worker_rotation_selected' ORDER BY sequence")])
+    assert events == ["aggressive", "conservative", None]
+    for mode in ("sometimes", "", True, 1):
+        with pytest.raises(HubError):
+            await command(hub, "runtime.set_new_worker_rotation", {"mode": mode})
+    with pytest.raises(HubError):
+        await command(hub, "runtime.set_new_worker_rotation", {"mode": "aggressive"}, RUNNER)
+
+
+async def test_a_new_workers_turns_run_in_the_mode_chosen_for_new_workers(project):
+    hub, run, _ = project
+    await command(hub, "runtime.set_new_worker_rotation", {"mode": "aggressive"})
+    first, harness = await grown_conversation(hub, run)
+    # The worker was created after the choice: its context past the limit asks for a rotation.
+    assert (await hub.worker(first["worker_id"]))["rotation_mode"] == "aggressive"
+    [rotation] = await rotations(hub)
+    assert (rotation["reason"], rotation["mode"]) == ("context", "aggressive")
+    modes = await hub.db.call(lambda c: {row[0] for row in c.execute("SELECT rotation_mode FROM turn_intents")})
+    assert modes == {"aggressive"}
 
 
 async def test_a_conversation_idle_past_the_limit_continues_in_a_new_one(project):
@@ -158,7 +227,105 @@ async def test_each_backend_has_its_own_idle_time_and_zero_turns_idle_rotation_o
         await command(hub, "runtime.set_rotation_idle", {"backend": backend, "minutes": 40}, RUNNER)
 
 
-async def test_aggressive_mode_reminds_then_rotates_once_the_handoff_is_ready(project):
+async def test_each_backend_has_its_own_rotation_point_which_the_operator_can_change(project):
+    hub, _, _ = project
+    chosen = await command(hub, "runtime.set_rotation_context", {"backend": "claude", "tokens": 160_000})
+    assert chosen["context_by_backend"] == {"codex": {"tokens": 100_000, "source": "default"},
+                                            "claude": {"tokens": 160_000, "source": "operator"}}
+    await command(hub, "runtime.set_rotation_context", {"backend": "codex", "tokens": 20_000})
+    await command(hub, "runtime.set_rotation_context", {"backend": "codex", "tokens": 1_000_000})
+    assert (await hub.backend_status())["rotation"]["context_by_backend"]["codex"] == {
+        "tokens": 1_000_000, "source": "operator"}
+    # Null returns to the built-in size.
+    cleared = await command(hub, "runtime.set_rotation_context", {"backend": "claude", "tokens": None})
+    assert cleared["context_by_backend"]["claude"] == {"tokens": 130_000, "source": "default"}
+    events = await hub.db.call(lambda c: [json.loads(row[0]) for row in c.execute(
+        "SELECT payload_json FROM events WHERE kind='runtime.rotation_context_selected' ORDER BY sequence")])
+    assert events == [{"backend": "claude", "tokens": 160_000}, {"backend": "codex", "tokens": 20_000},
+                      {"backend": "codex", "tokens": 1_000_000}, {"backend": "claude", "tokens": None}]
+    for payload in ({"backend": "codex", "tokens": 19_999}, {"backend": "codex", "tokens": 1_000_001},
+                    {"backend": "codex", "tokens": "100000"}, {"backend": "codex", "tokens": True},
+                    {"backend": "codex", "tokens": 100_000.0}, {"backend": "gpt", "tokens": 100_000},
+                    {"tokens": 100_000}):
+        with pytest.raises(HubError):
+            await command(hub, "runtime.set_rotation_context", payload)
+    with pytest.raises(HubError):
+        await command(hub, "runtime.set_rotation_context", {"backend": "codex", "tokens": 100_000}, RUNNER)
+    assert (await hub.rotation_settings())["context_by_backend"]["codex"]["tokens"] == 1_000_000
+
+
+async def test_a_rotation_point_is_the_operators_then_the_backends_key_then_the_older_single_key(tmp_path):
+    sizes = RotationConfig().context_size
+    assert (sizes("codex"), sizes("claude")) == ((100_000, "default"), (130_000, "default"))
+    # The older key is one size for both backends; a backend's own key comes before it.
+    older = RotationConfig(context_tokens=90_000, claude_context_tokens=150_000)
+    assert (older.context_size("codex"), older.context_size("claude")) == ((90_000, "config"), (150_000, "config"))
+    own = RotationConfig(codex_context_tokens=80_000)
+    assert (own.context_size("codex"), own.context_size("claude")) == ((80_000, "config"), (130_000, "default"))
+    for key in ("context_tokens", "codex_context_tokens", "claude_context_tokens"):
+        for tokens in (19_999, 1_000_001):
+            with pytest.raises(ValidationError):
+                RotationConfig(**{key: tokens})
+    # A new project's file names no size, and a file with the older single key still loads.
+    initialize(tmp_path, ProjectConfig())
+    target = tmp_path / "project.toml"
+    written = target.read_text(encoding="utf-8")
+    assert "context_tokens" not in written and "idle_minutes = 40" in written
+    target.write_text(written.replace("idle_minutes = 40", "idle_minutes = 40\ncontext_tokens = 100000"),
+                      encoding="utf-8")
+    assert load_config(tmp_path).rotation.context_size("claude") == (100_000, "config")
+    target.write_text(written.replace("idle_minutes = 40", "idle_minutes = 40\ncontext_tokens = 100000\n"
+                                      "claude_context_tokens = 140000"), encoding="utf-8")
+    hub = Hub(tmp_path)
+    try:
+        assert (await hub.rotation_settings())["context_by_backend"] == {
+            "codex": {"tokens": 100_000, "source": "config"}, "claude": {"tokens": 140_000, "source": "config"}}
+        chosen = await command(hub, "runtime.set_rotation_context", {"backend": "claude", "tokens": 120_000})
+        assert chosen["context_by_backend"]["claude"] == {"tokens": 120_000, "source": "operator"}
+        cleared = await command(hub, "runtime.set_rotation_context", {"backend": "claude", "tokens": None})
+        assert cleared["context_by_backend"]["claude"] == {"tokens": 140_000, "source": "config"}
+    finally:
+        await hub.close()
+
+
+@pytest.mark.parametrize(("backend", "limit"), [("codex", 100_000), ("claude", 130_000)])
+async def test_an_aggressive_worker_is_reminded_at_its_own_backends_rotation_point(
+        project, monkeypatch, usage_recorded_at_once, backend, limit):
+    hub, run, _ = project
+    monkeypatch.setattr(claude_runtime, "claude_unavailable", lambda config: None)
+    await command(hub, "runtime.select_backend", {"backend": backend})
+    await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
+    first, _ = await activate(hub, run, ScriptedTurn([], usage=SMALL))
+    worker_id = first["worker_id"]
+    assert (await hub.worker(worker_id))["backend"] == backend
+    action = [ScriptedAction("taskhub_actions", {})]
+    # At its backend's size nothing is asked; one token past it, the reminder names that size.
+    _, at = await activate(hub, run, ScriptedTurn(action, usage=request_of(limit)))
+    assert "rotation_notice" not in at.results[0] and await rotations(hub) == []
+    _, past = await activate(hub, run, ScriptedTurn(action, usage=request_of(limit + 1)))
+    assert f"past {limit} tokens" in past.results[0]["rotation_notice"]
+    [requested] = await rotations(hub)
+    assert (requested["reason"], requested["context_tokens"]) == ("context", limit + 1)
+
+
+async def test_the_operators_rotation_point_applies_to_its_backend_from_the_next_activation(
+        project, usage_recorded_at_once):
+    hub, run, _ = project
+    await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
+    await command(hub, "runtime.set_rotation_context", {"backend": "codex", "tokens": 150_000})
+    first, harness = await grown_conversation(hub, run)
+    assert (await hub.worker(first["worker_id"]))["backend"] == "codex"
+    # 125k is past the built-in 100k, not past the operator's 150k.
+    assert "rotation_notice" not in harness.results[0] and await rotations(hub) == []
+    await command(hub, "runtime.set_rotation_context", {"backend": "claude", "tokens": 20_000})  # Not this worker's.
+    _, again = await activate(hub, run, ScriptedTurn([ScriptedAction("taskhub_actions", {})], usage=request_of(126_000)))
+    assert "rotation_notice" not in again.results[0]
+    await command(hub, "runtime.set_rotation_context", {"backend": "codex", "tokens": 110_000})
+    _, lowered = await activate(hub, run, ScriptedTurn([ScriptedAction("taskhub_actions", {})], usage=request_of(127_000)))
+    assert "past 110000 tokens" in lowered.results[0]["rotation_notice"]
+
+
+async def test_aggressive_mode_reminds_then_rotates_once_the_handoff_is_ready(project, usage_recorded_at_once):
     hub, run, _ = project
     await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
     first, harness = await grown_conversation(hub, run)
@@ -192,8 +359,8 @@ async def test_aggressive_mode_reminds_then_rotates_once_the_handoff_is_ready(pr
 
 
 async def test_a_rotation_is_ready_before_its_worker_is_free_again(project, monkeypatch):
-    # Judged after the command that frees the worker, the next activation could start first and
-    # run a turn on the conversation past its limit (a settle waited ten minutes in the pilot).
+    # Judged after the command that frees the worker, the next activation could start first and run
+    # a turn on the conversation past its limit.
     hub, run, _ = project
     await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
     first, _ = await grown_conversation(hub, run)
@@ -313,6 +480,65 @@ async def test_a_message_for_a_worker_that_left_its_task_does_not_rotate(project
     await hub.db.call(left, write=True)
     attempt = {"task_id": first["task_id"], "execution_mode": "message_only"}
     assert await hub.rotation_due(first["worker_id"], attempt) is None
+
+
+async def ready_rotation_held_by_validation(hub, run, state="running"):
+    """A worker whose context rotation is ready while a validation of its conversation, which the
+    driver is waiting on, is still under way: its last turn staged a candidate before it ended."""
+    await command(hub, "runtime.set_rotation_mode", {"mode": "aggressive"})
+    first, _ = await grown_conversation(hub, run)
+    worker_id, task_id = first["worker_id"], first["task_id"]
+    write_handoff(hub, worker_id, task_id)
+    await activate(hub, run)  # The repair turn: the rotation is ready.
+    assert [row["state"] for row in await rotations(hub)] == ["ready"]
+    thread = (await hub.worker(worker_id))["thread_id"]
+    hub._attached_validations = {"staged-candidate"}
+
+    def hold(c):
+        attempt = c.execute("SELECT id,fencing_token FROM attempts WHERE worker_id=? ORDER BY created_at DESC,rowid DESC",
+                            (worker_id,)).fetchone()
+        c.execute("INSERT INTO native_call_receipts(worker_id,thread_id,call_id,attempt_id,fencing_token,request_hash,"
+                  "validation_artifact_id,validation_state,created_at) VALUES(?,?,'stage-call',?,?,'hash',"
+                  "'staged-candidate',?,?)", (worker_id, thread, attempt["id"], attempt["fencing_token"], state, hub.clock()))
+    await hub.db.call(hold, write=True)
+    return worker_id, task_id, thread
+
+
+async def test_a_ready_rotation_waits_for_its_own_validation_then_rotates(project, usage_recorded_at_once, monkeypatch):
+    hub, run, _ = project
+    worker_id, task_id, thread = await ready_rotation_held_by_validation(hub, run)
+    assert await hub.rotation_waits_for_validation(worker_id, {"task_id": task_id})
+    assert await hub.rotation_due(worker_id, {"task_id": task_id}) is None  # Held back, still ready.
+    monkeypatch.setattr(rotation_policy, "ROTATION_VALIDATION_POLL_SECONDS", 0.01)
+    checked, looks = hub.rotation_waits_for_validation, []
+
+    async def looked(worker, attempt):
+        looks.append(worker)
+        if len(looks) == 2:  # The activation waited and looks again: the validation has ended.
+            await hub.db.call(lambda c: c.execute(
+                "UPDATE native_call_receipts SET validation_state='completed' WHERE call_id='stage-call'"), write=True)
+        return await checked(worker, attempt)
+    monkeypatch.setattr(hub, "rotation_waits_for_validation", looked)
+    _, rotated = await activate(hub, run)
+    assert looks == [worker_id, worker_id] and rotated.opened_threads == [None]
+    assert [row["state"] for row in await rotations(hub)] == ["completed"]
+
+
+async def test_a_validation_that_does_not_end_in_time_or_waits_for_the_operator_holds_no_turn(
+        project, usage_recorded_at_once, monkeypatch):
+    hub, run, _ = project
+    worker_id, task_id, thread = await ready_rotation_held_by_validation(hub, run, state="uncertain")
+    # An uncertain validation waits for the operator, not for its check: nothing to wait for.
+    assert not await hub.rotation_waits_for_validation(worker_id, {"task_id": task_id})
+    assert not await hub.rotation_waits_for_validation(worker_id, {"task_id": task_id, "interruption_id": "parked"})
+    await hub.db.call(lambda c: c.execute("UPDATE native_call_receipts SET validation_state='running'"), write=True)
+    assert await hub.rotation_waits_for_validation(worker_id, {"task_id": task_id})
+    # Past the wait, the turn continues the old conversation, and the rotation stays ready.
+    monkeypatch.setattr(rotation_policy, "ROTATION_VALIDATION_WAIT_SECONDS", 0.05)
+    monkeypatch.setattr(rotation_policy, "ROTATION_VALIDATION_POLL_SECONDS", 0.01)
+    _, held = await activate(hub, run)
+    assert held.opened_threads == [thread]
+    assert [row["state"] for row in await rotations(hub)] == ["ready"]
 
 
 async def test_a_conservative_worker_is_not_reminded_and_a_parked_or_unsettled_thread_does_not_rotate(project):

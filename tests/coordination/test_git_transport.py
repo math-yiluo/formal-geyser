@@ -412,3 +412,38 @@ async def test_remote_output_is_bounded(transport):
     with pytest.raises(GitSyncError, match="output limit"):
         await transport._run([sys.executable, "-c", "print('x'*10000)"],
                              environment=transport._environment(), limit=128)
+
+
+async def test_vendored_packages_are_published_beside_the_source_and_copied_once(
+        transport, tmp_path, remote, monkeypatch):
+    project = Project(tmp_path, {"source.md": b"Base.\n"})
+    files = {"Extra/A.lean": b"import Extra.B\n", "Extra/B.lean": b"", "LICENSE": b"License.\n"}
+    package = project.repository.store_package(
+        project.blobs, "Extra", manifest(project.blobs, files), "Vendored package Extra\n")
+    packed = []
+    original = project.repository._git
+
+    def recording(args, **options):
+        if args[0] == "pack-objects":
+            packed.append(options["body"].decode().split())
+        return original(args, **options)
+    monkeypatch.setattr(project.repository, "_git", recording)
+    first = await publish(transport, project, {"keep.md": b"a"})
+    assert transport.files(first["head"]) == {
+        "source.md": b"Base.\n", "taskhub/keep.md": b"a",
+        **{f"external/Extra/{name}": body for name, body in files.items()}}
+    assert transport.files(first["head"], "taskhub") == {"keep.md": b"a"}
+    assert transport.files(first["head"], "absent") == {} and transport.files(first["head"], "source.md") == {}
+    # Its directory in the public tree is the tree of its commit in the review repository.
+    assert git("--git-dir", str(remote), "rev-parse", first["head"] + ":external/Extra") == git(
+        "--git-dir", str(project.repository.path), "rev-parse", package + "^{tree}")
+    # A later publication carries the package unchanged and copies nothing of it again.
+    second = await publish(transport, project, {"keep.md": b"b"}, first["head"])
+    assert transport.files(second["head"], "external") == {f"Extra/{name}": body for name, body in files.items()}
+    assert packed == [[project.base], [package], [project.base]]
+    assert project.repository.package_commits() == {"Extra": package} and project.repository.head() == project.base
+    # A Library that uses the directory itself, in any case, is not published beside packages.
+    clash = Project(tmp_path / "clash", {"External/readme.md": b"Mine.\n"})
+    clash.repository.store_package(clash.blobs, "Extra", manifest(clash.blobs, files), "Vendored package Extra\n")
+    with pytest.raises(GitSyncError, match="uses external/"):
+        await publish(transport, clash, {})

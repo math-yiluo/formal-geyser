@@ -12,13 +12,13 @@ from formal_geyser.coordination.models import Actor, Command, Role, StrictModel
 from .lean_service import client as lean_service
 from .paths import safe_child
 from .registry import ObjectRegistry, RegistryError, source_directory
-from .schemas import OBJECT_TYPES, ArtifactId, LeanName, RelativePath
+from .schemas import OBJECT_TYPES, ArtifactId, LeanModule, LeanName, RelativePath
 
 
 class CheckArguments(StrictModel):
     directory: RelativePath | None = None
     environment_artifact: ArtifactId
-    modules: Annotated[list[LeanName], Field(min_length=1, max_length=100)]
+    modules: Annotated[list[LeanModule], Field(min_length=1, max_length=100)]
     declaration: LeanName | None = None
 
 

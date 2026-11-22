@@ -18,7 +18,6 @@ def test_text_that_fits_is_unchanged():
 
 def test_a_cut_ends_at_a_word_and_is_marked():
     first_line = GOAL.splitlines()[0]
-    # The pilot's Task 0 title kept 120 characters: "... following Henniar".
     short = shorten(first_line, 120)
     assert len(short) <= 120 and short.endswith("following" + ELLIPSIS)
     for limit in range(10, len(first_line)):

@@ -119,8 +119,6 @@ def test_overview_answers_unchanged_polls_with_304_and_omits_profiles(tmp_path):
 
 
 def test_the_compact_overview_leaves_retired_workers_out_and_is_shared_for_a_few_seconds(tmp_path, monkeypatch):
-    # In the Linux pilot each poll, every 2 s per tab, built 7 MB in 1.3-4.5 s, half of it for 3,424
-    # retired workers and the 3,700 tasks they still referred to.
     initialize(tmp_path, ProjectConfig())
     with TestClient(create_app(tmp_path)) as client:
         hub = client.app.state.hub
@@ -145,7 +143,9 @@ def test_the_compact_overview_leaves_retired_workers_out_and_is_shared_for_a_few
         assert retired_task["id"] not in {item["id"] for item in compact["tasks"]}
         assert client.get("/v1/retired-workers").json() == {
             "count": 1, "workers": [[gone["id"], "Worker 1", "ordinary", "codex"]]}
-        assert {item["id"] for item in client.get("/v1/overview").json()["workers"]} == {live["id"], gone["id"]}
+        # In full only when asked.
+        assert {item["id"] for item in client.get("/v1/overview?compact=false").json()["workers"]} == {live["id"], gone["id"]}
+        assert client.get("/v1/overview").json() == compact
         # Shared until it is OVERVIEW_SECONDS old, and built again at once after an operator command.
         client.get("/v1/overview?compact=true")
         assert builds == [{"retired": False}, {"retired": True}]
@@ -153,5 +153,134 @@ def test_the_compact_overview_leaves_retired_workers_out_and_is_shared_for_a_few
         assert newer["id"] in {item["id"] for item in client.get("/v1/overview?compact=true").json()["workers"]}
         assert builds[-1] == {"retired": False} and len(builds) == 3
         monkeypatch.setattr("formal_geyser.coordination.api.OVERVIEW_SECONDS", 0)
+        monkeypatch.setattr("formal_geyser.coordination.api.OVERVIEW_BUILDS", 0)  # Nor for a multiple of the last build's time.
+        client.get("/v1/overview?compact=true")
+        assert len(builds) == 4
+
+
+def test_the_operators_controls_of_the_domain_service_go_to_its_plugin_and_are_recorded(tmp_path, monkeypatch):
+    from formal_geyser.lean_service.client import ControlRefused, ServiceUnavailable
+
+    initialize(tmp_path, ProjectConfig())
+    asked = []
+
+    class Plugin:
+        async def resource_status(self, hub):
+            return {"running": True, "jobs": [], "counts": {}, "settings": {"integrator_first": {"value": bool(asked)}}}
+
+        async def resource_control(self, hub, action, payload):
+            asked.append((action, payload))
+            if action == "settings" and payload.get("integrator_threads") == 0:
+                raise ControlRefused("integrator_threads: at least 1")
+            if action == "pin":
+                raise KeyError(payload["job_id"])
+            if action == "cancel":
+                raise ServiceUnavailable("The Lean service is not running")
+            return {"done": action}
+
+    with TestClient(create_app(tmp_path)) as client:
+        # A domain without such a service has nothing to control.
+        assert client.post("/v1/runtime/domain-service/settings", json={"integrator_first": True}).status_code == 404
+        monkeypatch.setattr("formal_geyser.coordination.plugins.load_plugin", lambda domain: Plugin())
+        first = client.get("/v1/overview?compact=true")
+        done = client.post("/v1/runtime/domain-service/settings", json={"integrator_first": True})
+        assert done.status_code == 200 and done.json() == {"done": "settings"}
+        # The page's next poll shows the change, though no job changed.
+        again = client.get("/v1/overview?compact=true", headers={"If-None-Match": first.headers["etag"]})
+        assert again.status_code == 200 and again.json()["lean_resources"]["settings"]["integrator_first"]["value"] is True
+        refused = client.post("/v1/runtime/domain-service/settings", json={"integrator_threads": 0})
+        assert refused.status_code == 422 and "at least 1" in refused.text
+        assert client.post("/v1/runtime/domain-service/pin", json={"job_id": "0" * 32}).status_code == 404
+        assert client.post("/v1/runtime/domain-service/cancel", json={"job_id": "0" * 32}).status_code == 503
+        assert client.post("/v1/runtime/domain-service/settings", content=b"[1]").status_code == 422
+        restarting = client.post("/v1/runtime/domain-service/restart", json={})
+        assert restarting.status_code == 200 and restarting.json() == {"restarting": True}
+        events = [event for event in client.get("/v1/events?limit=50").json() if event["kind"] == "domain_service.operator_control"]
+        assert [event["payload"]["action"] for event in events][-5:] == ["settings", "settings", "pin", "cancel", "restart"]
+    assert asked[0] == ("settings", {"integrator_first": True}) and asked[-1] == ("restart", {})
+
+
+async def test_the_full_task_list_is_not_read_on_the_coordination_thread(project):
+    """The full list reads every task with its files, so it is read off the coordination thread."""
+    hub, task = project
+    release = threading.Event()
+    blocked = asyncio.create_task(hub.db.call(lambda c: release.wait(30)))
+    await asyncio.sleep(0.05)
+    try:
+        tasks = await asyncio.wait_for(hub.list_tasks(), timeout=5)
+    finally:
+        release.set()
+        await blocked
+    assert [item["id"] for item in tasks] == [task["id"]] and tasks[0]["contract"]["objective"] == "Show it."
+
+
+async def test_the_full_task_list_is_read_in_parts(project, monkeypatch):
+    """One read of all of them would hold a read connection, and all queued on it, throughout."""
+    from formal_geyser.coordination import hub as hub_module
+    hub, task = project
+    more = [await command(hub, "task.publish", {"contract": {"title": f"Task {number}", "objective": "List it."}})
+            for number in range(4)]
+    monkeypatch.setattr(hub_module, "TASKS_PER_READ", 2)
+    reads, original = [], hub._native_view
+
+    async def counted(read):
+        reads.append(read)
+        return await original(read)
+    monkeypatch.setattr(hub, "_native_view", counted)
+    tasks = await hub.list_tasks()
+    assert [item["id"] for item in tasks] == [task["id"], *(item["id"] for item in more)] and len(reads) == 3
+
+
+def test_an_overview_that_differs_only_in_a_runs_counters_keeps_its_tag(tmp_path, monkeypatch):
+    """Every usage sample moves a run's token counters, which the page never shows: with them in
+    the tag, hardly a poll during a run would be answered with 304."""
+    from formal_geyser.coordination import api as api_module
+    monkeypatch.setattr(api_module, "OVERVIEW_SECONDS", 0.0)
+    monkeypatch.setattr(api_module, "OVERVIEW_BUILDS", 0.0)
+    initialize(tmp_path, ProjectConfig())
+    with TestClient(create_app(tmp_path)) as client:
+        hub = client.app.state.hub
+        client.post("/v1/commands", json={"name": "run.start", "key": uuid4().hex, "payload": {}})
+        first = client.get("/v1/overview?compact=true")
+        assert first.status_code == 200 and len(first.json()["runs"]) == 1
+        client.portal.call(hub.db.write, lambda c: c.execute(
+            "UPDATE runs SET tokens_used=tokens_used+500,codex_tokens_used=codex_tokens_used+500,turns_used=turns_used+1"))
+        again = client.get("/v1/overview?compact=true", headers={"If-None-Match": first.headers["etag"]})
+        assert again.status_code == 304
+        # The body is the new one for whoever asks without the tag; what the page shows still moves the tag.
+        assert client.get("/v1/overview?compact=true").json()["runs"][0]["tokens_used"] == 500
+        client.portal.call(hub.db.write, lambda c: c.execute("UPDATE runs SET usage_uncertain=1"))
+        changed = client.get("/v1/overview?compact=true", headers={"If-None-Match": first.headers["etag"]})
+        assert changed.status_code == 200 and changed.headers["etag"] != first.headers["etag"]
+
+
+def test_an_overview_that_took_long_to_build_is_shared_for_longer(tmp_path, monkeypatch):
+    from formal_geyser.coordination import api as api_module
+    monkeypatch.setattr(api_module, "OVERVIEW_SECONDS", 0.0)
+    initialize(tmp_path, ProjectConfig())
+    with TestClient(create_app(tmp_path)) as client:
+        hub = client.app.state.hub
+        builds = []
+        original = hub.list_workers
+
+        async def counted(**options):
+            builds.append(options)
+            return await original(**options)
+        monkeypatch.setattr(hub, "list_workers", counted)
+        # Shared for many times what the build took: the next poll does not build again,
+        monkeypatch.setattr(api_module, "OVERVIEW_BUILDS", 1e9)
+        client.get("/v1/overview?compact=true")
+        client.get("/v1/overview?compact=true")
+        assert len(builds) == 1
+        # but an operator command still shows at once,
+        client.post("/v1/commands", json={"name": "worker.register", "key": uuid4().hex, "payload": {}})
+        assert len(client.get("/v1/overview?compact=true").json()["workers"]) == 1 and len(builds) == 2
+        # and with no such factor each poll builds, as OVERVIEW_SECONDS says here.
+        monkeypatch.setattr(api_module, "OVERVIEW_BUILDS", 0.0)
+        client.get("/v1/overview?compact=true")
+        assert len(builds) == 3
+        # Never for longer than OVERVIEW_LONGEST, whatever one build took.
+        monkeypatch.setattr(api_module, "OVERVIEW_BUILDS", 1e9)
+        monkeypatch.setattr(api_module, "OVERVIEW_LONGEST", 0.0)
         client.get("/v1/overview?compact=true")
         assert len(builds) == 4

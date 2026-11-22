@@ -11,7 +11,8 @@ from uuid import uuid4
 
 from .errors import HubError
 from .integration_notes import checked_integration_notes
-from .models import Actor, Role, TaskContract, file_name_fields
+from .models import Actor, Role, TaskContract
+from .schema import LATEST_VERSION_SQL
 from .storage import canonical, digest, snapshot_entries
 from .text_bounds import shorten
 
@@ -22,40 +23,116 @@ def new_id():
 
 # A revision that changes only these keeps the task's candidates and their reviews.
 CONTEXT_FIELDS = frozenset({"title", "context", "priority"})
-# A requirement's substance in SQL: a stored one may carry the former `policy`, which asks nothing.
-_REQUIREMENT_SQL = "json_remove({v},'$.policy')"
 # The same comparison in SQL, between two task_revisions rows {a} and {b}.
 SAME_SUBSTANCE_SQL = (
-    "json_remove({a}.contract_json,'$.title','$.context','$.priority','$.requirements')="
-    "json_remove({b}.contract_json,'$.title','$.context','$.priority','$.requirements') "
-    "AND (SELECT json_group_array(json(" + _REQUIREMENT_SQL.format(v="value") + ")) "
-    "FROM json_each({a}.contract_json,'$.requirements'))="
-    "(SELECT json_group_array(json(" + _REQUIREMENT_SQL.format(v="value") + ")) "
-    "FROM json_each({b}.contract_json,'$.requirements'))")
+    "json_remove({a}.contract_json,'$.title','$.context','$.priority')="
+    "json_remove({b}.contract_json,'$.title','$.context','$.priority')")
 # Whether revision {a} asks for at least what {b} asks: the same apart from those keys, with every
-# requirement of {b} and perhaps more. Its accepted evidence then meets a requirement naming {b}. In
-# the Linux pilot a revision only added a requirement, and a task whose original revision required
-# the earlier one could never be completed with the later one's proof.
+# requirement of {b} and perhaps more. Its accepted evidence then meets a requirement naming {b}.
 AT_LEAST_SUBSTANCE_SQL = (
     "json_remove({a}.contract_json,'$.title','$.context','$.priority','$.requirements')="
     "json_remove({b}.contract_json,'$.title','$.context','$.priority','$.requirements') "
     "AND NOT EXISTS(SELECT 1 FROM json_each({b}.contract_json,'$.requirements') asked "
-    "WHERE " + _REQUIREMENT_SQL.format(v="asked.value") + " NOT IN (SELECT "
-    + _REQUIREMENT_SQL.format(v="value") + " FROM json_each({a}.contract_json,'$.requirements')))")
+    "WHERE json(asked.value) NOT IN (SELECT json(value) FROM json_each({a}.contract_json,'$.requirements')))")
 
 
-def requirement_substance(requirement: Any) -> Any:
-    """What a requirement asks for: a stored one's former `policy` asks nothing."""
-    if isinstance(requirement, dict) and "policy" in requirement:
-        return {key: value for key, value in requirement.items() if key != "policy"}
-    return requirement
+# Whether revision {a} differs from the first revision {b} only in its constraints and requirements
+# (and title, context, priority). A completion maps evidence to each constraint of the first
+# revision and checks each of its requirements, with the current ones (lifecycle._conditions,
+# _completion_evidence), so a task that closed at such a revision left out nothing the first one
+# asked. One that replaced the objective, the policy, the inputs or the payload answered another
+# question: its declaration still has an entry for the first objective, which may say only that
+# the objective was replaced.
+FIRST_REVISION_SQL = (
+    "json_remove({a}.contract_json,'$.title','$.context','$.priority','$.requirements','$.constraints')="
+    "json_remove({b}.contract_json,'$.title','$.context','$.priority','$.requirements','$.constraints')")
+
+
+def standing_requirements(original: list[dict], current: list[dict]) -> list[dict]:
+    """The requirements a completion must still meet: the current revision's, and each of the first
+    revision's that the current one did not re-point. A first requirement is re-pointed when the
+    current revision has one under the same key that names the same task at a later revision: the
+    task was revised to depend on that later revision instead, and the current requirement is the
+    one that stands."""
+    later = {(item.get("key"), item["task_id"]): item.get("task_revision")
+             for item in current if item.get("task_id") and not item.get("artifact_id")}
+
+    def repointed(item: dict) -> bool:
+        revision = later.get((item.get("key"), item.get("task_id")))
+        return (bool(item.get("task_id")) and not item.get("artifact_id")
+                and isinstance(revision, int) and isinstance(item.get("task_revision"), int)
+                and revision > item["task_revision"])
+    return [item for item in original if not repointed(item)] + list(current)
+
+
+def requirement_where(req):
+    """Which accepted artifacts (`a`) satisfy one requirement: the newest version of the named
+    artifact (LATEST_VERSION_SQL), or the evidence of the named revision or of one asking for
+    at least the same (AT_LEAST_SUBSTANCE_SQL); a requirement naming a task also needs that
+    task completed. The condition and its arguments; the hub and monitoring both read by it."""
+    if req.get("artifact_id"):
+        where, args = "a.id=(" + LATEST_VERSION_SQL + ")", [req["artifact_id"]]
+    else:
+        where, args = ("a.task_id=? AND EXISTS(SELECT 1 FROM task_revisions ar JOIN task_revisions rr "
+                       "ON rr.task_id=ar.task_id WHERE ar.task_id=a.task_id AND ar.revision=a.task_revision "
+                       "AND rr.revision=? AND " + AT_LEAST_SUBSTANCE_SQL.format(a="ar", b="rr") + ")",
+                       [req.get("task_id"), req.get("task_revision")])
+    if req.get("task_id"):
+        where += (" AND EXISTS(SELECT 1 FROM candidate_bindings cb WHERE cb.artifact_id=a.id)"
+                  " AND EXISTS(SELECT 1 FROM tasks completed JOIN task_revisions cr ON cr.task_id=completed.id "
+                  "AND cr.revision=completed.current_revision JOIN task_revisions ar ON ar.task_id=a.task_id "
+                  "AND ar.revision=a.task_revision WHERE completed.id=a.task_id AND completed.state='done' AND "
+                  + SAME_SUBSTANCE_SQL.format(a="cr", b="ar") + ")"
+                  # Of the task, at whatever revision the artifact was made: an invalidation is
+                  # recorded at the revision the task closed at, and a done task is not revised.
+                  " AND NOT EXISTS(SELECT 1 FROM completion_evidence_invalidations invalid "
+                  "WHERE invalid.task_id=a.task_id)")
+    return where, args
+
+
+def completion_requirement(connection, req):
+    """The other way a requirement that names a task is met: by the task's standing completion,
+    where requirement_where, which reads the task's own artifacts revision by revision, finds
+    none that answers. Returns what the completion cites, {"declaration_id", "task_revision",
+    "artifact_ids", "library"}, or None when no completion meets the requirement.
+
+    The task is done; its closed declaration was made at a revision of the current substance; no
+    invalidation of its evidence is recorded; every result the declaration cites is still accepted
+    (the hub also checks that those results' inputs are available); and the declaration answers
+    the revision the requirement names, in one of two ways. Its revision asks at least what that
+    one asks (AT_LEAST_SUBSTANCE_SQL), or the requirement names the task's first revision and the
+    declaration's revision differs from it only in constraints and requirements
+    (FIRST_REVISION_SQL)."""
+    if req.get("artifact_id") or not req.get("task_id"):
+        return None
+    row = connection.execute(
+        "SELECT d.id,d.task_revision,d.evidence_json FROM tasks completed "
+        "JOIN task_revisions cr ON cr.task_id=completed.id AND cr.revision=completed.current_revision "
+        "JOIN task_completion_declarations d ON d.task_id=completed.id AND d.state='closed' "
+        "JOIN task_revisions dr ON dr.task_id=d.task_id AND dr.revision=d.task_revision "
+        "JOIN task_revisions rr ON rr.task_id=d.task_id AND rr.revision=? "
+        "WHERE completed.id=? AND completed.state='done' AND "
+        + SAME_SUBSTANCE_SQL.format(a="cr", b="dr") + " AND ((rr.revision=1 AND "
+        + FIRST_REVISION_SQL.format(a="dr", b="rr") + ") OR (" + AT_LEAST_SUBSTANCE_SQL.format(a="dr", b="rr") + "))"
+        + " AND NOT EXISTS(SELECT 1 FROM completion_evidence_invalidations invalid WHERE invalid.task_id=d.task_id) "
+        "ORDER BY d.decided_at DESC,d.created_at DESC,d.id LIMIT 1",
+        (req.get("task_revision"), req["task_id"])).fetchone()
+    if row is None:
+        return None
+    evidence = json.loads(row["evidence_json"])
+    cited = sorted({result["artifact_id"] for item in evidence.values() for result in item.get("results", [])})
+    for artifact_id in cited:
+        artifact = connection.execute("SELECT status FROM artifacts WHERE id=?", (artifact_id,)).fetchone()
+        if artifact is None or artifact["status"] != "accepted":
+            return None
+    library = [reference for item in evidence.values() for reference in item.get("library", [])]
+    return {"declaration_id": row["id"], "task_revision": row["task_revision"], "artifact_ids": cited,
+            "library": library}
 
 
 def contract_substance(contract: dict) -> dict:
     """What a task contract asks for: everything but its title, context and priority."""
     substance = {key: value for key, value in contract.items() if key not in CONTEXT_FIELDS}
-    if isinstance(substance.get("requirements"), list):
-        substance["requirements"] = [requirement_substance(item) for item in substance["requirements"]]
     return substance
 
 
@@ -97,7 +174,8 @@ class Collaboration:
         _normalize_worker_fields: Any
 
     def _collaboration(self, c, task_id):
-        row = c.execute("SELECT * FROM task_collaboration WHERE task_id=?", (task_id,)).fetchone()
+        row = c.execute("SELECT task_id,host_task_id,created_by,created_at FROM task_collaboration "
+                        "WHERE task_id=?", (task_id,)).fetchone()
         if row is None:
             raise HubError("NOT_FOUND", "Task collaboration does not exist", 404)
         result = dict(row)
@@ -114,7 +192,7 @@ class Collaboration:
             binding = self._candidate_binding(c, request["candidate_id"])
             result["review"] = {**self._review_basis(binding), "state": request["state"],
                                 "author_id": binding["author_id"], "coauthors": binding["coauthors"],
-                                "completion": bool(binding["completion"]), "snapshot": binding["snapshot"],
+                                "snapshot": binding["snapshot"],
                                 "contract_hash": binding["contract_hash"],
                                 "host_task_id": binding["task_id"]}
             acceptance = self._review_acceptance(c, task_id)
@@ -198,6 +276,7 @@ class Collaboration:
         if row is None:
             raise HubError("NOT_REVIEW_CANDIDATE", "The artifact has no peer-review binding")
         result = dict(row)
+        result.pop("completion")  # Always 0: a declaration completes a task, not a candidate.
         result["input_refs"] = json.loads(result.pop("input_refs_json"))
         result["coauthors"] = json.loads(result.pop("coauthors_json"))
         return result
@@ -219,29 +298,9 @@ class Collaboration:
         return (earlier["contract_hash"] == contract_hash
                 and contract_substance(earlier["contract"]) == contract_substance(task["contract"]))
 
-    @staticmethod
-    def _named_revision(c, task_id, revision):
-        """The revision that a reference to `revision` of a task means: that revision, unless its
-        objective is only a file name such as objective.md, so that it named no target (contracts
-        were stored so until 2026-10-22); then the first later revision that names one, once
-        there is one."""
-        for row in c.execute("SELECT revision,json_extract(contract_json,'$.objective') AS objective "
-                             "FROM task_revisions WHERE task_id=? AND revision>=? ORDER BY revision",
-                             (task_id, revision)):
-            if not file_name_fields({"objective": row["objective"]}):
-                return row["revision"]
-        return revision
-
     def _original_task(self, c, task_id):
-        """The task as its publisher first asked for it: its first revision that names a target."""
-        return self._task(c, task_id, self._named_revision(c, task_id, 1))
-
-    def _named_requirement(self, c, requirement):
-        """A requirement on a task's revision, pinned to the revision `_named_revision` means."""
-        if requirement.get("artifact_id") or not requirement.get("task_id"):
-            return requirement
-        revision = self._named_revision(c, requirement["task_id"], requirement["task_revision"])
-        return requirement if revision == requirement["task_revision"] else {**requirement, "task_revision": revision}
+        """The task as its publisher first asked for it: its first revision."""
+        return self._task(c, task_id, 1)
 
     def _basis_valid(self, c, binding):
         task = self._task(c, binding["task_id"])
@@ -684,21 +743,6 @@ class Collaboration:
                       (canonical({"review": report}), attempt["id"]))
             c.execute("UPDATE workers SET state='draining' WHERE id=?", (attempt["worker_id"],))
             return {"runtime_directive": "drain_for_review", "attempt_id": attempt["id"]}
-        if name == "task.subscribe":
-            task = self._task(c, p["task_id"])
-            if "revision" in p:
-                self._expected_revision(task, p)
-            self._role(actor, Role.WORKER, Role.OPERATOR)
-            if actor.role == Role.WORKER:
-                self._active(c, actor)
-                if p.get("worker_id", actor.worker_id) != actor.worker_id:
-                    raise HubError("FORBIDDEN", "Workers may subscribe only for themselves", 403)
-            worker_id = actor.worker_id if actor.role == Role.WORKER else p["worker_id"]
-            self._get(c, "workers", worker_id)
-            c.execute("INSERT INTO task_subscriptions VALUES(?,?,?,'explicit',?) "
-                      "ON CONFLICT(task_id,worker_id) DO UPDATE SET task_revision=excluded.task_revision,reason='explicit'",
-                      (task["id"], worker_id, task["revision"], self.clock()))
-            return self._task(c, task["id"])
         return None
 
     def _new_worker(self, c, *, kind="ordinary", backend=None, number=None):

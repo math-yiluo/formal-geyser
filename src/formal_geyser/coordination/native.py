@@ -17,6 +17,7 @@ from time import monotonic
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from . import pools
 from .artifact_files import BASE_FILE, ArtifactFiles
 from .content import (
     ContentError,
@@ -39,6 +40,9 @@ from .wiki import KNOWLEDGE_README, ensure_guides
 MATHEMATICAL_KINDS = frozenset({"lean.definition", "lean.statement", "lean.proof"})
 RELOCATION_RETRY_SECONDS = 60.0
 REFRESH_ENTRIES_SHOWN = 20
+# The operator's standing rulings, a file the operator keeps in the project's correspondence:
+# answers that hold for every worker, read before a question is asked (paths.operator_rulings).
+OPERATOR_RULINGS = "operator-rulings.md"
 logger = logging.getLogger(__name__)
 # The private record whose file a command wrote before its transaction (prepare_private_record):
 # its ID, file and bytes, and whether the transaction took it.
@@ -52,9 +56,7 @@ def _record_file_bytes(data: Any) -> bytes:
 
 def refresh_view(report: dict, report_path: Path) -> dict:
     """The refresh report as a turn input carries it: a long list keeps its first
-    REFRESH_ENTRIES_SHOWN entries and states its length; the report file holds it whole.
-    In the Linux pilot 6,270 Library files a crash had left empty put 3 MB of conflicts in
-    each of one worker's inputs, past Claude's 1M-token limit, on every turn."""
+    REFRESH_ENTRIES_SHOWN entries and states its length; the report file holds it whole."""
     view = {**report, "report_path": str(report_path)}
     for key in ("conflicts", "resolved_paths"):
         entries = report.get(key) or []
@@ -114,7 +116,7 @@ class NativeWorkflow:
             # Writing the revision's files (four fsyncs, under the content lock) must not hold
             # the coordination transaction. A command records them; Hub.execute writes them
             # after commit (reconcile_task_trees). Until then reads use the ledger's
-            # hash-bound contract, as for historical tasks without files.
+            # hash-bound contract, as for tasks without files.
             c.execute("INSERT OR IGNORE INTO task_tree_intents VALUES(?,?,?)", (task_id, revision, self.clock()))
             self._task_trees_pending = True
             return None
@@ -139,11 +141,9 @@ class NativeWorkflow:
         """Write the task files that committed transactions recorded, and have their archives moved.
 
         The archives are moved by the Hub's own background task (`_move_archives`), never in the
-        command that recorded them; reads follow a move's journal or the old folder meanwhile. In
-        the Linux pilot every command waited for the whole queue of moves once one recorded a move
-        during a pass: from 05:07 to 05:17 on 2026-10-23 nothing else was done, and the pass ran
-        for 56 minutes inside the Integrator's settling of its turn. Admission and the driver's
-        recovery leave starting it to the next command (`archive_moves=False`).
+        command that recorded them; reads follow a move's journal or the old folder meanwhile.
+        Admission and the driver's recovery leave starting it to the next command
+        (`archive_moves=False`).
         """
         if self._task_trees_due():
             try:
@@ -348,10 +348,8 @@ class NativeWorkflow:
 
     async def prepare_private_record(self, command, actor) -> dict | None:
         """Write the file of a worker's private record (record.private) before its transaction, off
-        the coordination thread: the transaction then only finds it. In the Linux pilot the fsync
-        of this small file, made inside the transaction while the disk wrote back other work,
-        held the coordination thread for up to 113 s. None when the command is not one, or its
-        data cannot be written (the transaction then reports why)."""
+        the coordination thread: the transaction then only finds it. None when the command is not
+        one, or its data cannot be written (the transaction then reports why)."""
         if command.name != "record.private" or actor.role != Role.WORKER or not actor.worker_id:
             return None
         data = command.payload.get("data")
@@ -594,7 +592,7 @@ class NativeWorkflow:
                 # checked against the manifest when it is read and when the archive moves.
                 # Re-reading the whole archive on every record read protects nothing more.
             else:
-                identity = None  # Historical layouts without a manifest are checked on every read.
+                identity = None  # Archive layouts without a manifest are checked on every read.
             bundle = value.get("bundle")
             if isinstance(bundle, dict) and not verified_metadata:
                 for field in ("lean", "markdown"):
@@ -886,7 +884,7 @@ class NativeWorkflow:
             head = await self.db.call(lambda c: self._require_recorded_repository_head(c, repository))
         except (FileNotFoundError, ValueError) as error:
             raise HubError("LIBRARY_NOT_INITIALIZED", "Initialize the managed Library before starting workers") from error
-        view = await asyncio.to_thread(self.content.public_view, repository, self.blobs, head)
+        view = await pools.run(pools.LIBRARY, self.content.public_view, repository, self.blobs, head)
 
         def current():
             target = self.content.library_root / "current.json"
@@ -907,9 +905,10 @@ class NativeWorkflow:
         if await self.db.call(navigation):
             # The view check and file replacement run off the coordination thread; the
             # replacement requires the pointer still to name the commit read above.
-            await collected_thread_call(lambda: self.content.publish_current_view(view, expected_commit=old_commit))
+            await pools.collected(pools.LIBRARY,
+                                  lambda: self.content.publish_current_view(view, expected_commit=old_commit))
             try:
-                removed = await collected_thread_call(self.content.prune_public_views)
+                removed = await pools.collected(pools.MAINTENANCE, self.content.prune_public_views)
                 if removed:
                     logger.info("Removed %d superseded Library views", len(removed))
             except (OSError, ValueError) as error:  # ContentError is a ValueError; the next publication retries.
@@ -966,6 +965,9 @@ class NativeWorkflow:
                 "correspondence": str(self.root / "correspondence"),
                 "workspace": str(self.workspace(worker_id)), "private_notes": str(notes),
             }
+            rulings = self.root / "correspondence" / OPERATOR_RULINGS
+            if _normal_path(rulings).is_file():
+                native["directories"]["operator_rulings"] = str(rulings)
             native["read_only_resources"] = dict(self.config.environment.get("resource_roots", {}))
             native["read_only_resources"].update(resource_roots(prepared))
             native["read_only_resources"].update(native_resource_paths(self))
@@ -1009,11 +1011,9 @@ class NativeWorkflow:
             (record["id"], record["id"])).fetchone() is not None
 
     async def _native_view(self, read):
-        """A read that also opens native files, on a read connection: its files are read and
-        checked there, never on the coordination thread (in the Linux pilot a worker's fetch of a
-        record took the coordination thread 2 s on average while the disk was busy). A record the
-        background archive mover moved between this snapshot and its file read is found by a
-        second read, on a newer snapshot."""
+        """A read that also opens native files, on a read connection: its files are read and checked
+        there, never on the coordination thread. A record the background archive mover moved between
+        this snapshot and its file read is found by a second read, on a newer snapshot."""
         try:
             return await self.db.read(read)
         except (OSError, ContentError):

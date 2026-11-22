@@ -42,8 +42,10 @@ def integrator_operations():
         ),
         _function(
             "taskhub_batch_defer",
-            "Isolate a problematic contribution with a reason; rebuild and revalidate the remaining batch before publication. This is not mathematical rejection or withdrawal.",
-            {"candidate_id": text, "reason": text},
+            "Isolate a problematic contribution with a reason; rebuild and revalidate the remaining batch before publication. This is not mathematical rejection or withdrawal. Say when it can return by itself: retry_after_fault for a sound contribution whose batch a fault of the service or the machine stopped, retry_after for the accepted contributions it needs in the Library first.",
+            {"candidate_id": text, "reason": text,
+             "retry_after_fault": {"type": "boolean", "description": "The contribution is sound; a fault of the service or the machine stopped its batch. It is queued again once a batch of mathematics has been published, or after six hours."},
+             "retry_after": {"type": "array", "items": text, "maxItems": 50, "description": "Candidate IDs of accepted contributions this one needs in the Library first. It is queued again once all of them are published."}},
             ["candidate_id", "reason"],
         ),
         _function(

@@ -156,8 +156,6 @@ async def test_internal_diagnostic_receipt_references_its_owned_file_and_replays
 
 
 async def test_a_workers_fetch_and_inspect_read_files_on_a_read_connection(private_files, monkeypatch):
-    # In the Linux pilot a worker's fetch held the coordination thread 2 s on average while the
-    # disk was busy; workers fetched some 230 records an hour.
     import threading
 
     from formal_geyser.coordination import native
@@ -194,8 +192,6 @@ async def test_a_workers_fetch_and_inspect_read_files_on_a_read_connection(priva
 
 
 async def test_a_private_records_file_is_written_before_its_transaction(private_files, monkeypatch):
-    # In the Linux pilot the fsync of this small file inside the transaction held the coordination
-    # thread for up to 113 s while the disk wrote back other work.
     import os
     import threading
 

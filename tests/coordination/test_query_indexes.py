@@ -32,8 +32,8 @@ def test_a_requirement_finds_the_correction_of_an_artifact_by_an_index():
 
 
 async def test_automatic_recovery_searches_indexes_for_admission_failures_and_attempts(tmp_path):
-    # Recovery runs several times a minute: scanning every event (234,000 in the Linux pilot)
-    # took 3 s a pass, and every attempt (23,000) 12.5 ms for each worker it looked at.
+    # Recovery runs several times a minute: it searches indexes rather than scanning every event,
+    # or every attempt for each worker it looks at.
     initialize(tmp_path, ProjectConfig())
     hub = Hub(tmp_path)
     try:
@@ -55,23 +55,22 @@ async def test_automatic_recovery_searches_indexes_for_admission_failures_and_at
 
 
 async def test_requirements_on_a_task_search_that_tasks_artifacts(tmp_path):
-    # Waiting work checks them on every wake-up: scanning all evidence took 5 ms a requirement
-    # in the Linux pilot, for 634 of them.
+    # Admission and completion check them.
     initialize(tmp_path, ProjectConfig())
     hub = Hub(tmp_path)
     try:
-        requirement = {"key": "result", "task_id": "t", "task_revision": 1, "policy": "general.manual@1"}
+        requirement = {"key": "result", "task_id": "t", "task_revision": 1}
         statements: list[str] = []
 
         def check(c):
             c.set_trace_callback(statements.append)
             try:
-                return hub._requirement(c, requirement), hub._possible_requirements(c, [requirement])
+                return hub._requirement(c, requirement)
             finally:
                 c.set_trace_callback(None)
-        assert await hub.db.call(check) == (False, set())
+        assert not await hub.db.call(check)
         queries = [sql for sql in statements if "JOIN evidence" in sql]
-        assert len(queries) == 2
+        assert len(queries) == 1
         for query in queries:
             found = await hub.db.call(lambda c, query=query: plan(c, query))
             assert "artifact_task_idx" in found
@@ -82,8 +81,7 @@ async def test_requirements_on_a_task_search_that_tasks_artifacts(tmp_path):
 
 async def test_admission_searches_indexes_for_decisions_and_idle_workers(tmp_path):
     # Each admission pass with a free session finds every task's latest decision and every idle
-    # worker's open continuations and deliveries: in the Linux pilot, reading every decision
-    # (1,733) for each one and every hold (16,351) for each idle worker took 3-4 s a pass.
+    # worker's open continuations and deliveries.
     initialize(tmp_path, ProjectConfig())
     hub = Hub(tmp_path)
     try:
@@ -106,8 +104,8 @@ async def test_admission_searches_indexes_for_decisions_and_idle_workers(tmp_pat
 
 
 async def test_the_drivers_validation_poll_searches_only_open_validations(tmp_path):
-    # The run driver asks every couple of seconds; scanning every receipt (19,229 in the Linux
-    # pilot) took the coordination thread 0.16-0.37 s a call.
+    # The run driver asks every couple of seconds: it searches the open validations rather than
+    # scanning every receipt on the coordination thread.
     initialize(tmp_path, ProjectConfig())
     hub = Hub(tmp_path)
     try:

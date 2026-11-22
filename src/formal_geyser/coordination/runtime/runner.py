@@ -18,9 +18,12 @@ from weakref import WeakValueDictionary
 
 from ...bootstrap_runtime import NOT_READY
 from ...bootstrap_runtime import resource_roots as prepared_resource_roots
+from .. import instruments, pools
+from .. import rotation as rotation_policy
 from ..commands import CommandTable
 from ..errors import HubError, ValidationContinues
 from ..json_io import read_json
+from ..lifecycle import USAGE_BATCH
 from ..material_files import MaterialFiles
 from ..models import Actor, Command, Role, ValidationReport, file_name_fields
 from ..plugins import load_plugin
@@ -78,7 +81,7 @@ USAGE_FLUSH_SECONDS = 300.0
 NATIVE_COMMAND_OPERATIONS = frozenset({
     "batch_publish", "batch_finish_empty", "batch_defer", "batch_retry",
     "publish", "checkpoint", "stage", "contribute", "complete", "talk_send",
-    "propose_revision", "subscribe",
+    "propose_revision",
     "resume_work", "leave_task", "withdraw", "invitation_update", "invitation_withdraw",
     "completion_feedback", "completion_finalize", "message_send", "literature_register",
     "request_resolve", "pause", "request", "review", "wiki_submit", "draft_update", "dag_update",
@@ -182,7 +185,6 @@ HUB_COMMANDS = {
     "taskhub_complete": "task.complete.declare",
     "taskhub_talk_send": "talk.send",
     "taskhub_propose_revision": "task.revise",
-    "taskhub_subscribe": "task.subscribe",
     "taskhub_resume_work": "worker.resume_work",
     "taskhub_leave_task": "task.leave",
     "taskhub_invite_back": "task.invite_back",
@@ -245,6 +247,9 @@ class WorkerRunner(DecisionHelpers):
         self._executing: set[str] = set()
         self._helpers: set[str] = set()
         self._steering_attempts: set[str] = set()
+        # Each worker's conversation and the context of the first request seen of it: where a
+        # context rotation counts its growth from while usage is not recorded as it comes.
+        self._conversation_starts: dict[str, tuple[str, int]] = {}
         self._delivery_locks: dict[str, asyncio.Lock] = {}
         self.controls = ControlMonitor(hub, CONTROL_WATCH_SECONDS)
         self._native_call_locks: WeakValueDictionary[tuple[str, str, str], asyncio.Lock] = WeakValueDictionary()
@@ -288,6 +293,8 @@ class WorkerRunner(DecisionHelpers):
             self.domain_names.add(name)
             operations.append(tool)
         self.actions = ActionCatalog(operations)
+        # The names tool call durations are counted under (instruments.ToolCalls).
+        self.operation_names = frozenset(tool["name"].removeprefix("taskhub_") for tool in operations)
         if self.domain_names and not callable(getattr(self.plugin, "handle_worker_tool", None)):
             raise ValueError("Domain worker tools require handle_worker_tool")
         instructions = getattr(self.plugin, "worker_instructions", lambda: "")()
@@ -337,6 +344,10 @@ class WorkerRunner(DecisionHelpers):
                 claude = claude.model_copy(update={"home": claude_profile["home"]})
             harness = ClaudeHarness(claude, prepared_environment=prepared, protected=protected)
             harness.claude_profile = claude_profile["name"] if claude_profile is not None else None
+            # An API key profile's activation has Claude Code read the key from its file; an OpenAI
+            # profile's runs on OpenAI through a gateway that reads it.
+            harness.claude_api_key = claude_profile.get("api_key") if claude_profile is not None else None
+            harness.claude_provider = claude_profile.get("provider") if claude_profile is not None else None
             return harness
         if self._native_harness:
             async with self._access_lock:
@@ -485,6 +496,25 @@ class WorkerRunner(DecisionHelpers):
         return "\n\n".join((self.instructions + self._backend_notes[backend], standing,
                             self.actions.cheat_sheet(capability), anchor))
 
+    async def _await_rotation_validation(self, worker_id: str, attempt: dict[str, Any]) -> None:
+        """Before the activation opens its conversation: while a rotation its previous turn prepared
+        is held back only by a validation of the old conversation that is under way
+        (Rotation.rotation_waits_for_validation), wait for it, so that the turn starts in the new
+        conversation. A pause or stop ends the wait; past ROTATION_VALIDATION_WAIT_SECONDS the turn
+        continues the old conversation, and the rotation stays ready."""
+        waits = getattr(self.hub, "rotation_waits_for_validation", None)
+        if not callable(waits) or not await waits(worker_id, attempt):
+            return
+        began = time.monotonic()
+        while time.monotonic() - began < rotation_policy.ROTATION_VALIDATION_WAIT_SECONDS:
+            await asyncio.sleep(rotation_policy.ROTATION_VALIDATION_POLL_SECONDS)
+            if not await waits(worker_id, attempt):
+                logger.info("Rotation of %s went ahead after its validation ended (%.0f s)",
+                            worker_id, time.monotonic() - began)
+                return
+        logger.warning("Rotation of %s still waits for a validation after %.0f s: this turn continues "
+                       "the old conversation", worker_id, time.monotonic() - began)
+
     async def _rotate_if_due(self, worker: dict[str, Any], attempt: dict[str, Any],
                              instructions_sha256: str | None = None) -> dict[str, Any] | None:
         """Replace the conversation before this activation if a rotation is due.
@@ -541,16 +571,18 @@ class WorkerRunner(DecisionHelpers):
 
     async def _request_rotation(self, worker_id: str, thread_id: str, attempt: dict[str, Any],
                                 context: int) -> str | None:
-        """Ask the agent to prepare its handoff once its context passes the aggressive limit."""
+        """Ask the agent to prepare its handoff once its context passes its backend's size."""
         task_id = attempt.get("task_id")
         if attempt.get("execution_mode") == "message_only" or not task_id:
             return None
         sha = await asyncio.to_thread(handoff_sha256, self.hub.workspace(worker_id), task_id)
-        requested = await self.hub.request_rotation(worker_id, thread_id, context, sha)
+        seen = self._conversation_starts.get(worker_id)
+        requested = await self.hub.request_rotation(
+            worker_id, thread_id, context, sha, start_tokens=seen[1] if seen and seen[0] == thread_id else None)
         if requested is None:
             return None
-        limit = (await self.hub.rotation_settings())["context_tokens"]
-        return ROTATION_REMINDER.format(limit=limit, path=handoff_path(task_id), journal=JOURNAL_PATH)
+        return ROTATION_REMINDER.format(limit=requested["context_limit"], path=handoff_path(task_id),
+                                        journal=JOURNAL_PATH)
 
     async def _candidate_files(self, candidate_id: str | None) -> str | None:
         """Where a candidate's frozen files are, for the report a later question starts from."""
@@ -740,7 +772,7 @@ class WorkerRunner(DecisionHelpers):
                 raise HubError("NOT_FOUND", "The requested file is missing; refresh its parent listing.", 404) from exc
 
     async def _tool_result(self, attempt, thread_id, name, args, call_id):
-        # Only the packet size: each tool call working out the run's controls cost a read each.
+        # Only the packet size: working out the run's controls would cost each tool call a read.
         packet_bytes = (await self.hub.run_limits(attempt["run_id"]))["packet_bytes"]
         native_call = await self.hub.begin_native_call(
             self._worker_actor(attempt), thread_id, call_id, {"name": name, "arguments": args},
@@ -809,6 +841,15 @@ class WorkerRunner(DecisionHelpers):
         if isinstance(value, ToolResult):
             return ToolResult(projected, after_send=value.after_send)
         return projected
+
+    def _measured_operation(self, name: str, args: object) -> str:
+        """The name a native call's duration is counted under: the operation taskhub_call names
+        if the catalog has it, `taskhub_actions` for a discovery call, `(unknown)` otherwise.
+        Never a name an agent made up, so the names stay as few as the catalog's."""
+        if name == "taskhub_actions":
+            return name
+        operation = args.get("operation") if name == "taskhub_call" and isinstance(args, dict) else None
+        return operation if isinstance(operation, str) and operation in self.operation_names else "(unknown)"
 
     @staticmethod
     def _action_arguments(arguments):
@@ -1073,8 +1114,8 @@ class WorkerRunner(DecisionHelpers):
             args.get("query", ""), limit=args.get("limit", 10), actor=call.actor)}
 
     async def _not_found(self, error: HubError, kind: str, value: str) -> HubError:
-        """A missing task or artifact ID's error, naming the ID meant when that is clear. Workers
-        wrote 8-character prefixes, or invented the rest of an ID, in about a hundred calls a day."""
+        """A missing task or artifact ID's error, naming the ID meant when that is clear. A worker
+        may write an ID's 8-character prefix, or invent the rest of an ID."""
         matches = await self.hub.ids_with_prefix(value)
         own, other = (matches["tasks"], matches["artifacts"]) if kind == "task" else (matches["artifacts"], matches["tasks"])
         if value in own:
@@ -1166,7 +1207,8 @@ class WorkerRunner(DecisionHelpers):
             references = {field: value[field] for field in ("objective", "context") if field in value}
         else:
             # A contract's objective and context may also be adjacent Markdown files, named in place
-            # of their text (submission guide). Taken as text, such a name made a task with no target.
+            # of their text (submission guide). Taken as text, such a name would make a task with no
+            # target.
             contract = dict(value)
             references = {field: contract[field] for field in file_name_fields(contract)}
         for field, reference in references.items():
@@ -1181,7 +1223,7 @@ class WorkerRunner(DecisionHelpers):
                 raise HubError("INVALID_INPUT", "Task body exceeds its file size limit")
             contract[field] = await asyncio.to_thread(referenced.read_text, encoding="utf-8")
         # A task file without a domain is in the project's: the contract model's own default is
-        # general, which failed 81 Lean publications in a day. A wrong explicit domain still fails.
+        # general, which would fail Lean publications. A wrong explicit domain still fails.
         contract.setdefault("domain", self.hub.config.domain)
         return {**{key: value for key, value in arguments.items() if key != "contract_path"},
                 "contract": contract}
@@ -1720,8 +1762,7 @@ class WorkerRunner(DecisionHelpers):
                                     "task_id": selected.get("task_id")})
                                 if time.monotonic() >= pass_ends:
                                     # Recovery, validation retries and decision helpers run between
-                                    # passes. On a busy run one pass admitted from 21:10 for over 40
-                                    # minutes, and none of them ran (Linux pilot).
+                                    # passes, so a pass ends at its time limit even with work left.
                                     more = True
                                     break
                         for intent in [*(await self.hub.due_recruitment_intents(run_id)),
@@ -1879,7 +1920,12 @@ class Activation:
         self.keeps_inputs = False
         # Native usage samples, recorded in their order by one writer (`_write_usage`).
         self.usage_queue: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.usage_epoch: int | None = None  # The bound conversation's (worker.bind_session).
         self.usage_writer: asyncio.Task | None = None
+        # Samples kept for the end of the turn (usage recording `turn`), and whether it has come.
+        self.usage_kept: list[dict[str, Any]] = []
+        self.usage_due = False
+        self.usage_in_flight = 0  # The samples of the usage.record that is being sent.
 
     async def run(self) -> dict[str, Any]:
         try:
@@ -1967,6 +2013,10 @@ class Activation:
         if usage_setter is not None and callable(observed) and profile is not None:
             # What Claude Code reports of the profile's usage windows, shown in the Claude tab.
             usage_setter(lambda info, name=profile["name"]: observed(name, info))
+        cost_setter, spent = getattr(harness, "set_cost_handler", None), getattr(self.hub, "claude_spend_observed", None)
+        if cost_setter is not None and callable(spent) and profile is not None and profile.get("api_key"):
+            # The dollars an API key profile spent, shown in the Claude tab.
+            cost_setter(lambda info, name=profile["name"]: spent(name, info))
         return harness
 
     async def _prepare(self) -> dict[str, Any] | None:
@@ -1990,6 +2040,9 @@ class Activation:
                            "Run control changed while recovering original validation before native dispatch")})
             self.finalized = True
             return {"worker_id": worker_id, **transition}
+        # A rotation the previous turn prepared, held back only by its own validation, waits for
+        # it before any conversation opens (WorkerRunner._await_rotation_validation).
+        await preflight(runner._await_rotation_validation(worker_id, attempt))
         # A conversation keeps the backend, model and effort it began with; Codex threads
         # never move to Claude. A new one starts with the current choices.
         settings = await preflight(self._session_settings())
@@ -2030,7 +2083,9 @@ class Activation:
             settings = fresh
         settings_reader = getattr(hub, "rotation_settings", None)
         rotation_settings = await preflight(settings_reader()) if callable(settings_reader) else None
-        self.context_limit = (rotation_settings["context_tokens"] if rotation_settings
+        await preflight(runner._read_usage_recording())
+        # An aggressive worker's limit is its backend's size, as chosen when this activation began.
+        self.context_limit = (rotation_settings["context_by_backend"][backend]["tokens"] if rotation_settings
                               and worker.get("effective_rotation_mode") == "aggressive" else None)
         catalog = await preflight(runner._ensure_catalog(worker, harness=harness))
         # The guides' copies in the workspace, where the on-demand ones are read.
@@ -2051,16 +2106,19 @@ class Activation:
         ))
         await preflight(hub.note_owned_process(
             "worker", attempt["id"], getattr(harness, "ownership_receipt", None)), cancellable=False)
-        await preflight(runner._command("worker.bind_session", {
+        bound = await preflight(runner._command("worker.bind_session", {
             "worker_id": worker_id, "thread_id": session.thread_id,
             "model": session.model, "config_hash": session.config_hash,
-            # Historical key names; the values are this worker's own backend home and profile.
+            # Codex-named keys on every backend; the values are this worker's own backend home and
+            # profile.
             "codex_home": hub.config.backend_config(backend).home,
             "codex_profile": hub.config.runtime_profile(backend),
             "settings": {"model": settings["model"], "effort": settings["effort"]},
             "instructions_sha256": self.instructions_sha256,
             **catalog,
         }))
+        if isinstance(bound, dict) and type(bound.get("usage_epoch")) is int:
+            self.usage_epoch = bound["usage_epoch"]
         runner.transcripts.record_instructions(worker_id, session.thread_id, {
             "instructions": activation_instructions, "codex_profile": hub.config.runtime_profile(backend),
             **runner._catalog_transcript(catalog, thread_id=worker.get("thread_id"))})
@@ -2255,8 +2313,7 @@ class Activation:
             # A tool command may commit before cancellation prevents its reply.
             # Finalize that durable transition instead of discarding it.
 
-            snapshot = await asyncio.to_thread(
-                hub.blobs.snapshot, hub.workspace(worker_id))
+            snapshot = await pools.run(pools.WORKSPACES, hub.blobs.snapshot, hub.workspace(worker_id))
             await self._judge_rotation()
             transition = await runner._command("runtime.quiescent", {
                 "worker_id": worker_id, "snapshot": snapshot,
@@ -2273,8 +2330,7 @@ class Activation:
                     "error": outcome.error, **transition}
         if (outcome.terminal_observed and outcome.status == "interrupted"
                 and stop_reason in {"operator_pause", "operator_stop", "task0_complete", "project_shutdown"}):
-            snapshot = await asyncio.to_thread(
-                hub.blobs.snapshot, hub.workspace(worker_id))
+            snapshot = await pools.run(pools.WORKSPACES, hub.blobs.snapshot, hub.workspace(worker_id))
             current_worker = await hub.worker(worker_id)
             transition = await runner._command("runtime.park_interrupted", {
                 "attempt_id": attempt["id"], "task_id": attempt["task_id"],
@@ -2308,11 +2364,10 @@ class Activation:
                                 and outcome.status in {"interrupted", "cancelled"} else None)}
 
     async def _judge_rotation(self) -> None:
-        """Judge this conversation's requested rotation before the command that frees the worker,
-        so its next activation finds the rotation ready. Judged after it, the next activation could
-        start first and run a turn on the conversation past its limit (Linux pilot, 2026-10-22,
-        while a settle waited ten minutes). A request not judged here stays requested; the next
-        settle of this conversation judges it."""
+        """Judge this conversation's requested rotation before the command that frees the worker, so
+        its next activation finds the rotation ready. Judged after it, the next activation could
+        start first and run a turn on the conversation past its limit. A request not judged here
+        stays requested; the next settle of this conversation judges it."""
         try:
             await self.runner._settle_rotation_request(self.worker_id, self.session.thread_id)
         except Exception as error:
@@ -2421,24 +2476,64 @@ class Activation:
         await self._activity("turn_started", {"turn_id": turn_id, "thread_id": session.thread_id})
 
     async def _usage(self, sample: dict[str, Any]) -> None:
-        """Queue a native usage sample for `_write_usage`, which records the samples in order.
-        The native notifications, among them the turn's terminal, are handled one at a time: in
-        the Linux pilot each sample waited 12-58 s there for the congested coordination
-        database, and terminals queued behind them were lost when the harness closed."""
+        """Queue a native usage sample for `_write_usage`, which records the samples in order. The
+        native notifications, among them the turn's terminal, are handled one at a time."""
         self.usage_queue.put_nowait(sample)
         if self.usage_writer is None or self.usage_writer.done():
             self.usage_writer = asyncio.create_task(self._write_usage(), name="worker-usage")
 
     async def _write_usage(self) -> None:
-        while not self.usage_queue.empty():
-            sample = self.usage_queue.get_nowait()
+        while not self.usage_queue.empty() or (self.usage_due and self.usage_kept):
+            # Every sample queued meanwhile goes in one usage.record, recorded in order.
+            samples: list[dict[str, Any]] = []
+            while not self.usage_queue.empty() and len(samples) < USAGE_BATCH:
+                samples.append(self.usage_queue.get_nowait())
             try:
-                await self._record_usage(sample)
+                await self._take_usage(samples)
             finally:
-                self.usage_queue.task_done()
+                for _ in samples:
+                    self.usage_queue.task_done()
+
+    async def _take_usage(self, samples: list[dict[str, Any]]) -> None:
+        """Record the samples just taken from the queue, keep them for the end of the turn or
+        drop them, as the project records usage now (usage_recording). In every mode the context
+        they show is checked as they come."""
+        mode = self.runner.usage_recording
+        self._note_conversation_start(samples)
+        if mode == "live" and not self.usage_kept:
+            if await self._record_usage(samples):
+                await self._check_context(samples)
+            return
+        if mode == "off":
+            self.usage_kept.clear()
+        else:
+            self.usage_kept.extend(samples)
+            # A turn's samples go together when it ends, and before that once a full
+            # usage.record of them is kept.
+            if mode == "live" or self.usage_due or len(self.usage_kept) >= USAGE_BATCH:
+                batch = self.usage_kept[:USAGE_BATCH]
+                del self.usage_kept[:USAGE_BATCH]
+                await self._record_usage(batch)
+        if samples:
+            await self._check_context(samples)
+
+    def _note_conversation_start(self, samples: list[dict[str, Any]]) -> None:
+        starts, thread_id = self.runner._conversation_starts, self.session.thread_id
+        seen = starts.get(self.worker_id)
+        if seen is not None and seen[0] == thread_id:
+            return
+        for sample in samples:
+            last = sample.get("lastTokenUsage") if isinstance(sample, dict) else None
+            if isinstance(last, dict) and type(last.get("inputTokens")) is int:
+                starts[self.worker_id] = (thread_id, last["inputTokens"])
+                return
 
     async def _flush_usage(self, timeout: float = USAGE_FLUSH_SECONDS) -> None:
-        """Record every queued sample: `turn.finish` takes the turn's total from them."""
+        """Record every queued sample and those kept for the end of the turn: `turn.finish`
+        takes the turn's total from them."""
+        self.usage_due = True
+        if self.usage_kept and (self.usage_writer is None or self.usage_writer.done()):
+            self.usage_writer = asyncio.create_task(self._write_usage(), name="worker-usage")
         writer = self.usage_writer
         if writer is None or writer.done():
             return
@@ -2447,35 +2542,54 @@ class Activation:
         except TimeoutError:
             writer.cancel()
             await asyncio.gather(writer, return_exceptions=True)
+            # What was being recorded, and what still waited to be unless recording is off now.
+            pending = self.usage_in_flight
+            if self.runner.usage_recording != "off":
+                pending += self.usage_queue.qsize() + len(self.usage_kept)
+            if not pending:
+                return  # Nothing was to be recorded.
             # Raw native session history retains the cumulative samples.
-            await self._diagnostic({"code": "UsageRecordingDeferred", "pending": self.usage_queue.qsize(),
+            await self._diagnostic({"code": "UsageRecordingDeferred", "pending": pending,
                                     "message": f"Usage samples were not recorded within {timeout:g} s"})
             try:
                 await self.hub.note_worker_accounting(self.worker_id, "Native usage samples could not be recorded")
             except Exception:
                 logger.warning("Accounting warning persistence is also unavailable for %s", self.worker_id)
 
-    async def _record_usage(self, sample: dict[str, Any]) -> None:
+    async def _record_usage(self, samples: list[dict[str, Any]]) -> bool:
+        """Whether the samples were recorded."""
         runner, worker_id = self.runner, self.worker_id
+        payload: dict[str, Any] = {"worker_id": worker_id, "samples": samples}
+        if self.usage_epoch is not None:
+            # A sample that lands after its conversation was replaced is refused (STALE_USAGE).
+            payload["epoch"] = self.usage_epoch
+        self.usage_in_flight = len(samples)  # Kept if the wait for it is given up (_flush_usage).
         try:
-            recorded = await runner._command("usage.record", {
-                "worker_id": worker_id, "sample": sample,
-            })
+            recorded = await runner._command("usage.record", payload)
+            self.usage_in_flight = 0
         except Exception as error:
+            self.usage_in_flight = 0
             # Raw native session history retains cumulative samples.
             # Observation trouble cannot interrupt the model's work.
             await self._diagnostic({"code": "UsageRecordingDeferred", "message": str(error)[:2000],
-                                    "sample": sample})
+                                    "sample": samples[-1], "samples": len(samples)})
             try:
                 await self.hub.note_worker_accounting(worker_id, "A native usage sample could not be recorded")
             except Exception:
                 logger.warning("Accounting warning persistence is also unavailable for %s", worker_id)
-            return
-        await self._activity("usage", {"total_tokens": sample.get("totalTokens")})
+            return False
+        await self._activity("usage", {"total_tokens": samples[-1].get("totalTokens")})
         if recorded.get("uncertain"):
             logger.warning("Usage remains uncertain for %s; native work continues", worker_id)
-        last = sample.get("lastTokenUsage")
-        context = last.get("inputTokens") if isinstance(last, dict) else None
+        return True
+
+    async def _check_context(self, samples: list[dict[str, Any]]) -> None:
+        """Ask for a rotation once a request's context passes the conversation's limit."""
+        runner, worker_id = self.runner, self.worker_id
+        # The largest request of the drain, as each sample alone would have been checked.
+        contexts = [last.get("inputTokens") for sample in samples
+                    if isinstance(last := sample.get("lastTokenUsage"), dict)]
+        context = max((value for value in contexts if isinstance(value, int)), default=None)
         if self.context_limit is not None and isinstance(context, int) and context > self.context_limit:
             try:
                 notice = await runner._request_rotation(worker_id, self.session.thread_id, self.attempt, context)
@@ -2537,6 +2651,8 @@ class Activation:
     async def _tool(self, name: str, args: dict[str, Any], call_id: str) -> dict[str, Any]:
         runner = self.runner
         safe_name = name if name in {item["name"] for item in runner.tools} else "unknown"
+        # From here to the result the agent's backend gets: what TaskHub adds to the call.
+        started, operation = time.monotonic(), runner._measured_operation(name, args)
 
         async def observe(event, state, *, directive=None, **fields):
             observed = {"tool": safe_name}
@@ -2557,9 +2673,12 @@ class Activation:
             fields = ({"status": "cancelled"} if isinstance(exc, asyncio.CancelledError)
                       else {"status": "error", "error_type": type(exc).__name__})
             await observe("tool_finished", fields["status"], error_type=type(exc).__name__)
+            if not isinstance(exc, asyncio.CancelledError):  # A cancelled call was not served.
+                instruments.tool_call(operation, time.monotonic() - started)
             raise
         await observe("tool_finished", "error" if "error" in result else "completed",
                       directive=result.get("runtime_directive"), result=runner._action_result(result))
+        instruments.tool_call(operation, time.monotonic() - started)
         return result
 
     # -- Cleanup ------------------------------------------------------------------------------

@@ -15,6 +15,7 @@ import shutil
 import sqlite3
 import subprocess
 import sys
+import threading
 import time
 import uuid
 from pathlib import Path
@@ -37,7 +38,7 @@ from tests.lean_service_helpers import LocalClient
 
 # The audited Codex as scripts/setup-linux.sh installs it, if it is installed.
 CODEX = next((path for path in native_candidates(
-    Path(__file__).resolve().parents[1] / ".tools/codex-0.160.0/node_modules/@openai") if path.is_file()), None)
+    Path(__file__).resolve().parents[1] / ".tools/codex-0.167.2/node_modules/@openai") if path.is_file()), None)
 
 
 class Gated(FakeRunner):
@@ -193,6 +194,66 @@ def test_working_sources_skip_private_and_build_directories_and_refuse_links(tmp
         executor.working_sources(work, max_files=10, max_bytes=1000)
 
 
+def test_a_development_check_reads_only_its_modules_and_what_they_import(tmp_path):
+    from formal_geyser.registry import RegistryError
+
+    work = workspace(tmp_path, files={
+        "A.lean": "import Sub.B\nimport Library.Module\nimport Missing\nimport drafts.D\ndef a := 1\n",
+        "Sub/B.lean": "import C\nimport A\n", "C.lean": "def c := 1\n", "Unrelated.lean": "import Elsewhere\n",
+        ".private/Missing.lean": "-- private\n", "drafts/D.lean": "-- a shared draft\n", "lakefile.lean": "config"})
+    limits = {"max_files": 10, "max_bytes": 1000}
+    sources, outside = executor.closure_sources(work, None, ["A"], **limits)
+    assert list(sources) == ["A.lean", "C.lean", "Sub/B.lean"]
+    assert sources == {path: (work / path).read_bytes() for path in sources}
+    # What the project does not have is the libraries', or missing: Lean says which.
+    assert outside == {"Init", "Library.Module", "Missing", "drafts.D"}
+    # The whole directory read gives the same for a module that imports all of it.
+    whole = workspace(tmp_path, "whole", {"A.lean": "import B\nimport Library.X\n", "B.lean": "def b := 1\n"})
+    arguments = ("unused", None, str(whole), None, 10, 1000, ["A"])
+    assert executor.prepared_sources(*arguments, True)[:2] == executor.prepared_sources(*arguments)[:2]
+    # A draft's files take the place of the directory's.
+    draft = workspace(tmp_path, "draft", {"Sub/B.lean": "import E\n", "E.lean": "def e := 1\n"})
+    drafted, _ = executor.closure_sources(work, draft, ["A"], **limits)
+    assert list(drafted) == ["A.lean", "E.lean", "Sub/B.lean"] and drafted["Sub/B.lean"] == b"import E\n"
+    with pytest.raises(RegistryError, match="Missing source module: Nowhere"):
+        executor.closure_sources(work, None, ["Nowhere"], **limits)
+    with pytest.raises(RegistryError, match="Missing source module: lakefile"):
+        executor.closure_sources(work, None, ["lakefile"], **limits)  # Configuration, not source.
+    with pytest.raises(RegistryError, match="more Lean files"):
+        executor.closure_sources(work, None, ["A"], max_files=2, max_bytes=1000)
+    with pytest.raises(RegistryError, match="byte limit"):
+        executor.closure_sources(work, None, ["A"], max_files=10, max_bytes=80)
+    # No link is followed, at the file or on the way to it; a pipe is refused without waiting.
+    elsewhere = workspace(tmp_path, "elsewhere", {"G.lean": "outside"})
+    (work / "A.lean").write_text("import G\n", encoding="utf-8")
+    os.mkfifo(work / "G.lean")
+    with pytest.raises(RegistryError, match="byte limit"):
+        executor.closure_sources(work, None, ["A"], **limits)
+    (work / "G.lean").unlink()
+    os.symlink(elsewhere / "G.lean", work / "G.lean")
+    with pytest.raises(ValueError, match="Linked"):
+        executor.closure_sources(work, None, ["A"], **limits)
+    (work / "A.lean").write_text("import Linked.G\n", encoding="utf-8")
+    os.symlink(elsewhere, work / "Linked", target_is_directory=True)
+    with pytest.raises(RegistryError, match="Linked directories"):
+        executor.closure_sources(work, None, ["A"], **limits)
+    linked = tmp_path / "linked"
+    os.symlink(work, linked, target_is_directory=True)
+    with pytest.raises(RegistryError, match="does not exist or is a link"):
+        executor.closure_sources(linked, None, ["A"], **limits)
+
+
+def test_the_heartbeat_scan_reads_only_files_that_name_the_option(monkeypatch):
+    read = []
+    blank = executor._without_comments
+    monkeypatch.setattr(executor, "_without_comments", lambda text: read.append(text) or blank(text))
+    sources = {"A.lean": b"import B\nimport C\ntheorem a : True := trivial\n",
+               "B.lean": b"-- set_option maxHeartbeats 0\ndef b := 1\n", "C.lean": b"set_option maxHeartbeats 0\n"}
+    found = executor.unlimited_heartbeats(sources, ["A"])
+    assert [item["fileName"] for item in found] == ["C.lean"]
+    assert len(read) == 2  # A names no heartbeat option, so its text is not gone through.
+
+
 async def test_an_official_check_continues_when_its_caller_stops_waiting(proof_case):
     hub, _, artifact = proof_case
     runner = Gated()
@@ -238,7 +299,35 @@ async def test_a_check_the_service_lost_is_asked_again_not_rejected(proof_case):
         await service.close()
 
 
-async def test_an_official_check_whose_request_times_out_continues_in_the_service():
+async def test_a_development_check_asks_again_after_a_poll_times_out():
+    import httpx
+
+    class Slow:
+        def __init__(self, timeouts):
+            self.timeouts, self.polls, self.cancelled = timeouts, 0, []
+
+        async def submit(self, spec):
+            return {"id": "job-1", "state": "queued"}
+
+        async def wait(self, job_id, timeout):
+            self.polls += 1
+            if self.polls <= self.timeouts:
+                raise httpx.ReadTimeout("timed out")
+            return {"id": job_id, "state": "done", "outcome": "completed", "result": {"compilation": {"ok": True}}}
+
+        async def cancel(self, job_id):
+            self.cancelled.append(job_id)
+
+    # Two polls unanswered in time: the check keeps its place and its result arrives.
+    service = Slow(2)
+    result = await client.run(service, {"lane": "interactive", "label": "Check"})
+    assert result == {"compilation": {"ok": True}} and service.polls == 3 and service.cancelled == []
+    # It asks again for as long as the service keeps an unpolled check.
+    from formal_geyser.lean_service.service import CLIENT_SECONDS
+    assert client.UNANSWERED_SECONDS == CLIENT_SECONDS
+
+
+async def test_an_official_check_whose_request_times_out_continues_in_the_service(monkeypatch):
     import httpx
 
     from formal_geyser.coordination.errors import ValidationContinues
@@ -246,6 +335,7 @@ async def test_an_official_check_whose_request_times_out_continues_in_the_servic
     class Slow:
         def __init__(self, failing):
             self.failing = failing
+            self.cancelled = []
 
         async def submit(self, spec):
             if self.failing == "submit":
@@ -255,16 +345,33 @@ async def test_an_official_check_whose_request_times_out_continues_in_the_servic
         async def wait(self, job_id, timeout):
             raise httpx.ReadTimeout("timed out")
 
+        async def cancel(self, job_id):
+            self.cancelled.append(job_id)
+            if self.failing == "cancel":
+                raise httpx.ReadTimeout("timed out")
+
     official = {"lane": "official", "label": "Candidate c-1"}
     with pytest.raises(client.LeanServiceSlow) as slow:
         await client.run(Slow("submit"), official)
     assert isinstance(slow.value, ValidationContinues)
     assert slow.value.details == {"id": None, "state": "unknown", "lane": "official", "label": "Candidate c-1"}
+    service = Slow("wait")
     with pytest.raises(client.LeanServiceSlow) as slow:
-        await client.run(Slow("wait"), official)
+        await client.run(service, official)
     assert slow.value.details["id"] == "job-1" and slow.value.details["state"] == "queued"
-    with pytest.raises(httpx.ReadTimeout):  # A development check reports its timeout as before.
-        await client.run(Slow("wait"), {"lane": "interactive", "label": "Check"})
+    assert service.cancelled == []  # It goes on in the service.
+    # A development check whose service has not answered for UNANSWERED_SECONDS (here at once)
+    # reports its timeout, and is cancelled in the service without holding its caller: nobody
+    # waits for it any more, and a cancellation that fails is not the caller's error either.
+    monkeypatch.setattr(client, "UNANSWERED_SECONDS", 0.0)
+    for failing in ("wait", "cancel"):
+        service = Slow(failing)
+        with pytest.raises(httpx.ReadTimeout):
+            await client.run(service, {"lane": "interactive", "label": "Check"})
+        await asyncio.sleep(0)
+        assert service.cancelled == ["job-1"]
+        await asyncio.sleep(0)
+        assert not client._UNWAITED
 
 
 async def test_jobs_survive_a_service_restart(proof_case):
@@ -274,12 +381,49 @@ async def test_jobs_survive_a_service_restart(proof_case):
     service = await started(hub, runner)
     job = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
     await asyncio.wait_for(entered.wait(), 30)
+    held = service.jobs[job["id"]]
+    held.run_peak = 9 * GIB  # What its processes held when it was stopped.
+    ran = min(held.run_threads, held.sched.processes)
     await service.close()  # Stops the running check; it is queued for the next start.
     restarted = await started(hub)
     try:
         assert restarted.jobs[job["id"]].row["requeues"] == 1
+        # It starts over sized, for each process, at what one held, whatever jobs on its modules
+        # were sized at. Stopped with the service, it keeps its threads.
+        again = restarted.jobs[job["id"]].sched
+        assert ran >= 1 and again.held_each == 9 * GIB // ran and again.need(ran)[0] == 9 * GIB // ran * ran
+        # A process it takes beyond those it had counts at its ordinary size, not at what one held.
+        assert again.held_processes == ran
+        assert again.need(again.processes)[0] >= again.need(ran)[0]
+        assert again.narrowed == 0
         done = await restarted.wait(job["id"], 30)
         assert done["state"] == "done" and done["result"]["compilation"]["ok"]
+    finally:
+        await restarted.close()
+
+
+async def test_a_run_stopped_early_does_not_spread_an_earlier_runs_size_over_its_threads(proof_case):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    entered, _ = runner.hold(builds("Candidate"))
+    service = await started(hub, runner)
+    job = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+    await asyncio.wait_for(entered.wait(), 30)
+    held = service.jobs[job["id"]]
+    ran = min(held.run_threads, held.sched.processes)
+    assert ran == 2
+    # An earlier run had one process, which held 8 GiB; this one has two and is stopped with the
+    # service while it holds little.
+    held.sched.held_each, held.sched.held_processes = 8 * GIB, 1
+    held.run_peak = GIB
+    await service.close()
+    restarted = await started(hub)
+    try:
+        again = restarted.jobs[job["id"]].sched
+        assert (again.held_each, again.held_processes) == (8 * GIB, 1)
+        assert again.need(2)[0] == 8 * GIB + again.memory  # Not 16 GiB.
+        done = await restarted.wait(job["id"], 30)
+        assert done["state"] == "done"
     finally:
         await restarted.close()
 
@@ -294,6 +438,31 @@ async def test_an_integrator_job_takes_at_most_a_few_threads(proof_case, tmp_pat
         assert (sized.threads, sized.min_threads) == (6, 2)  # Of the 8 threads; it mostly restores the cache.
     finally:
         await service.close()
+    assert LeanServiceConfig().integrator_threads == 6
+    for configured, expected in ((3, (3, 2)), (16, (8, 2))):  # Never more than the service's threads.
+        wide = await started(hub, config=LeanServiceConfig(integrator_threads=configured))
+        try:
+            batch = executor.JobSpec.model_validate(spec(hub, lane="integrator", owner="integrator", directory=workspace(tmp_path),
+                                                         modules=[f"M{n}" for n in range(8)], replay=False))
+            sized = wide._sched("batch", batch, None, 0.0)
+            assert (sized.threads, sized.min_threads) == expected
+        finally:
+            await wide.close()
+
+
+async def test_the_large_size_and_a_lone_validations_threads_follow_the_settings(proof_case):
+    hub, _, _ = proof_case
+    assert (LeanServiceConfig().large_memory_gib, LeanServiceConfig().validation_idle_threads) == (None, None)
+    for config, large, idle in (
+            (LeanServiceConfig(service_memory_gib=120), 24 * GIB, 0),  # A fifth of what the service may hold.
+            (LeanServiceConfig(service_memory_gib=30), 6 * GIB, 0),  # A fifth of 30 GiB.
+            (LeanServiceConfig(service_memory_gib=120, large_memory_gib=10, validation_idle_threads=12), 10 * GIB, 12),
+            (LeanServiceConfig(service_memory_gib=120, large_memory_gib=0), 0, 0)):  # No job is large.
+        service = await started(hub, config=config)
+        try:
+            assert (service.policy.large_memory, service.policy.validation_idle_threads) == (large, idle)
+        finally:
+            await service.close()
 
 
 async def test_a_validation_takes_at_most_a_few_threads(proof_case):
@@ -493,6 +662,7 @@ async def test_suspended_work_holding_the_memory_is_stopped_and_queued_again_onc
         await asyncio.wait_for(entered.wait(), 30)
         job = service.jobs[submitted["id"]]
         await service._suspend(job, "memory_critical")
+        job.run_peak, ran = 7 * GIB, job.run_threads
         memory[0] = 2 * GIB  # Below the low watermark, with nothing running.
         job.sched.suspended_at -= 60  # Past its cooldown.
         for _ in range(100):
@@ -500,12 +670,52 @@ async def test_suspended_work_holding_the_memory_is_stopped_and_queued_again_onc
                 break
             await asyncio.sleep(0.1)
         assert (job.sched.state, job.sched.requeues, service.store.get(job.id)["state"]) == ("queued", 1, "queued")
+        # Started over, it is sized for each process at what one held and takes at most half the
+        # threads it had; its row keeps both.
+        row = service.store.get(job.id)
+        assert ran == 2 and job.sched.held_each == 7 * GIB // 2 == row["held_each"]
+        assert job.sched.held_processes == 2 == row["held_processes"]
+        assert job.sched.narrowed == 1 == row["thread_limit"]
         release.set()
         memory[0] = 64 * GIB
         result = await service.wait(job.id, 60)
         assert result["state"] == "done" and result["requeues"] == 1
+        assert job.run_threads == 1  # It ran again with one.
     finally:
         await service.close()
+
+
+async def test_a_job_stopped_for_want_of_memory_keeps_its_size_and_its_threads_over_a_restart(proof_case):
+    hub, _, artifact = proof_case
+    runner, memory = Gated(), [64 * GIB]
+    entered, _ = runner.hold(builds("Candidate"))
+    service = LeanService(hub.root, LeanServiceConfig(), runner=runner, threads=8,
+                          measure=lambda: (memory[0], 2 * memory[0]))
+    await service.start()
+    try:
+        submitted = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await asyncio.wait_for(entered.wait(), 30)
+        job = service.jobs[submitted["id"]]
+        await service._suspend(job, "memory_critical")
+        job.run_peak = 7 * GIB
+        memory[0] = 2 * GIB
+        job.sched.suspended_at -= 60
+        for _ in range(100):
+            if job.sched.requeues:
+                break
+            await asyncio.sleep(0.1)
+        assert job.sched.requeues == 1
+    finally:
+        await service.close()  # Queued, and nothing starts below the low watermark: it stays queued.
+    restarted = await started(hub)
+    try:
+        again = restarted.jobs[submitted["id"]]
+        assert (again.sched.held_each, again.sched.narrowed, again.row["requeues"]) == (7 * GIB // 2, 1, 1)
+        assert again.sched.held_processes == 2
+        done = await restarted.wait(again.id, 60)
+        assert done["state"] == "done" and again.run_threads == 1
+    finally:
+        await restarted.close()
 
 
 async def test_a_job_that_ends_while_it_is_measured_is_left_to_its_release():
@@ -524,8 +734,8 @@ async def test_a_job_that_ends_while_it_is_measured_is_left_to_its_release():
 
     def running(group_of):
         job = SimpleNamespace(sched=SimpleNamespace(state="running", observed_memory=0, observed_commit=0),
-                              borrowed=[], peak_committed=0, peak_observed=0, row={},
-                              cpu_samples=collections.deque())
+                              borrowed=[], peak_committed=0, peak_observed=0, peak_borrowed=0,
+                              peak_borrowed_commit=0, row={}, cpu_samples=collections.deque())
         job.group = group_of(job)
         return job
 
@@ -587,8 +797,8 @@ async def test_a_job_that_ends_before_or_while_the_plan_freezes_or_thaws_it_stay
 
 
 async def test_a_freeze_that_fails_is_undone_and_the_job_runs_on():
-    # A freeze that raised used to leave the job running with `runnable` cleared: its next process
-    # waited for a resume that the plan, seeing it running, never gave.
+    # A freeze that raises must not leave the job running with `runnable` cleared: its next process
+    # would wait for a resume that the plan, seeing it running, never gives.
     class Group:
         def __init__(self, fail=()):
             self.fail, self.calls, self.frozen = set(fail), [], False
@@ -747,10 +957,10 @@ async def test_a_finished_job_whose_cgroup_cannot_be_removed_keeps_its_result_an
         await service.close()
 
 
-# On 2026-11-05 the Linux pilot's disk was full for some minutes. Starts failed at the job's scratch
-# directory, runs failed, and the service's records could not always be written; seven jobs stayed
-# running with no run, holding their threads, and once space returned no job started until the
-# service was restarted. The next tests fill the disk at each of those places and empty it again.
+# A full disk fails a job's start at its scratch directory, fails its run, and may keep the
+# service's records from being written. No job may stay running with no run or hold its threads,
+# and jobs start again once space returns. The next tests fill the disk at each of those places and
+# empty it again.
 
 
 def no_space(path="") -> OSError:
@@ -883,8 +1093,7 @@ async def test_a_job_whose_records_cannot_be_written_runs_and_its_records_follow
 
 async def test_a_run_that_fails_for_want_of_disk_space_ends_holding_nothing_and_its_end_is_written_later(
         proof_case, monkeypatch):
-    # As in the pilot: a running check's processes fail when the disk fills, and its end cannot be
-    # written either.
+    # A running check's processes fail when the disk fills, and its end cannot be written either.
     hub, _, artifact = proof_case
     live, group = counted_groups()
     monkeypatch.setattr(service_module, "JobGroup", group)
@@ -1031,6 +1240,28 @@ async def test_a_development_check_nobody_waits_for_is_abandoned(proof_case, tmp
         await service.close()
 
 
+async def test_a_development_check_outlasts_a_client_that_stands_still_for_two_minutes(proof_case, tmp_path):
+    # A client's event loop may stop for minutes: a check is abandoned only once its client has
+    # asked nothing for CLIENT_SECONDS.
+    hub, _, _ = proof_case
+    now = [1000.0]
+    runner = Gated()
+    entered, _ = runner.hold(builds("Other"))
+    service = await started(hub, runner, clock=lambda: now[0])
+    try:
+        submitted = await service.submit(spec(hub, lane="interactive", directory=workspace(tmp_path), modules=["Other"]))
+        job = service.jobs[submitted["id"]]
+        await asyncio.wait_for(entered.wait(), 30)
+        now[0] += 120.0
+        await asyncio.sleep(1.5 * service_module.TICK_SECONDS)
+        assert not job.abandoned and not job.done.is_set()
+        now[0] += service_module.CLIENT_SECONDS  # Its client is gone.
+        await asyncio.wait_for(job.done.wait(), 30)
+        assert job.abandoned and (await service.wait(submitted["id"], 0))["outcome"] == "cancelled"
+    finally:
+        await service.close()
+
+
 class Recording:
     name = "recording"
 
@@ -1042,7 +1273,8 @@ class Recording:
         return list(argv), dict(env)
 
 
-async def test_processes_run_in_the_job_slot_or_scratch_with_their_own_temporary_directory(proof_case, monkeypatch):
+async def test_processes_run_in_the_job_slot_or_scratch_with_their_own_temporary_directory(proof_case, monkeypatch,
+                                                                                         tmp_path):
     hub, _, artifact = proof_case
     monkeypatch.setattr(executor, "_VERSIONS", {})
     sandbox = Recording()
@@ -1056,8 +1288,37 @@ async def test_processes_run_in_the_job_slot_or_scratch_with_their_own_temporary
         assert "--version" in version["argv"] and version["cwd"] == scratch
         assert version["env"]["TMPDIR"] == str(scratch / "tmp")
         assert build["cwd"].is_relative_to(Path(hub.blobs.root).parent / "lake" / "workspaces")
+        # A development check's own build runs in its worker's directory beside the sessions'.
+        work = workspace(tmp_path)
+        await client.run(LocalClient(service), spec(hub, lane="interactive", directory=work, modules=["Other"],
+                                                    inspections=[{"module": "Other", "declaration": "Other.value"}]))
+        private = [call for call in sandbox.calls if "build" in call["argv"]][-1]
+        assert private["cwd"].parent == Path(hub.blobs.root).parent / "lake" / "sessions"
+        assert private["cwd"] in private["writable"] and Path(private["env"]["LAKE_CACHE_DIR"]) in private["writable"]
         assert Path(build["env"]["LAKE_CACHE_DIR"]) in build["writable"] and scratch in build["writable"]
         assert not scratch.exists()  # Removed with the job.
+    finally:
+        await service.close()
+
+
+async def test_a_build_s_output_is_parsed_off_the_event_loop(proof_case, tmp_path, monkeypatch):
+    from formal_geyser import tooling
+
+    hub, _, artifact = proof_case
+    threads, parse = [], tooling.parse_diagnostics
+
+    def recorded(result):
+        threads.append(threading.current_thread())
+        return parse(result)
+
+    monkeypatch.setattr(tooling, "parse_diagnostics", recorded)
+    service = await started(hub)
+    try:
+        job = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        assert (await service.wait(job["id"], 30))["outcome"] == "completed"
+        await client.run(LocalClient(service), spec(hub, lane="interactive", directory=workspace(tmp_path), modules=["Other"],
+                                                    inspections=[{"module": "Other", "declaration": "Other.value"}]))
+        assert len(threads) >= 2 and threading.main_thread() not in threads
     finally:
         await service.close()
 
@@ -1093,7 +1354,7 @@ def test_the_unsandboxed_runner_changes_nothing(tmp_path):
 
 @pytest.mark.skipif(os.name != "posix", reason="a POSIX shell")
 def test_a_long_command_reads_its_arguments_from_a_file(tmp_path):
-    # More arguments than bwrap's 9,000, as a validation of the whole pilot Library passed.
+    # More arguments than bwrap's 9,000.
     script = tmp_path / "arguments.py"
     script.write_text("import json, sys\nprint(json.dumps(sys.argv[1:]))\n", encoding="utf-8")
     targets = [f"+Library.Module{index}:olean" for index in range(9500)] + ["*", "$HOME"]
@@ -1142,7 +1403,7 @@ async def test_the_job_runner_passes_a_long_build_through_an_argument_file(tmp_p
     runnable.set()
     job = SimpleNamespace(runnable=runnable, sched=SimpleNamespace(shape="single", assigned=1), scratch=tmp_path / "scratch",
                           spec=SimpleNamespace(request=SimpleNamespace(blobs=str(tmp_path / "objects" / "blobs"))),
-                          group=None, paused_total=lambda now: 0.0)
+                          group=None, idle_total=lambda now: 0.0)
     slot = tmp_path / "objects" / "lake" / "workspaces" / "slot"
     await service_module.JobRunner(service, job).run(["/toolchain/bin/lake", "build", *targets], cwd=slot, env={})
     assert len(sandbox.calls[0]["argv"]) == 5 and seen["arguments"] == ["build", *targets]
@@ -1245,8 +1506,6 @@ class Growing(FakeRunner):
 
 
 async def test_a_check_whose_process_holds_more_than_its_memory_limit_ends_unavailable(proof_case):
-    # In the pilot two inspections grew past 8 GB: the machine's memory ran out, every check was
-    # stopped and queued again, the two started over first, and no check ended for 12 minutes.
     hub, _, artifact = proof_case
     service = LeanService(hub.root, LeanServiceConfig(process_memory_gib=0.125), runner=Growing(),
                           measure=lambda: (64 * GIB, 128 * GIB), threads=8)
@@ -1298,9 +1557,6 @@ async def test_a_resident_session_holding_the_large_process_ends_with_the_check(
 
 
 async def test_a_check_whose_process_the_kernel_ended_for_memory_ends_unavailable_saying_so(proof_case, monkeypatch):
-    # On the pilot on 2026-11-09 the kernel ended a development check's Lean process at 18.6 GiB
-    # when the machine's memory ran out; the check was recorded as completed with a process
-    # ended by a signal, and its worker ran the same check twice more.
     hub, _, artifact = proof_case
 
     class Ended(JobGroup):
@@ -1356,3 +1612,234 @@ def test_a_development_check_stopped_for_its_memory_says_what_to_do():
     reason = result["compilation"]["reason"]
     assert reason.startswith("The development check was stopped: one of its Lean processes held 13.0 GiB")
     assert "naming large intermediate objects" in reason and result["definitive"] is False
+
+
+async def test_a_development_check_starts_with_what_fits_and_a_rebuild_is_not_kept_to_its_last_threads(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    service = await started(hub)
+    try:
+        # A check of five modules may start with one process; the Integrator's build waits for more.
+        files = {f"M{n}.lean": f"def m{n} : Nat := {n}\n" for n in range(5)}
+        work = workspace(tmp_path, files=files)
+        many = executor.JobSpec.model_validate(spec(hub, lane="interactive", directory=work,
+                                                    modules=[f"M{n}" for n in range(5)]))
+        check = service._sched("check", many, None, 0.0)
+        assert (check.threads, check.min_threads, check.processes) == (5, 1, 5)
+        tree = executor.JobSpec.model_validate(spec(hub, lane="integrator", snapshot=artifact["snapshot"]))
+        assert service._sched("tree", tree, None, 0.0).min_threads == 2  # A quarter of this service's eight threads.
+        # A validation that had to rebuild many modules with the two threads it got is measured for
+        # each of the two processes, and may run as many as it has modules to build the next time.
+        job = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await service.wait(job["id"], 60)
+        done = service.finished[job["id"]]
+        done.row["peak_private_memory"], done.peak_committed, done.row["threads"] = 6 * GIB, 8 * GIB, 2
+        result = {**done.row["result"], "compilation": {**done.row["result"]["compilation"],
+                                                        "built_modules": [f"Rebuilt{n}" for n in range(369)]}}
+        await service._record(done, result, "completed")
+        estimate = service.store.estimate(done.row["estimate_key"])
+        assert (estimate["memory"], estimate["committed"], estimate["processes"]) == (3 * GIB, 4 * GIB, 8)
+        again = service._sched("again", executor.JobSpec.model_validate(spec(hub, snapshot=artifact["snapshot"])),
+                               estimate, 0.0)
+        assert again.threads == service.policy.validation_threads and again.min_threads == 1
+        assert again.need(1) == (int(3 * GIB * 1.15), int(4 * GIB * 1.15))
+        # A committed size recorded from the cgroup's peak, files and all, is taken at half again the memory.
+        files_counted = service._sched("files", executor.JobSpec.model_validate(spec(hub, snapshot=artifact["snapshot"])),
+                                       {**estimate, "memory": GIB, "committed": 12 * GIB}, 0.0)
+        assert files_counted.need(1) == (int(GIB * 1.15), int(int(GIB * 1.15) * 1.5))
+    finally:
+        await service.close()
+
+
+async def test_a_check_stopped_at_its_time_limit_sizes_no_later_one(proof_case):
+    # A peak held while a session runs to the time limit would size the module's next checks at
+    # more than is ever free while anything runs.
+    hub, _, artifact = proof_case
+    service = await started(hub)
+    try:
+        job = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await service.wait(job["id"], 60)
+        done = service.finished[job["id"]]
+        key, ended = done.row["estimate_key"], done.row["result"]
+        before = service.store.estimate(key)
+        done.row["peak_private_memory"], done.peak_committed, done.row["threads"] = 22 * GIB, 23 * GIB, 1
+        for stopped in ({**ended, "compilation": {**ended["compilation"], "ok": False, "process": {"timed_out": True}}},
+                        {**ended, "compilation": {**ended["compilation"], "ok": False,
+                                                  "kernel_replay": {"process": {"timed_out": True}}}},
+                        {**ended, "inspections": [{"process": {"timed_out": True}}]}):
+            await service._record(done, stopped, "completed")
+            assert service.store.estimate(key) == before
+        # The same run, ended on its own, sizes the next one.
+        await service._record(done, ended, "completed")
+        assert service.store.estimate(key)["memory"] == 22 * GIB
+    finally:
+        await service.close()
+
+
+def test_a_snapshots_history_is_its_own_and_working_files_share_theirs_by_module(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    def key(**kwargs):
+        return service_module.estimate_key(executor.JobSpec.model_validate(spec(hub, **kwargs)))
+    other = hub.blobs.put_json({"files": []})
+    # The same candidate tried again is sized as it measured; another candidate with the same modules is not.
+    assert key(snapshot=artifact["snapshot"]) == key(snapshot=artifact["snapshot"], owner="w2", label="again")
+    assert key(snapshot=artifact["snapshot"]) != key(snapshot=other)
+    assert key(snapshot=artifact["snapshot"]) != key(snapshot=artifact["snapshot"], lane="integrator", replay=False)
+    # Development checks of the same modules share their history, whoever asks and wherever the files are.
+    first, second = workspace(tmp_path, "first"), workspace(tmp_path, "second")
+    assert (key(lane="interactive", directory=first, modules=["Other"])
+            == key(lane="interactive", directory=second, modules=["Other"], owner="w2"))
+    assert key(lane="interactive", directory=first, modules=["Other"]) != key(lane="interactive", directory=first,
+                                                                              modules=["Other", "More"])
+
+
+async def test_a_jobs_committed_memory_is_its_private_memory_not_the_files_it_read():
+    class Group:
+        peak_private_memory = 3 * GIB
+
+        def usage(self):
+            # Private 3 GiB, of which 1 GiB swapped out; the cgroup's peak, with the files it read, 14 GiB.
+            return Usage(1.0, 2 * GIB, 3 * GIB, 14 * GIB, 1)
+
+    job = SimpleNamespace(sched=SimpleNamespace(state="running", observed_memory=0, observed_commit=0),
+                          borrowed=[], peak_committed=0, peak_observed=0, peak_borrowed=0,
+                          peak_borrowed_commit=0, row={}, cpu_samples=collections.deque(), group=Group())
+    await LeanService._sample_job(job)
+    assert (job.sched.observed_memory, job.sched.observed_commit, job.peak_committed) == (2 * GIB, 3 * GIB, 3 * GIB)
+
+
+async def test_the_operator_changes_settings_while_the_service_runs_and_they_outlast_a_restart(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    service = await started(hub, config=LeanServiceConfig(integrator_threads=4, validation_threads=2))
+    try:
+        before = service.settings()
+        assert before["integrator_first"] == {"value": False, "configured": False, "source": "config"}
+        assert before["compile_permits"] == {"value": False, "configured": False, "source": "config", "running": False}
+        assert before["paused_lanes"] == {"value": [], "configured": [], "source": "config"}
+        # A queued Integrator job is sized by the settings as they stand.
+        await service.set_settings({"paused_lanes": ["integrator"]})
+        batch = await service.submit(spec(hub, lane="integrator", owner="integrator", replay=False,
+                                          modules=["A", "B", "C"], directory=workspace(tmp_path, "batch")))
+        job = service.jobs[batch["id"]]
+        assert (job.sched.threads, job.sched.min_threads, job.sched.state) == (4, 2, "queued")
+        after = await service.set_settings({"integrator_first": True, "integrator_threads": 8, "integrator_min_threads": 6,
+                                            "integrator_spare_threads": 2, "compile_permits": True})
+        assert after["integrator_threads"] == {"value": 8, "configured": 4, "source": "operator"}
+        # Compile permits wait for a restart: the service says what it runs with until then.
+        assert after["compile_permits"] == {"value": True, "configured": False, "source": "operator", "running": False}
+        assert service.permits is None and service.config.compile_permits is False
+        assert (service.policy.integrator_first, service.policy.integrator_threads, service.policy.integrator_spare_threads,
+                service.policy.paused_lanes) == (True, 8, 2, frozenset({"integrator"}))
+        assert (job.sched.threads, job.sched.min_threads) == (8, 6)
+        assert service.status()["settings"] == after
+        # A wrong value changes nothing, and neither does a name that is not the operator's to set.
+        for wrong in ({"integrator_threads": 0}, {"integrator_first": "yes"}, {"sessions": 3}, {"paused_lanes": ["nightly"]}):
+            with pytest.raises(ValueError):
+                await service.set_settings({"per_owner": 5, **wrong})
+        with pytest.raises(ValueError):
+            await service.set_settings({})
+        assert service.policy.per_owner == 2 and service.settings() == after
+        # None gives a setting back to project.toml.
+        back = await service.set_settings({"integrator_threads": None, "paused_lanes": []})
+        assert back["integrator_threads"] == {"value": 4, "configured": 4, "source": "config"}
+        assert job.sched.threads == 4 and service.policy.paused_lanes == frozenset()
+    finally:
+        await service.close()
+    again = await started(hub, config=LeanServiceConfig(integrator_threads=4, validation_threads=2))
+    try:
+        assert again.permits is not None and again.config.compile_permits is True
+        assert again.settings()["compile_permits"]["running"] is True
+        assert (again.policy.integrator_first, again.config.integrator_min_threads, again.policy.integrator_threads) == (True, 6, 4)
+        await again.set_settings({"compile_permits": None})
+        assert again.settings()["compile_permits"] == {"value": False, "configured": False, "source": "config", "running": True}
+    finally:
+        await again.close()
+
+
+async def test_the_operator_pins_holds_sizes_and_starts_over_one_job(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    entered, release = runner.hold(builds("Candidate"))
+    service = await started(hub, runner, config=LeanServiceConfig(validation_slots=1, per_owner=1))
+    try:
+        first = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await asyncio.wait_for(entered.wait(), 30)
+        waiting = [await service.submit(spec(hub, owner="w1", replay=False, modules=[name], label=name,
+                                             directory=workspace(tmp_path, name, {name + ".lean": "-- " + name + "\n"})))
+                   for name in ("One", "Two", "Three")]
+        ids = [item["id"] for item in waiting]
+        order = lambda: [item["id"] for item in service.status()["jobs"] if item["state"] == "queued"]  # noqa: E731
+        assert order() == ids
+        # Pinned, the third is first of the waiting ones; a second pin goes behind it.
+        pinned = await service.pin(ids[2], True)
+        assert pinned["pinned"] and pinned["position"] == 1
+        await service.pin(ids[1], True)
+        assert order() == [ids[2], ids[1], ids[0]]
+        await service.pin(ids[2], False)
+        assert order() == [ids[1], ids[0], ids[2]]
+        # A held job does not start when its turn comes; a job's own thread limit stands in for its class's.
+        held = await service.pause(ids[1], True)
+        assert held["paused"] and service.jobs[ids[1]].sched.paused
+        usual = service.jobs[ids[0]].sched.threads
+        sized = await service.set_threads(ids[0], 3)
+        assert (sized["most"], sized["thread_cap"], service.jobs[ids[0]].sched.threads) == (3, 3, 3)
+        for wrong in (0, "4", True):
+            with pytest.raises(ValueError):
+                await service.set_threads(ids[0], wrong)
+        back = await service.set_threads(ids[0], None)
+        assert back["most"] == usual != 3 and "thread_cap" not in back
+        with pytest.raises(KeyError):
+            await service.pin("0" * 32, True)
+        # The running one is frozen, and started over when the operator says so.
+        frozen = await service.pause(first["id"], True)
+        assert frozen["state"] == "suspended" and service.jobs[first["id"]].sched.suspended_for == "operator"
+        await service.schedule()
+        assert service.jobs[first["id"]].sched.state == "suspended"  # The scheduler does not resume it.
+        await service.pause(first["id"], False)
+        await until(lambda: service.jobs[first["id"]].sched.state == "running")
+        over = await service.requeue(first["id"])
+        assert over["state"] == "queued" and over["requeues"] == 1
+        release.set()
+        assert (await service.wait(ids[0], 60))["state"] == "done"
+        assert (await service.wait(first["id"], 60))["result"]["compilation"]["ok"]
+        assert service.jobs[ids[1]].sched.state == "queued"  # Still held.
+        await service.pause(ids[1], False)
+        assert (await service.wait(ids[1], 60))["state"] == "done"
+    finally:
+        release.set()
+        await service.close()
+    # What the operator set for a job that still waits is there after a restart.
+    again = await started(hub, runner)
+    try:
+        assert all(not job.sched.paused for job in again.jobs.values())
+    finally:
+        await again.close()
+
+
+async def test_the_services_routes_carry_the_operators_controls(proof_case, tmp_path):
+    from fastapi.testclient import TestClient
+
+    from formal_geyser.coordination.local_operator import bearer
+    from formal_geyser.lean_service import server
+
+    hub, _, artifact = proof_case
+    service = LeanService(hub.root, LeanServiceConfig(), runner=Gated(), measure=lambda: (64 * GIB, 128 * GIB), threads=8)
+    with TestClient(server.create_app(service), base_url="http://127.0.0.1:8900") as client:
+        headers = bearer(hub.root, "lean-service")
+        assert headers
+        assert client.get("/v1/settings").status_code == 403
+        assert client.get("/v1/settings", headers=headers).json()["integrator_first"]["value"] is False
+        changed = client.post("/v1/settings", headers=headers, json={"integrator_first": True, "paused_lanes": ["official"]})
+        assert changed.status_code == 200 and changed.json()["integrator_first"]["source"] == "operator"
+        refused = client.post("/v1/settings", headers=headers, json={"integrator_threads": 0})
+        assert refused.status_code == 422 and "integrator_threads" in refused.json()["error"]
+        assert client.post("/v1/settings", headers=headers, json={"sessions": 2}).status_code == 422
+        job = client.post("/v1/jobs", headers=headers, json=spec(hub, snapshot=artifact["snapshot"])).json()
+        assert job["state"] == "queued"  # Validations are paused.
+        assert client.post(f"/v1/jobs/{job['id']}/pin", headers=headers, json={"pinned": True}).json()["pinned"] is True
+        assert client.post(f"/v1/jobs/{job['id']}/pause", headers=headers, json={}).json()["paused"] is True
+        assert client.post(f"/v1/jobs/{job['id']}/threads", headers=headers, json={"threads": 2}).json()["most"] == 2
+        assert client.post(f"/v1/jobs/{job['id']}/pin", headers=headers, json={"pinned": "yes"}).status_code == 422
+        assert client.post(f"/v1/jobs/{job['id']}/requeue", headers=headers).json()["state"] == "queued"
+        assert client.post("/v1/jobs/" + "0" * 32 + "/pin", headers=headers, json={}).status_code == 404
+        listed = [item for item in client.get("/v1/status", headers=headers).json()["jobs"] if item["id"] == job["id"]]
+        assert [(item["pinned"], item["paused"], item["most"], item["thread_cap"]) for item in listed] == [(True, True, 2, 2)]

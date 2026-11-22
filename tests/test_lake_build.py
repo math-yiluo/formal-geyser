@@ -14,7 +14,9 @@ from formal_geyser.lake_build import (
     _synchronize,
     _workspace,
     build_output_limit,
+    lake_targets,
 )
+from formal_geyser.paths import module_path
 from formal_geyser.process import ProcessResult, ProcessRunner
 from formal_geyser.registry import EnvironmentUnavailable, file_sha256
 from formal_geyser.schemas import EnvironmentRecord
@@ -46,6 +48,49 @@ async def test_persistent_workspace_ignores_markdown_and_recovers_partial_build(
     source(root, ".lake/build/lib/lean/Ghost.olean", "stale")
     assert (await tooling.compile(directory, ["Example"]))["ok"]
     assert not (root / ".lake/build/lib/lean/Ghost.olean").exists()
+
+
+def test_lake_is_named_only_the_modules_no_other_requested_one_imports():
+    sources = {module_path(module): body for module, body in {
+        "A": b"def a : Nat := 1\n",
+        "B": b"import A\ndef b : Nat := 2\n",
+        "C": b"import B\nimport Mathlib.Logic.Basic\ntheorem c : True := trivial\n",
+        "D": b"def d : Nat := 4\n",
+        "Cycle.One": b"import Cycle.Two\n",
+        "Cycle.Two": b"import Cycle.One\n",
+        "Unreadable": b"\xff import A\n",
+        "Unterminated": b"/- no end\nimport A\n",
+    }.items()}
+    assert lake_targets(sources, ["A", "B", "C", "D"]) == ["C", "D"]
+    # Only requested modules count: A, imported by B alone, is named when B is not requested.
+    assert lake_targets(sources, ["A", "C"]) == ["A", "C"]
+    # Modules on an import cycle are reached by no target: Lake is asked for them, and reports it.
+    assert lake_targets(sources, ["Cycle.One", "Cycle.Two", "D"]) == ["D", "Cycle.One", "Cycle.Two"]
+    # A source whose imports cannot be read leaves what it may import named.
+    assert lake_targets(sources, ["A", "Unreadable"]) == ["A", "Unreadable"]
+    assert lake_targets(sources, ["A", "Unterminated"]) == ["A", "Unterminated"]
+    # The targets of a large Library may pass Linux's 2 MiB for one exec: a chain of 30,000
+    # modules names one.
+    chain = [f"Library.Area{index // 1000}.Module{index}" for index in range(30000)]
+    chained = {module_path(chain[0]): b"def m : Nat := 0\n"} | {
+        module_path(module): f"import {chain[index - 1]}\n".encode() for index, module in enumerate(chain) if index}
+    assert lake_targets(chained, chain) == [chain[-1]]
+
+
+async def test_a_build_names_to_lake_only_the_modules_no_other_one_imports(proof_case, tmp_path):
+    hub, _, _ = proof_case
+    env = EnvironmentRecord.model_validate(hub.artifacts["environment-1"]["data"])
+    runner = FakeRunner()
+    tooling = LeanTooling(env, hub.blobs, runner)
+    directory = tmp_path / "source"
+    source(directory, "Base.lean", "def baseValue : Nat := 1\n")
+    source(directory, "Top.lean", "import Base\ndef topValue : Nat := baseValue\n")
+    source(directory, "Alone.lean", "def aloneValue : Nat := 2\n")
+    report = await tooling.compile(directory, ["Base", "Top", "Alone"], kernel_replay=False)
+    assert report["ok"] and report["lake_targets"] == 2
+    built = [argv for argv, _ in runner.calls if "build" in argv]
+    assert [list(argv[2:]) for argv in built] == [["+Top:olean", "+Alone:olean"]]
+    assert sorted(report["built_modules"]) == ["Alone", "Base", "Top"]
 
 
 def test_workspace_locks_are_exclusive_without_a_global_limit(tmp_path):
@@ -227,6 +272,24 @@ async def test_real_exact_target_inspection_without_audit(real_tooling, tmp_path
     assert wrong["ok"] and not wrong["metadata"]["target_matches"], wrong
     assert good["metadata"]["axioms"] == []
     assert not {"module_axioms", "declared_axioms"}.intersection(good["metadata"])
+
+
+async def test_real_inspection_of_unicode_declaration_names(real_tooling, tmp_path):
+    """Lean reads such a name from its argument (String.toName) and reports it (Name.toString)
+    as written; an inspection that does not get it back fails with a target mismatch."""
+    root = tmp_path / "input"
+    statement = "MaximalIdealPowSuccQuot.inductionOn₂Statement"
+    source(root, "Statement.lean", f"def {statement} : Prop := True\n")
+    names = ["MaximalIdealPowSuccQuot.inductionOn₂", "Basis.α_é𝔽ₚ₂'", "Ἀ.ϰℵ₀"]
+    source(root, "Proof.lean", "import Statement\n"
+           + "".join(f"theorem {name} : {statement} := True.intro\n" for name in names))
+    async with real_tooling.compilation(root, ["Statement", "Proof"]) as compiled:
+        assert compiled["ok"], compiled
+        directory = Path(compiled["build_directory"])
+        for name in names:
+            inspected = await real_tooling.inspect(directory, "Proof", name, statement=statement)
+            assert inspected["ok"] and inspected["metadata"]["declaration"] == name, inspected
+            assert inspected["metadata"]["target_matches"], inspected
 
 
 async def test_one_lake_process_inherits_explicit_limits_and_detects_source_edits(proof_case, tmp_path):

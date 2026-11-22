@@ -1,13 +1,16 @@
 from __future__ import annotations
 
-import asyncio
 import re
 from pathlib import Path
 
 from formal_geyser.coordination.models import TaskContract, ValidationReport
 
 from .lean_service import client as lean_service
-from .mathematical_artifacts import snapshot_module_order, validate_math_record_snapshot
+from .mathematical_artifacts import (
+    snapshot_module_order,
+    source_work,
+    validate_math_record_snapshot,
+)
 from .paths import relative_path
 from .registry import (
     ObjectRegistry,
@@ -98,8 +101,6 @@ def publication_policy(contract: TaskContract, record: DomainObject) -> str:
         raise RegistryError("This record type has no active publication policy")
     if contract.acceptance_policy not in expected:
         if record.object_type == "proof":
-            # In the Linux pilot two executors of a lean.peer@1 program stopped here and asked the
-            # operator, reading a separate proof task as duplicate work.
             raise RegistryError(
                 f"This task's policy {contract.acceptance_policy} takes no proof candidates. Publish a focused proof "
                 "task (acceptance_policy lean.proof@1, naming the target statement) and stage the proof there; "
@@ -154,9 +155,10 @@ async def validate_metadata(hub, task: dict, artifact: dict) -> ValidationReport
             if environment.local_execution != "trusted-code-only":
                 return ValidationReport(verdict="unavailable", policy=policy, details=details,
                                         qualifications=["Mathematical publication requires an authorized Lake build and declaration checks."])
-            entries = await asyncio.to_thread(validate_math_record_snapshot, hub.blobs, record, artifact.get("snapshot"),
-                max_files=environment.limits.snapshot_file_limit, max_bytes=environment.limits.snapshot_bytes)
-            modules = await asyncio.to_thread(snapshot_module_order, hub.blobs, entries)
+            entries = await source_work(validate_math_record_snapshot, hub.blobs, record, artifact.get("snapshot"),
+                max_files=environment.limits.snapshot_file_limit,
+                max_bytes=environment.limits.snapshot_byte_limit)
+            modules = await source_work(snapshot_module_order, hub.blobs, entries)
             # The Lean service builds the frozen snapshot, replays it through the kernel and
             # inspects the declaration, and checks that this left its sources unchanged.
             result = await lean_service.check(

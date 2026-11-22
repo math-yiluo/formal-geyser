@@ -83,7 +83,7 @@ def fake_server(tmp_path: Path, **changes):
     script = tmp_path / "catalog_peer.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     plan = {
-        "initialize": {"userAgent": "Codex Desktop/0.160.0 (synthetic peer)"},
+        "initialize": {"userAgent": "Codex Desktop/0.167.2 (synthetic peer)"},
         "account": {"account": {"type": "synthetic-auth"}, "requiresOpenaiAuth": True},
         "pages": [{"data": [model_record()], "nextCursor": None}],
         **changes,
@@ -95,7 +95,7 @@ def fake_server(tmp_path: Path, **changes):
 
 
 def config(**changes):
-    return CodexConfig(version="0.160.0", stop_grace_seconds=0.2, **changes)
+    return CodexConfig(version="0.167.2", stop_grace_seconds=0.2, **changes)
 
 
 def requests(log):
@@ -212,7 +212,7 @@ async def test_uses_harness_launch_command_and_profile_environment(tmp_path, mon
 
 
 @pytest.mark.parametrize("initialized", [
-    None, {}, {"userAgent": False}, {"userAgent": "Codex/0.160.01"},
+    None, {}, {"userAgent": False}, {"userAgent": "Codex/0.167.21"},
     {"userAgent": "Codex/0.144.6"}, {"userAgent": "synthetic-account-secret"},
 ])
 async def test_rejects_unaudited_or_missing_version_before_catalog_calls(tmp_path, transports, initialized):

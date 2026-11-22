@@ -7,10 +7,12 @@ Choose **Project setup** in the page header:
 2. Under **Agents and sessions**, choose the models and sessions: the same panel the
    dialog shows once the project runs (backend of the next new worker, the model and
    effort of workers on Codex and on Claude, of reviewers, of the Integrator, of the
-   Dispatcher and of the Waker, the answer deadline, session limits, idle rotation and the
-   Integrator's batch rule). None of the models, efforts or the deadline has a default:
+   Dispatcher and of the Waker, the answer deadline, session limits and the Integrator's
+   batch rule). None of the models, efforts or the deadline has a default:
    the panel lists what is still to choose, and Start starts nothing until every one is
-   chosen (Workers on Claude only where Claude workers can start).
+   chosen (Workers on Claude only where Claude workers can start). Rotation settings (the
+   mode of new workers, each backend's idle time and rotation point) are in the header's
+   **Rotation** tab, which saves its own changes, before the first run as after it.
 3. Click **Start**.
 
 Before the first run the **Worker · Codex** row is the project's own model and effort:

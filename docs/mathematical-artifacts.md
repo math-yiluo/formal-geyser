@@ -13,7 +13,7 @@ Every mathematical record includes:
 - `entry_module` and `declaration`, identifying its Lean declaration.
 - `environment_artifact` and `environment_version`.
 
-Records carry no references to other mathematical artifacts. The worker workspace is a checkout of the current Library at a recorded base commit; work imports published mathematics by Lean name. The `stage`/`contribute` boundary derives the snapshot, pair hashes, and environment version from the actual files and task. See the packaged [submission guide](../src/formal_geyser/submission-guide.md).
+Records carry no references to other mathematical artifacts. The worker workspace is a checkout of the current Library at a recorded base commit; work imports published mathematics by Lean name. The `stage`/`contribute` boundary derives the snapshot, pair hashes, and environment version from the actual files and task.
 
 Source scans check every Lean file of a snapshot. They reject the proof holes and axioms `sorry`, `admit`, `axiom` and `sorryAx`, and the constructs that record declarations the kernel never checked or run code while the source compiles: `debug.skipKernelTC`, `addDeclWithoutChecking`, `extern`, `implemented_by`, `#eval`, `#eval!`, `run_cmd`, `run_elab`, `run_meta`, `initialize` and `builtin_initialize`, also inside dotted or `«quoted»` names. Comments and string literals are distinguished from executable tokens. Project source cannot shadow the toolchain's `Init`, `Lean` or `Std` modules.
 
@@ -37,7 +37,7 @@ A `statement` record describes a proposition definition: `def` or `abbrev` with 
 
 A proof task describes its target in prose and pins its environment. A `proof` record names the Library statement it proves in `statement_declaration`, together with its environment, task ID/revision, and its own Lean/Markdown pair.
 
-`lean.proof@1` builds the candidate workspace over its Library base with Lake, replays the built project modules through the kernel, checks that the proof is a theorem whose type is the named statement, and requires the statement's file, every project file it imports, and their Markdown to keep their base bytes, so a proof cannot weaken the proposition it claims. The statement must already be in the Library at the candidate's base. The Markdown explains the proof actually implemented in Lean; it need not follow the source author's route. See [Lake validation](lake-validation.md).
+`lean.proof@1` builds the candidate workspace over its Library base with Lake, replays the built project modules through the kernel, checks that the proof is a theorem whose type is the named statement, and requires the statement's file, every project file it imports, and their Markdown to keep their base bytes, so a proof cannot weaken the proposition it claims. The statement must already be in the Library at the candidate's base. The Markdown explains the proof actually implemented in Lean; it need not follow the source author's route.
 
 `lean.development@1` provides development evidence and does not accept a proof. `lean.build@1` records compilation and kernel replay only.
 
@@ -45,7 +45,7 @@ A proof task describes its target in prose and pins its environment. A `proof` r
 
 Staging does not complete the host task. `stage` creates a frozen candidate and an independent review while the author may continue working; `contribute` records contribution intent and drains the activation. Completion is declared separately with accepted and published evidence.
 
-The dedicated Integrator integrates accepted candidates in a fixed batch. Contributions keep no fixed place in the Library: the Integrator may split, merge, move, and rename files, modules, and declarations, keeping every reviewed meaning and every Lean file paired with matching Markdown. Final validation scans, builds and replays the complete final tree once; there are no per-item checks at integration. See [DESIGN.md](../DESIGN.md).
+The dedicated Integrator integrates accepted candidates in a fixed batch. Contributions keep no fixed place in the Library: the Integrator may split, merge, move, and rename files, modules, and declarations, keeping every reviewed meaning and every Lean file paired with matching Markdown. Final validation scans, builds and replays the complete final tree once; there are no per-item checks at integration.
 
 After publication, the submitted record and its receipts move to the accepted archive. Later Library changes never invalidate earlier acceptances. An error found later in the Library is corrected by an ordinary reviewed contribution that edits those files.
 

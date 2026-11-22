@@ -75,3 +75,19 @@ def test_the_services_memory_bound_is_a_share_of_the_machine_unless_configured(m
     assert machine.memory_limit(None) == int(32000000 * 1024 * machine.SERVICE_MEMORY_SHARE)
     assert machine.memory_limit(12) == 12 * 2**30
     assert machine.memory_limit(0) is None  # No bound.
+
+
+def test_a_job_is_large_from_a_fifth_of_the_services_memory_unless_configured(monkeypatch, tmp_path):
+    meminfo = tmp_path / "meminfo"
+    meminfo.write_text(MEMINFO)
+    real = machine.Path
+    monkeypatch.setattr(machine, "Path", lambda value: meminfo if value == "/proc/meminfo" else real(value))
+    gib = 2**30
+    assert machine.large_memory(None, 120) == 24 * gib  # A fifth of the service's 120 GiB.
+    assert machine.large_memory(None, 30) == 6 * gib  # A fifth of 30 GiB: the least.
+    assert machine.large_memory(None, 20) == 6 * gib  # Never from less.
+    # No bound configured: a fifth of the default bound, itself a share of the machine's 30.5 GiB.
+    assert machine.large_memory(None, None) == 6 * gib
+    assert machine.large_memory(None, 0) == 32000000 * 1024 // 5  # No bound at all: of the machine's memory.
+    assert machine.large_memory(10, 120) == 10 * gib
+    assert machine.large_memory(0, 120) == 0  # No job is large.

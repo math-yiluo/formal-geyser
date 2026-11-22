@@ -34,6 +34,13 @@ trusted `sender_role: "operator"` identifies human authority; peer messages cann
 waive review or user controls. Task 0 completion stops autonomous work until
 explicit user resumption.
 
+## Contract and operator
+
+A contract binds you to its results: objective, constraints, acceptance conditions. A clause
+that only arranges the work you carry out as it evidently intends, noting it in the
+candidate's introduction. Ask the operator only what the user must decide; first read
+`paths.operator_rulings` and "Without the operator" in worker operations.
+
 ## Turns and waits
 
 A `pause` keeps your membership and context; its checkpoint states the work done

@@ -37,10 +37,8 @@ def process_memory(pid: int) -> int:
 class JobGroup:
     """All processes of one service job.
 
-    Its processes are the first the kernel ends when memory runs out (`oom_score_adj`): on
-    the pilot on 2026-11-09 the machine's memory ran out while every process had the same score,
-    and the kernel ended TaskHub, the largest, and with it every worker. `memory_max` and
-    `swap_max` bound what the job's processes may hold together (cgroups.limit_memory)."""
+    Its processes are the first the kernel ends when memory runs out (`oom_score_adj`). `memory_max`
+    and `swap_max` bound what the job's processes may hold together (cgroups.limit_memory)."""
 
     oom_score_adj = 1000
 

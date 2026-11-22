@@ -13,7 +13,7 @@ from jsonschema import validate
 from ..errors import HubError
 from ..faults import ACCOUNT_HOLDS
 from ..storage import canonical
-from ..waker import wake_schema
+from ..waker import WAKE_INPUT_CHARS, wake_parts, wake_schema
 from .diagnostics import normalize_error
 from .handoff import handoff_path, sections
 from .helper_entries import assignment_entry, recruitment_entry
@@ -35,11 +35,39 @@ RECRUITMENT_SCHEMA = {
 DECISION_SCHEMAS = {"assignment": ASSIGNMENT_SCHEMA, "recruitment": RECRUITMENT_SCHEMA, "wake": wake_schema([])}
 # A pause stopped the decision before it answered: it is asked again, and it is no failure.
 RUN_CONTROL = "run_control"
+# The errors by which run control stops a decision; a cancellation or a shutdown stops one too.
+# Any other error is the decision's own failure (decision_failed).
+STOPPED_BY_CONTROL = frozenset({"RUN_PAUSED", "WORKER_PAUSED"})
+
+
+# A Codex account that refuses the model a session asked for: Codex names it model_not_found, and
+# its message says why. The profile is set aside as at a usage limit (codex_model_refused).
+MODEL_REFUSED = "codexModelRefused"
+MODEL_REFUSAL_CODES = frozenset({"modelNotFound", "model_not_found"})
+MODEL_REFUSAL_TEXT = "is not supported when using Codex with a ChatGPT account"
+
+
+def account_code(record: dict) -> Any:
+    """The account error a native error record names: MODEL_REFUSED for a refused model, else its code."""
+    message = record.get("message")
+    if record.get("code") in MODEL_REFUSAL_CODES or (isinstance(message, str) and MODEL_REFUSAL_TEXT in message):
+        return MODEL_REFUSED
+    return record.get("code")
+
+
+def decision_failed(exc: BaseException) -> bool:
+    """Whether a decision failed by itself rather than being stopped."""
+    return isinstance(exc, Exception) and not (isinstance(exc, HubError) and exc.code in STOPPED_BY_CONTROL)
+
+
 # The handoff sections a recruitment decision reads, when the first executor wrote them.
 RECRUITMENT_HANDOFF = ("Current state", "Next step", "Remaining plan")
 # The usage limits that move a backend to its next profile (account_profiles): the backend, and
-# the activation's attribute naming its profile.
-PROFILE_LIMITS = {"claudeUsageLimit": ("claude", "claude_profile"), "usageLimitExceeded": ("codex", "codex_profile")}
+# the activation's attribute naming its profile. An API key profile's refused or exhausted key is
+# one too: the profile is set aside until a new key is written, or for an hour.
+PROFILE_LIMITS = {"claudeUsageLimit": ("claude", "claude_profile"), "usageLimitExceeded": ("codex", "codex_profile"),
+                  "codexModelRefused": ("codex", "codex_profile"),
+                  "claudeApiKeyUnusable": ("claude", "claude_profile")}
 
 
 def decision_schema(intent: dict) -> dict:
@@ -63,33 +91,50 @@ INVITATION = ("Join this task as its second executor: take on a part that can pr
 class DecisionHelpers:
     """Runner mixin; persistent intent state belongs to TaskHub."""
 
+    # How much usage the project records now (coordination/usage_recording.py): read again
+    # whenever an activation or a decision begins, and followed by every running one.
+    usage_recording = "live"
+    _usage_reads = _usage_read_kept = 0
+
+    async def _read_usage_recording(self) -> str:
+        reader = getattr(self.hub, "usage_recording", None)
+        if callable(reader):
+            # Reads run beside each other: one that began earlier does not replace a later one's.
+            self._usage_reads = began = self._usage_reads + 1
+            mode = (await reader())["mode"]
+            if began > self._usage_read_kept:
+                self._usage_read_kept, self.usage_recording = began, mode
+        return self.usage_recording
+
     async def _note_account_hold(self, record, *, subject_id, worker_id, harness=None):
-        """An explicit, final Codex account error stops new dispatch until the operator resumes.
-        A sign-in error of a process older than the current sign-in is its own: each sign-in
-        revokes the previous one's tokens, which running processes keep. That turn alone ends,
-        and its next activation starts with the current sign-in. In the pilot every one of nine
-        holds in 40 minutes came from such a process, one after each sign-in."""
+        """An explicit, final Codex account error stops new dispatch until the operator resumes. A
+        sign-in error of a process older than the current sign-in is its own: each sign-in revokes
+        the previous one's tokens, which running processes keep. That turn alone ends, and its next
+        activation starts with the current sign-in."""
         hold = getattr(self.hub, "hold_dispatch", None)
-        if record.get("code") not in ACCOUNT_HOLDS or record.get("will_retry") or not callable(hold):
+        code = account_code(record)
+        if code not in ACCOUNT_HOLDS or record.get("will_retry") or not callable(hold):
             return
-        if record["code"] == "unauthorized" and getattr(harness, "signed_in_again", lambda: False)():
+        if code == "unauthorized" and getattr(harness, "signed_in_again", lambda: False)():
             logger.warning("Codex sign-in error of %s, whose process predates the current sign-in: "
                            "Codex dispatch is not held", subject_id)
             return
-        backend, profile_attribute = PROFILE_LIMITS.get(record["code"], (None, None))
+        backend, profile_attribute = PROFILE_LIMITS.get(code, (None, None))
         profile = getattr(harness, profile_attribute, None) if profile_attribute else None
-        limited = getattr(self.hub, f"{backend}_limit_reached", None) if backend else None
+        recorder = "codex_model_refused" if code == MODEL_REFUSED else f"{backend}_limit_reached"
+        limited = getattr(self.hub, recorder, None) if backend else None
         if profile and callable(limited):
             # A profile's usage limit moves its backend to the next profile; dispatch waits only
-            # while every profile is at its limit, and resumes by itself at the first reset.
+            # while every profile is at its limit, and resumes by itself at the first reset. A
+            # model the account refused sets the profile aside the same way.
             try:
                 await limited(profile, record.get("message", ""), subject_id=subject_id, worker_id=worker_id)
                 return
             except Exception as error:
-                # Unrecorded, the limit holds the backend's dispatch as before, until Resume.
+                # Unrecorded, the limit holds the backend's dispatch until Resume.
                 logger.warning("%s profile limit not recorded, so its dispatch is held: %s", backend, type(error).__name__)
         try:
-            await hold(record["code"], record.get("message", ""), subject_id=subject_id, worker_id=worker_id)
+            await hold(code, record.get("message", ""), subject_id=subject_id, worker_id=worker_id)
         except Exception as error:
             # The hold already stops dispatch in this process; the write is retried.
             logger.warning("Dispatch hold write deferred: %s", type(error).__name__)
@@ -243,6 +288,12 @@ class DecisionTurn:
                 names = [pair["pair"] for pair in self.packet[1]["pairs"]]
                 if not names:  # Every wait it was to judge ended meanwhile.
                     return await runner._commit_helper(intent, {})
+                parts = await asyncio.to_thread(wake_parts, await runner._present(self.packet[1]),
+                                                WAKE_INPUT_CHARS, render_prompt)
+                if len(parts) > 1:
+                    # Too long for one model call: a decision for each part, asked next.
+                    return {"helper_id": intent["id"], "directive": "wake_split",
+                            "result": await self.hub.split_wake(intent["id"], parts)}
                 schema = wake_schema(names)
             else:
                 schema = decision_schema(intent)
@@ -266,6 +317,7 @@ class DecisionTurn:
         """Start the decision's own new conversation and prepare its single input."""
         runner, hub, intent, helper_id, worker_id = self.runner, self.hub, self.intent, self.helper_id, self.worker_id
         preferences = await (hub.waker_preferences() if intent["kind"] == "wake" else hub.decision_preferences())
+        await runner._read_usage_recording()
         self.harness = harness = await runner._new_harness(self.backend, model=preferences["model"],
                                                            effort=preferences["effort"], decision=True)
         diagnostic_setter = getattr(harness, "set_diagnostic_handler", None)
@@ -440,7 +492,8 @@ class DecisionTurn:
             if self.session is not None and not self.terminal_saved:
                 runner.transcripts.record_uncertain_turn(self.worker_id, self.session.thread_id,
                     self.native_turn_id, self.input_id, helper_id=self.helper_id)
-        await self.hub.helper_uncertain(self.helper_id, str(exc), inference_uncertain=inference_uncertain)
+        await self.hub.helper_uncertain(self.helper_id, str(exc), inference_uncertain=inference_uncertain,
+                                        failed=decision_failed(exc))
 
     async def _close(self) -> None:
         harness = self.harness
@@ -480,6 +533,12 @@ class DecisionTurn:
         self.terminal_saved |= method == "turn/completed"
 
     async def _usage(self, sample):
+        if self.runner.usage_recording == "off":
+            # Nothing is recorded, so nothing of it is uncertain; a later sample of this decision
+            # is charged only with what came after this one.
+            if type(sample.get("totalTokens")) is int:
+                self.previous_total = sample["totalTokens"]
+            return
         total = sample.get("totalTokens")
         last = sample.get("lastTokenUsage")
         if type(total) is not int or not isinstance(last, dict) or type(last.get("totalTokens")) is not int:

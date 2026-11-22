@@ -23,7 +23,7 @@ from typing import Any
 
 # Match coordination.snapshot_limits.MAX_SNAPSHOT_BYTES without importing the
 # package: the runtime also copies this module into worker workspaces as a script.
-MAX_GRAPH_BYTES = 1024 * 1024 * 1024
+MAX_GRAPH_BYTES = 4 * 1024 * 1024 * 1024
 
 
 class GraphError(ValueError):

@@ -251,7 +251,6 @@ async def test_worker_development_checks_keep_file_work_off_the_event_loop(activ
 
 
 async def test_a_development_check_stopped_for_its_memory_tells_the_worker_why(active_worker, monkeypatch):
-    # In the Linux pilot a worker given only `KeyError: 'doctor'` ran the same check 21 times.
     from formal_geyser import worker_tools
     from formal_geyser.lean_service import executor
     hub, actor = active_worker

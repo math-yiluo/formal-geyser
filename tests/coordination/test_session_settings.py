@@ -34,7 +34,7 @@ from tests.coordination.test_collaborative_core import claim, publish
 CONFIG = ProjectConfig(codex=CodexConfig(model="gpt-6-astra", effort="xhigh", review_effort="max", integrator_effort="max"),
                        claude=ClaudeConfig(model="claude-opus-5-5", effort="xhigh"),
                        reviewers=RoleModelConfig(model="gpt-6-astra"), integrator=RoleModelConfig(model="gpt-6-astra"),
-                       assignment=AssignmentConfig(worker_backends=["codex"], reviewer_backend="codex"),
+                       assignment=AssignmentConfig(worker_backends=["codex"]),
                        concurrency=ConcurrencyConfig(codex=60, claude=12))
 
 
@@ -80,10 +80,10 @@ async def test_a_role_choice_applies_to_new_conversations_only(hub):
                                                           "model": "gpt-6.1-sol", "effort": "high",
                                                           "apply_to_existing": True})
     assert models["worker"]["codex"] == {"model": "gpt-6.1-sol", "effort": "high", "source": "operator",
-                                         "kept_by_existing": 0}
+                                         "kept_by_existing": 0, "chosen_for_existing": 0}
     # Reviewers keep their own: [reviewers] model and the project's review_effort.
     assert models["review"] == {"codex": {"model": "gpt-6-astra", "effort": "max", "source": "config",
-                                          "kept_by_existing": 0}}
+                                          "kept_by_existing": 0, "chosen_for_existing": 0}}
     # The running conversation keeps its own; the next one starts with the choice.
     assert (await hub.session_settings(worker["id"]))["model"] == "gpt-6-astra"
     await hub.release_conversation(worker["id"], "rotation")
@@ -99,7 +99,7 @@ async def test_a_role_choice_applies_to_new_conversations_only(hub):
 async def test_each_role_has_its_own_choice_and_none_takes_anothers(hub, tmp_path_factory):
     models = (await hub.backend_status())["role_models"]
     assert models["integrator"] == {"codex": {"model": "gpt-6-astra", "effort": "max", "source": "config",
-                                              "kept_by_existing": 0}}
+                                              "kept_by_existing": 0, "chosen_for_existing": 0}}
     models = await command(hub, "runtime.set_role_model", {"role": "integrator", "backend": "codex",
                                                           "model": "gpt-6.1-terra", "effort": "medium"})
     assert (models["integrator"]["codex"]["model"], models["review"]["codex"]["model"]) == ("gpt-6.1-terra", "gpt-6-astra")
@@ -112,7 +112,7 @@ async def test_each_role_has_its_own_choice_and_none_takes_anothers(hub, tmp_pat
     try:
         status = (await plain.backend_status())["role_models"]
         for role in ("review", "integrator"):
-            assert status[role]["codex"] == {"model": None, "effort": None, "source": None, "kept_by_existing": 0}
+            assert status[role]["codex"] == {"model": None, "effort": None, "source": None, "kept_by_existing": 0, "chosen_for_existing": 0}
     finally:
         await plain.close()
 
@@ -172,6 +172,69 @@ async def test_role_choices_are_checked(hub):
             await command(hub, "runtime.set_role_model", payload)
     with pytest.raises(HubError):
         await command(hub, "runtime.set_role_model", {"role": "worker", "backend": "codex", "model": "x"}, role=Role.RUNNER)
+
+
+async def test_a_workers_own_choice_reaches_its_next_conversation_only(hub):
+    async def started(worker):
+        settings = await hub.session_settings(worker["id"])
+        return settings["model"], settings["effort"]
+    worker = await command(hub, "worker.register")
+    other = await command(hub, "worker.register")
+    await bind(hub, worker["id"], "thread-1", {"model": "gpt-6-astra", "effort": "xhigh"})
+    chosen = await command(hub, "worker.select_model", {"worker_id": worker["id"], "model": "gpt-6.1-sol",
+                                                        "effort": "ultra"})
+    assert chosen == {"worker_id": worker["id"], "backend": "codex", "own": True,
+                      "next_conversation": {"model": "gpt-6.1-sol", "effort": "ultra"},
+                      "current_conversation": {"model": "gpt-6-astra", "effort": "xhigh"}}
+    # Like a role's choice, it waits for the next conversation; others keep the role's.
+    assert await started(worker) == ("gpt-6-astra", "xhigh")
+    await hub.release_conversation(worker["id"], "rotation")
+    assert await started(worker) == ("gpt-6.1-sol", "ultra")
+    assert await started(other) == ("gpt-6-astra", "xhigh")
+    listed = {item["id"]: item for item in await hub.list_workers()}
+    assert (listed[worker["id"]]["own_model"], listed[worker["id"]]["own_effort"]) == ("gpt-6.1-sol", "ultra")
+    assert listed[other["id"]]["own_model"] is None
+    # An unticked role change leaves it its own choice; the other worker keeps the role's earlier one.
+    models = await command(hub, "runtime.set_role_model", {"role": "worker", "backend": "codex",
+                                                          "model": "gpt-6-luna", "effort": "low"})
+    assert (models["worker"]["codex"]["kept_by_existing"], models["worker"]["codex"]["chosen_for_existing"]) == (1, 1)
+    assert [await started(item) for item in (worker, other)] == [("gpt-6.1-sol", "ultra"), ("gpt-6-astra", "xhigh")]
+    # Cleared, it takes the role's current choice, not one kept from before.
+    cleared = await command(hub, "worker.select_model", {"worker_id": worker["id"], "model": None, "effort": None})
+    assert cleared["own"] is False and cleared["next_conversation"] == {"model": "gpt-6-luna", "effort": "low"}
+    # A role's choice applied to existing workers replaces their own.
+    await command(hub, "worker.select_model", {"worker_id": worker["id"], "model": "gpt-6-sol", "effort": "high"})
+    await command(hub, "runtime.set_role_model", {"role": "worker", "backend": "codex", "model": "gpt-6-luna",
+                                                  "effort": "medium", "apply_to_existing": True})
+    assert {await started(item) for item in (worker, other)} == {("gpt-6-luna", "medium")}
+    # On Claude, Claude Code's effort levels.
+    claude = await command(hub, "worker.register", {"backend": "claude"})
+    assert (await command(hub, "worker.select_model", {"worker_id": claude["id"], "model": "claude-fable-5-2",
+                                                       "effort": "max"}))["backend"] == "claude"
+    assert await started(claude) == ("claude-fable-5-2", "max")
+
+
+async def test_the_backend_status_lists_the_claude_models_and_efforts(hub):
+    status = await hub.backend_status()
+    models = [item["id"] for item in status["claude_models"]]
+    assert models[:4] == ["claude-fable-5-2", "claude-opus-5-5", "claude-sonnet-5-5", "claude-haiku-5-5"]
+    assert {"id": "claude-fable-5-2", "name": "Claude Fable 5.2"} in status["claude_models"]
+    assert status["claude_efforts"] == ["low", "medium", "high", "xhigh", "max"]
+
+
+async def test_a_workers_own_choice_is_checked(hub):
+    worker = await command(hub, "worker.register")
+    reviewer = await command(hub, "worker.register", {"kind": "review"})
+    claude = await command(hub, "worker.register", {"backend": "claude"})
+    for payload in ({"worker_id": reviewer["id"], "model": "gpt-6-astra", "effort": "high"},  # Workers only.
+                    {"worker_id": worker["id"], "model": "gpt-6-astra", "effort": None},  # Both or neither.
+                    {"worker_id": worker["id"], "model": "two words", "effort": "high"},
+                    {"worker_id": claude["id"], "model": "claude-opus-5-5", "effort": "ultra"}):
+        with pytest.raises(HubError):
+            await command(hub, "worker.select_model", payload)
+    with pytest.raises(HubError):
+        await command(hub, "worker.select_model", {"worker_id": worker["id"], "model": "x", "effort": "high"},
+                      role=Role.RUNNER)
 
 
 def test_a_conversation_bound_before_its_own_settings_keeps_the_projects_by_role():
@@ -243,26 +306,6 @@ async def test_session_limits_change_while_running(hub):
     for sessions in (-2, 2000, "3", True):
         with pytest.raises(HubError):
             await command(hub, "runtime.set_concurrency", {"backend": "codex", "sessions": sessions})
-
-
-async def test_limits_saved_when_0_set_no_limit_keep_their_meaning(tmp_path):
-    initialize(tmp_path, CONFIG)
-    hub = Hub(tmp_path)
-    await hub.backend_status()
-    # Saved before -1 meant no limit, when the table held them and 0 meant no limit.
-    await hub.db.call(lambda c: c.executemany("INSERT INTO concurrency_preferences VALUES(?,?,?)",
-                                              [("codex", 0, 1), ("claude", 5, 2)]), write=True)
-    await hub.close()
-    hub = Hub(tmp_path)
-    try:
-        sessions = (await hub.backend_status())["sessions"]
-        assert [(sessions[name]["limit"], sessions[name]["source"]) for name in ("codex", "claude")] == [
-            (None, "operator"), (5, "operator")]
-        assert await hub.db.read(lambda c: c.execute("SELECT COUNT(*) FROM concurrency_preferences").fetchone()[0]) == 0
-        await command(hub, "runtime.set_concurrency", {"backend": "codex", "sessions": 0})
-        assert (await hub.backend_status())["sessions"]["codex"]["limit"] == 0
-    finally:
-        await hub.close()
 
 
 async def test_an_activation_opens_its_conversation_with_its_own_settings(tmp_path, monkeypatch):

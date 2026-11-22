@@ -6,7 +6,10 @@ moves to, and each account's number of concurrent sessions. Every model, effort 
 choice applies only to conversations that begin after it. A role's new model and effort reach
 the new conversations of workers that already exist only when the operator applies them to
 existing workers; otherwise each of those keeps, for its new conversations on that backend,
-what they started with until then (worker_kept_models). A conversation keeps the
+what they started with until then (worker_kept_models). The operator may also choose one
+worker's own model and effort on its current backend (worker_model_choices, ordinary workers
+only); it applies to that worker's next conversations there, before any kept or role choice,
+until the operator clears it or applies a role's choice to existing workers. A conversation keeps the
 backend, model and effort it began with for as long as it is continued, after an interruption
 too. A worker that asked to move to the other backend is admitted only on that account: its
 next session waits for a free, unheld session there, and that activation continues its task in
@@ -25,38 +28,20 @@ import re
 import time
 from typing import TYPE_CHECKING, Any, get_args
 
+from .account_profiles import MODEL_LIMIT
 from .errors import HubError
 from .models import BACKENDS, Actor, Effort, Role
 
-# session_limits holds each account's limit as the operator set it (-1: no limit). It replaced
-# concurrency_preferences, in which 0 set no limit and -1 could not be stored: that table's rows
-# move to it once, 0 becoming -1, and it stays empty.
-# role_models holds each role's choice. It replaced role_model_preferences, in which reviewers and
-# the Integrator shared the review row: that table's rows move to it once, the review row giving
-# the Integrator its own as well, and it stays empty.
+# role_models holds each role's choice, and session_limits each account's limit as the operator
+# set it (-1: no limit).
 SESSION_SETTINGS_SCHEMA = """
-CREATE TABLE IF NOT EXISTS role_model_preferences(
- role TEXT NOT NULL CHECK(role IN ('worker','review')),
- backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),
- model TEXT,effort TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY(role,backend));
 CREATE TABLE IF NOT EXISTS role_models(
  role TEXT NOT NULL CHECK(role IN ('worker','review','integrator')),
  backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),
  model TEXT,effort TEXT,updated_at INTEGER NOT NULL,PRIMARY KEY(role,backend));
-INSERT OR IGNORE INTO role_models(role,backend,model,effort,updated_at)
- SELECT role,backend,model,effort,updated_at FROM role_model_preferences;
-INSERT OR IGNORE INTO role_models(role,backend,model,effort,updated_at)
- SELECT 'integrator',backend,model,effort,updated_at FROM role_model_preferences WHERE role='review';
-DELETE FROM role_model_preferences;
 CREATE TABLE IF NOT EXISTS session_limits(
  backend TEXT PRIMARY KEY CHECK(backend IN ('codex','claude')),
  sessions INTEGER NOT NULL CHECK(sessions>=-1),updated_at INTEGER NOT NULL);
-CREATE TABLE IF NOT EXISTS concurrency_preferences(
- backend TEXT PRIMARY KEY CHECK(backend IN ('codex','claude')),
- sessions INTEGER NOT NULL CHECK(sessions>=0),updated_at INTEGER NOT NULL);
-INSERT OR IGNORE INTO session_limits(backend,sessions,updated_at)
- SELECT backend,CASE WHEN sessions=0 THEN -1 ELSE sessions END,updated_at FROM concurrency_preferences;
-DELETE FROM concurrency_preferences;
 CREATE TABLE IF NOT EXISTS worker_backend_requests(
  worker_id TEXT PRIMARY KEY REFERENCES workers(id),
  backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),requested_at INTEGER NOT NULL);
@@ -64,6 +49,10 @@ CREATE TABLE IF NOT EXISTS worker_kept_models(
  worker_id TEXT NOT NULL REFERENCES workers(id),
  backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),
  model TEXT,effort TEXT,kept_at INTEGER NOT NULL,PRIMARY KEY(worker_id,backend));
+CREATE TABLE IF NOT EXISTS worker_model_choices(
+ worker_id TEXT NOT NULL REFERENCES workers(id),
+ backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),
+ model TEXT NOT NULL,effort TEXT NOT NULL,chosen_at INTEGER NOT NULL,PRIMARY KEY(worker_id,backend));
 """
 # Each role has its own choice; reviewers and the Integrator run on Codex.
 ROLES = {"ordinary": "worker", "review": "review", "integrator": "integrator"}
@@ -84,6 +73,18 @@ SESSION_BACKEND = (
     "ELSE w.backend END")
 
 
+def _model_name(model: Any) -> bool:
+    return (isinstance(model, str) and bool(model.strip()) and len(model) <= 200
+            and not any(ch.isspace() for ch in model))
+
+
+def _effort_level(backend: str, effort: Any) -> bool:
+    """Claude Code takes the Effort levels; Codex lists each model's own in its catalog."""
+    if backend == "claude":
+        return effort in get_args(Effort)
+    return isinstance(effort, str) and bool(CODEX_EFFORT.fullmatch(effort))
+
+
 def bound_settings(worker: dict) -> dict | None:
     """The model and effort the worker's current conversation began with; None without one."""
     if not worker.get("thread_id"):
@@ -97,7 +98,7 @@ def bound_settings(worker: dict) -> dict | None:
         return {"model": settings.get("model"), "effort": settings["effort"]}
     profile = binding.get("codex_profile") if isinstance(binding, dict) else None
     if isinstance(profile, dict) and profile.get("effort"):
-        # Bound before conversations kept their own settings: the project's, by role.
+        # A binding without settings of its own records the project's, by role.
         return {"model": profile.get("model"),
                 "effort": profile.get(ROLE_EFFORT_KEYS.get(str(worker.get("kind")), "effort")) or profile["effort"]}
     return None
@@ -139,8 +140,8 @@ class SessionSettings:
 
     def _configured_role(self, kind: str, backend: str) -> dict:
         """What project.toml chooses for this role on this backend: workers in [codex] or
-        [claude], reviewers in [reviewers], the Integrator in [integrator] (or the older
-        review_effort and integrator_effort). None for what it leaves open."""
+        [claude], reviewers in [reviewers], the Integrator in [integrator] (or review_effort and
+        integrator_effort in the backend's section). None for what it leaves open."""
         config = self.config.backend_config(backend)
         if kind in ("review", "integrator"):
             section = self.config.reviewers if kind == "review" else self.config.integrator
@@ -149,11 +150,15 @@ class SessionSettings:
 
     def _new_session_settings(self, c, kind: str, backend: str, worker_id: str | None = None) -> dict:
         """The model and effort a new conversation of this role starts with on this backend; for
-        a worker that kept earlier ones, those. None where neither the operator nor project.toml
-        chose."""
+        a worker with its own choice, that; for one that kept earlier ones, those. None where
+        neither the operator nor project.toml chose."""
         role = ROLES.get(kind)
-        row = c.execute("SELECT model,effort FROM worker_kept_models WHERE worker_id=? AND backend=?",
-                        (worker_id, backend)).fetchone() if worker_id else None
+        row = None
+        if worker_id:
+            row = (c.execute("SELECT model,effort FROM worker_model_choices WHERE worker_id=? AND backend=?",
+                             (worker_id, backend)).fetchone()
+                   or c.execute("SELECT model,effort FROM worker_kept_models WHERE worker_id=? AND backend=?",
+                                (worker_id, backend)).fetchone())
         if row is None and role:
             row = c.execute("SELECT model,effort FROM role_models WHERE role=? AND backend=?",
                             (role, backend)).fetchone()
@@ -163,19 +168,24 @@ class SessionSettings:
 
     def _role_models(self, c) -> dict:
         """Each role's model and effort per backend for new conversations: the operator's
-        choice, else the project configuration; and how many existing workers keep earlier ones."""
+        choice, else the project configuration; how many existing workers keep earlier ones, and
+        how many have their own (which also keeps them from the role's)."""
         saved = {(row["role"], row["backend"]) for row in c.execute("SELECT role,backend FROM role_models")}
-        kept: dict[tuple[str, str], int] = {}
-        for row in c.execute("SELECT w.kind,k.backend,COUNT(*) AS count FROM worker_kept_models k JOIN workers w "
-                             "ON w.id=k.worker_id AND w.backend=k.backend WHERE w.work_intention<>'retired' "
-                             "AND w.state<>'retired' GROUP BY w.kind,k.backend"):
-            if row["kind"] in ROLES:
-                key = (ROLES[row["kind"]], row["backend"])
-                kept[key] = kept.get(key, 0) + row["count"]
+        counts: dict[str, dict[tuple[str, str], int]] = {"kept": {}, "own": {}}
+        for name, table in (("kept", "worker_kept_models"), ("own", "worker_model_choices")):
+            for row in c.execute(f"SELECT w.kind,k.backend,COUNT(*) AS count FROM {table} k JOIN workers w "
+                                 "ON w.id=k.worker_id AND w.backend=k.backend WHERE w.work_intention<>'retired' "
+                                 "AND w.state<>'retired' AND NOT EXISTS(SELECT 1 FROM worker_model_choices o WHERE "
+                                 f"o.worker_id=k.worker_id AND o.backend=k.backend AND '{name}'='kept') "
+                                 "GROUP BY w.kind,k.backend"):
+                if row["kind"] in ROLES:
+                    key = (ROLES[row["kind"]], row["backend"])
+                    counts[name][key] = counts[name].get(key, 0) + row["count"]
         return {role: {backend: {**self._new_session_settings(c, kind, backend),
                                  "source": "operator" if (role, backend) in saved
                                  else "config" if any(self._configured_role(kind, backend).values()) else None,
-                                 "kept_by_existing": kept.get((role, backend), 0)}
+                                 "kept_by_existing": counts["kept"].get((role, backend), 0),
+                                 "chosen_for_existing": counts["own"].get((role, backend), 0)}
                        for backend in ROLE_BACKENDS[role]}
                 for role, kind in (("worker", "ordinary"), ("review", "review"), ("integrator", "integrator"))}
 
@@ -251,10 +261,9 @@ class SessionSettings:
 
     def _admission_backend(self, c, worker_id: str, kind: str | None, backend: str) -> str | None:
         """The account an ordinary worker's next session needs: the backend it asked to move to,
-        else its own. A worker waiting to move never takes a session on the account it leaves:
-        while its current conversation keeps it there (_switch_blocked) it waits (None), and it
-        moves once that settles. In the Linux pilot 543 Codex workers asked to move to Claude; one
-        admitted on Codex because a validation in its conversation was still open ran there."""
+        else its own. A worker waiting to move never takes a session on the account it leaves: while
+        its current conversation keeps it there (_switch_blocked) it waits (None), and it moves once
+        that settles."""
         if kind != "ordinary":
             return backend
         row = c.execute("SELECT backend FROM worker_backend_requests WHERE worker_id=?", (worker_id,)).fetchone()
@@ -292,11 +301,9 @@ class SessionSettings:
             if backend not in ROLE_BACKENDS[role]:
                 raise HubError("INVALID_INPUT", "Reviewers and the Integrator run on Codex" if role != "worker"
                                else "Expected the codex or claude backend", 422)
-            if model is not None and (not isinstance(model, str) or not model.strip() or len(model) > 200
-                                      or any(ch.isspace() for ch in model)):
+            if model is not None and not _model_name(model):
                 raise HubError("INVALID_INPUT", "Expected a model name, or null for the project's", 422)
-            if effort is not None and (effort not in get_args(Effort) if backend == "claude"
-                                       else not isinstance(effort, str) or not CODEX_EFFORT.fullmatch(effort)):
+            if effort is not None and not _effort_level(backend, effort):
                 raise HubError("INVALID_INPUT", "Expected an effort level, or null for the project's", 422)
             existing = p.get("apply_to_existing", False)
             if not isinstance(existing, bool):
@@ -310,18 +317,28 @@ class SessionSettings:
                           "ON CONFLICT(role,backend) DO UPDATE SET model=excluded.model,effort=excluded.effort,"
                           "updated_at=excluded.updated_at", (role, backend, model, effort, self.clock()))
             if existing:
-                c.execute(f"DELETE FROM worker_kept_models WHERE backend=? AND worker_id IN "
-                          f"(SELECT id FROM workers WHERE kind IN ({','.join('?' * len(kinds))}))", (backend, *kinds))
+                # Existing workers' next conversations take the role's choice, over any they kept
+                # or were given one by one.
+                for table in ("worker_kept_models", "worker_model_choices"):
+                    c.execute(f"DELETE FROM {table} WHERE backend=? AND worker_id IN "
+                              f"(SELECT id FROM workers WHERE kind IN ({','.join('?' * len(kinds))}))", (backend, *kinds))
             else:
                 # Workers on this backend now keep what their new conversations started with until
-                # now; one that already keeps earlier choices keeps those. A worker that moves here
-                # later starts with the current choice.
+                # now; one that already keeps earlier choices, or has its own, keeps those. A worker
+                # that moves here later starts with the current choice.
                 for kind in kinds:
                     if self._new_session_settings(c, kind, backend) != before[kind]:
                         c.execute("INSERT OR IGNORE INTO worker_kept_models(worker_id,backend,model,effort,kept_at) "
-                                  "SELECT id,?,?,?,? FROM workers WHERE kind=? AND backend=? "
-                                  "AND work_intention<>'retired' AND state<>'retired'",
+                                  "SELECT id,?,?,?,? FROM workers w WHERE kind=? AND backend=? "
+                                  "AND work_intention<>'retired' AND state<>'retired' AND NOT EXISTS("
+                                  "SELECT 1 FROM worker_model_choices o WHERE o.worker_id=w.id AND o.backend=w.backend)",
                                   (backend, before[kind]["model"], before[kind]["effort"], self.clock(), kind, backend))
+            if backend == "codex" and any(self._new_session_settings(c, kind, backend)["model"] != before[kind]["model"]
+                                          for kind in kinds):
+                # A profile set aside for refusing a model may offer the one chosen now
+                # (account_profiles.MODEL_LIMIT): its next use is tried again.
+                c.execute("DELETE FROM codex_profile_limits WHERE limit_type=?", (MODEL_LIMIT,))
+                c.execute("DELETE FROM codex_profile_walk")
             self._event(c, "runtime.role_model_selected", "runtime",
                         {"role": role, "backend": backend, "model": model, "effort": effort,
                          "apply_to_existing": existing})
@@ -345,6 +362,34 @@ class SessionSettings:
             view = self._session_limits_view(c)
             self._session_limits = None  # Read again once this change is committed.
             return view
+        if name == "worker.select_model":
+            self._normalize_worker_fields(c, p, "worker_id")
+            worker = self._get(c, "workers", p["worker_id"])
+            model, effort, backend = p.get("model"), p.get("effort"), worker["backend"]
+            if worker["kind"] != "ordinary":
+                raise HubError("INVALID_INPUT", "Only workers have their own model; reviewers and the Integrator "
+                               "follow their role's choice", 422)
+            if worker["work_intention"] == "retired" or worker["state"] == "retired":
+                raise HubError("WORKER_RETIRED", "A retired worker starts no new conversation", 409)
+            if (model is None) != (effort is None):
+                raise HubError("INVALID_INPUT", "Choose both a model and an effort, or neither to use the role's", 422)
+            if model is not None and not _model_name(model):
+                raise HubError("INVALID_INPUT", "Expected a model name", 422)
+            if effort is not None and not _effort_level(backend, effort):
+                raise HubError("INVALID_INPUT", "Expected an effort level", 422)
+            if model is None:
+                c.execute("DELETE FROM worker_model_choices WHERE worker_id=? AND backend=?", (worker["id"], backend))
+            else:
+                c.execute("INSERT INTO worker_model_choices(worker_id,backend,model,effort,chosen_at) VALUES(?,?,?,?,?) "
+                          "ON CONFLICT(worker_id,backend) DO UPDATE SET model=excluded.model,effort=excluded.effort,"
+                          "chosen_at=excluded.chosen_at", (worker["id"], backend, model, effort, self.clock()))
+            # Its own choice replaces what it kept; without one it takes the role's current choice.
+            c.execute("DELETE FROM worker_kept_models WHERE worker_id=? AND backend=?", (worker["id"], backend))
+            self._event(c, "worker.model_selected", worker["id"],
+                        {"backend": backend, "model": model, "effort": effort}, worker_id=worker["id"])
+            return {"worker_id": worker["id"], "backend": backend, "own": model is not None,
+                    "next_conversation": self._new_session_settings(c, worker["kind"], backend, worker["id"]),
+                    "current_conversation": bound_settings(worker)}
         if name == "worker.select_backend":
             self._normalize_worker_fields(c, p, "worker_id")
             worker = self._get(c, "workers", p["worker_id"])

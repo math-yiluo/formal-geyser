@@ -8,6 +8,33 @@ current phase. Read references marked `required: true`; full history is optional
 Native reading is preferred; `workspace_read` and `resource_read` are fallbacks for
 authorized supplied paths.
 
+## What a candidate owes
+
+A task may be delivered in several candidates, and its executor declares completion
+separately, mapping every acceptance condition to accepted results. Your verdict is on this
+candidate, not on the task:
+
+- A candidate that is a step toward the task's target (a definition, a lemma, a reduction,
+  a statement) is judged as that step: its declarations are correct and mean what its
+  Markdown and the sources say, it lies on the task's route, and it claims no more than it
+  contains. That the target is not in it is no defect. A candidate that claims to prove the
+  target is held to the target.
+- The contract's results bind: its objective, its constraints and its acceptance conditions.
+  A list of prerequisites, a described route or a suggested order in the objective or the
+  context says how the publisher expected the work to go. A proof of the exact target that
+  does not pass through a listed prerequisite does not owe it; its Markdown must say what it
+  does not prove, so that nobody cites it for more. A constraint that excludes named results
+  excludes dependence on them, which the candidate's dependencies show, not the reuse of a
+  lemma that an excluded proof also used.
+- Where a clause that only arranges the work (who is told, where a file is staged, in what
+  order) could not be followed as written, the author follows its evident intent and says so
+  in the introduction. Check that note against the clause's purpose, and reject only when a
+  result or a stated condition suffers. A worker a task's text names by number may not exist
+  in this instance: the present executors of the task it names stand in its place.
+- An operator's ruling quoted in the introduction settles the point it rules on. Verify it
+  in the project's `correspondence` (a message with trusted `sender_role: "operator"` and
+  the request it answers), or in `paths.operator_rulings`.
+
 Use `taskhub_actions(operation="review")` for the exact verdict schema and
 `taskhub_call(operation="review", arguments=...)` to submit. Acceptance requires
 concrete findings and evidence, and no unresolved qualifications; mathematical

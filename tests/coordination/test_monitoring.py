@@ -639,19 +639,22 @@ def test_bounded_long_validation_is_attention_not_an_invented_failure():
     assert "driver_needs_attention" not in incidents
 
 
-def test_blocked_provider_reasons_and_wait_cycles_are_visible_without_mutation(project):
+def test_blocked_provider_reasons_and_requirement_cycles_are_visible_without_mutation(project):
     path = project / ".task-based" / "state.sqlite3"
     helper = TaskContract(
         title="Helper record", objective="Review a software prerequisite",
         requirements=[{
-            "key": "parent", "task_id": "task", "task_revision": 1, "policy": "general.manual@1",
+            "key": "parent", "task_id": "task", "task_revision": 1,
         }],
     )
-    predicate = {"mode": "all", "requirements": [{
-        "key": "helper", "task_id": "helper", "task_revision": 1, "policy": "general.manual@1",
-    }]}
+    parent = TaskContract(
+        title="Parent record", objective="Use the helper record",
+        requirements=[{"key": "helper", "task_id": "helper", "task_revision": 1}],
+    )
     with sqlite3.connect(path) as connection:
         connection.execute("UPDATE tasks SET state='waiting',active_attempt=NULL WHERE id='task'")
+        connection.execute("UPDATE task_revisions SET contract_json=? WHERE task_id='task'",
+                           (parent.model_dump_json(),))
         connection.execute("UPDATE workers SET state='suspended',active_attempt=NULL")
         connection.execute("UPDATE attempts SET ended_at=2000,state='suspended'")
         connection.execute("UPDATE turn_intents SET state='completed'")
@@ -661,11 +664,6 @@ def test_blocked_provider_reasons_and_wait_cycles_are_visible_without_mutation(p
         connection.execute("INSERT INTO task_revisions VALUES(?,?,?,?)", (
             "helper", 1, helper.model_dump_json(), "helper-hash",
         ))
-        connection.execute(
-            "INSERT INTO continuations(id,task_id,task_revision,preferred_worker,predicate_json,"
-            "checkpoint_json,state,origin_attempt,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-            ("continuation", "task", 1, "worker", json.dumps(predicate), "{}", "waiting", "attempt", 2000),
-        )
     database = read_database(project, "run")
     assert database["dependency_cycles"] == [["helper", "task"]]
     blocked = next(row for row in database["tasks"] if row["id"] == "helper")
@@ -696,7 +694,7 @@ def test_missing_input_artifacts_are_explicit_in_blocked_task_summary(project):
 def test_a_requirement_on_a_rejected_artifact_is_met_by_its_accepted_correction(project):
     path = project / ".task-based" / "state.sqlite3"
     contract = TaskContract(title="Software requirement", objective="Use a corrected software result",
-                            requirements=[{"key": "result", "artifact_id": "first", "policy": "general.manual@1"}])
+                            requirements=[{"key": "result", "artifact_id": "first"}])
     with sqlite3.connect(path) as connection:
         connection.execute("UPDATE tasks SET state='ready',active_attempt=NULL WHERE id='task'")
         connection.execute("UPDATE task_revisions SET contract_json=? WHERE task_id='task'",

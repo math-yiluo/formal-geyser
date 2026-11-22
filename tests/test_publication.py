@@ -14,8 +14,7 @@ from tests.conftest import FakeHub
 def metadata_task(policy):
     contract = TaskContract(title="Synthetic metadata review", objective="Inspect a software fixture.",
                             domain="lean", acceptance_policy=policy)
-    return {"id": "task-1", "revision": 1, "contract": contract.model_dump(mode="json"),
-            "collaboration": {"mode": "collaborative"}}
+    return {"id": "task-1", "revision": 1, "contract": contract.model_dump(mode="json")}
 
 
 @pytest.mark.parametrize("kind", ["source", "specification", "statement-binding", "obligation", "review"])

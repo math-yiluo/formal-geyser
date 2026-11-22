@@ -94,26 +94,6 @@ async def test_without_idle_workers_each_open_task_gets_a_new_worker_at_once(hub
     assert await decisions(hub) == []  # No idle worker, so nothing to decide.
 
 
-async def test_a_carried_over_worker_is_offered_with_the_tasks_it_brought(hub):
-    run = await command(hub, "run.start")
-    local = await idle_after(hub, run, "Lemma on valuations")
-    carried = await command(hub, "worker.register")
-    imported = await command(hub, "worker.import_history", {
-        "worker_id": carried["id"], "tasks": ["Henselian fields", "  Local class field theory  "]})
-    assert imported["tasks"] == ["Henselian fields", "Local class field theory"]
-    # Its own executions come first; an imported title it executed here again is not repeated.
-    await command(hub, "worker.import_history", {"worker_id": local["id"], "tasks": ["Lemma on valuations", "Older work"]})
-    await publish(hub, "Valuation estimates")
-    intent = await assignment_intent(hub, run)
-    offered = {item["worker_id"]: item["previous_tasks"] for item in intent["candidates"]["workers"]}
-    assert offered == {local["id"]: ["Lemma on valuations", "Older work"],
-                       carried["id"]: ["Henselian fields", "Local class field theory"]}
-    for tasks in (["Too many"] * 11, [""], "not a list"):
-        with pytest.raises(HubError) as refused:
-            await command(hub, "worker.import_history", {"worker_id": carried["id"], "tasks": tasks})
-        assert refused.value.code == "INVALID_INPUT"
-
-
 async def test_one_decision_chooses_an_idle_worker_who_starts_a_new_conversation(hub, monkeypatch):
     run = await command(hub, "run.start")
     expert = await idle_after(hub, run, "Lemma on valuations")
@@ -237,6 +217,8 @@ async def test_the_operator_chooses_the_decision_model(hub):
     chosen = await command(hub, "runtime.set_decision_model", {"model": "gpt-6.1-mini", "effort": "medium"})
     assert chosen == {"model": "gpt-6.1-mini", "effort": "medium", "source": "operator"}
     assert (await hub.backend_status())["decision_model"] == chosen
+    # Codex's models advertise ultra too.
+    assert (await command(hub, "runtime.set_decision_model", {"model": "gpt-6.1-sol", "effort": "ultra"}))["effort"] == "ultra"
     for invalid in ({"model": ""}, {"model": "two words"}, {"model": "gpt", "effort": "huge"}):
         with pytest.raises(HubError):
             await command(hub, "runtime.set_decision_model", invalid)

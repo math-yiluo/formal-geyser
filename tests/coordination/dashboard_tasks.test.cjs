@@ -2,7 +2,7 @@
 
 const assert = require('node:assert/strict');
 const {test} = require('node:test');
-const {TaskBrowserStore, workerStateLabel, workerTaskPrefix, preserveDisclosures, admissionLabel} =
+const {TaskBrowserStore, workerStateLabel, workerTaskPrefix, preserveDisclosures, admissionLabel, awaitedLabel} =
   require('../../src/formal_geyser/coordination/dashboard.js');
 
 function deferred() {
@@ -295,4 +295,22 @@ test('a task shows its place in admission while it is unfinished and not a revie
   assert.equal(admissionLabel(task('a', 1, {admission: placed, state: 'done'})), '');
   assert.equal(admissionLabel(task('a', 1, {admission: placed, contract: {title: 'Review', kind: 'review'}})), '');
   assert.equal(admissionLabel(task()), '');
+});
+
+test('a task says which tasks wait on it and where that puts its opening', () => {
+  const place = {priority: 1, contract_priority: 1, operator_priority: null, pinned_at: null,
+    awaited_by: [], awaited_count: 0, awaited_pinned_at: null};
+  const awaited = extras => task('a', 1, {admission: {...place, ...extras}});
+  assert.equal(awaitedLabel(awaited({})), '');
+  assert.equal(awaitedLabel(task('a', 1, {admission: {priority: 1, pinned_at: null}})), '');  // The overview's summary.
+  assert.equal(awaitedLabel(awaited({awaited_by: [5067], awaited_count: 1})),
+    'Awaited by Task 5067: its opening for a worker goes before those of tasks nobody waits on.');
+  assert.equal(awaitedLabel(awaited({awaited_by: [5067, 12, 40], awaited_count: 3, awaited_pinned_at: 9})),
+    "Awaited by Task 5067 and 2 more, a pinned task among them: its opening for a worker goes right after the pinned tasks'.");
+  // A pinned task goes by its own pin.
+  assert.equal(awaitedLabel(awaited({awaited_by: [5067, 12], awaited_count: 2, pinned_at: 5})), 'Awaited by Task 5067 and 1 more.');
+  // A waiting task without a number is counted.
+  assert.equal(awaitedLabel(awaited({awaited_count: 2})),
+    'Awaited by 2 tasks: its opening for a worker goes before those of tasks nobody waits on.');
+  assert.equal(awaitedLabel(task('a', 1, {admission: {...place, awaited_by: [3], awaited_count: 1}, state: 'done'})), '');
 });

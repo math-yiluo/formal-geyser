@@ -29,7 +29,7 @@ def test_examples_validate_against_file_schema_operation_schema_and_gateway():
     gateway = next(tool["inputSchema"] for tool in dynamic_tools()
                    if tool["name"] == "taskhub_call")
     for name, example in operation_examples().items():
-        operation = name.removesuffix("-optional-extension")
+        operation = name.removesuffix("-optional-extension").removesuffix("-published-in-library")
         Draft202012Validator(operation_schema(operation)).validate(example)
         Draft202012Validator(catalog[operation]).validate(example)
         Draft202012Validator(gateway).validate({"operation": operation, "arguments": example})
@@ -44,10 +44,23 @@ def test_examples_validate_against_file_schema_operation_schema_and_gateway():
     {"objective": {"explanation": "Complete.", "artifact_ids": []}},
     {"objective": {"explanation": "Complete.", "artifact_ids": [3]}},
     {"objective": {"explanation": "Complete.", "results": [{"artifact_id": "accepted-artifact-id"}]}},
+    {"objective": {"explanation": "Complete."}},
+    {"objective": {"explanation": "Complete.", "library": []}},
+    {"objective": {"explanation": "Complete.", "library": [{"path": "Project/Target.lean"}]}},
+    {"objective": {"explanation": "Complete.", "library": ["Project.target"]}},
 ])
 def test_evidence_reference_rejects_non_actionable_authored_maps(mapping):
     with pytest.raises(ValidationError):
         Draft202012Validator(operation_schema("completion-evidence")).validate(mapping)
+
+
+def test_a_condition_may_name_declarations_of_the_published_library_in_place_of_artifacts():
+    reference = {"path": "Project/Topic/TargetProof.lean", "declaration": "Project.Topic.target"}
+    validator = Draft202012Validator(operation_schema("completion-evidence"))
+    validator.validate({"objective": {"explanation": "Already published.", "library": [reference]}})
+    validator.validate({"objective": {"explanation": "Both.", "artifact_ids": ["result-id"], "library": [reference]}})
+    Draft202012Validator(operation_schema("completion-resolution")).validate(
+        {"acceptance:0": {"outcome": "satisfied", "explanation": "Already published.", "library": [reference]}})
 
 
 @pytest.mark.parametrize("entry", [

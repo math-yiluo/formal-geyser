@@ -53,16 +53,21 @@ def sandbox_blocker() -> str | None:
 
 def protected_reads(codex_home: str | Sequence[str] | None, claude_home: str | Sequence[str] | None) -> list[str]:
     """What no sandboxed command may read: the user's runtime directory (the operator tokens,
-    the systemd and D-Bus sockets), each backend's stored sign-in (every profile's), and
-    Windows drives."""
+    the systemd and D-Bus sockets), each backend's stored sign-in (every profile's), the Claude
+    Console and OpenAI API keys' directories, and Windows drives."""
+    from .claude_profiles import API_KEYS, OPENAI_KEYS
+
     def homes(value: str | Sequence[str] | None) -> list[str | None]:
         listed: list[str | None] = [value] if isinstance(value, str) else [*(value or ())]
         return listed or [None]  # The backend's own default directory.
+    claude_homes = [Path(home).expanduser() if home else Path.home() / ".claude" for home in homes(claude_home)]
     candidates = [Path(os.environ.get("XDG_RUNTIME_DIR") or f"/run/user/{os.getuid()}"),
                   *((Path(home).expanduser() if home else Path.home() / ".codex") / "auth.json"
                     for home in homes(codex_home)),
-                  *((Path(home).expanduser() if home else Path.home() / ".claude") / ".credentials.json"
-                    for home in homes(claude_home)),
+                  *(home / ".credentials.json" for home in claude_homes),
+                  # The whole directory, which exists before any key is written (account_profiles.api_key_state).
+                  *(home / API_KEYS for home in claude_homes),
+                  *(home / OPENAI_KEYS for home in claude_homes),
                   *map(Path, windows_drives())]
     # A sandbox hides only what exists.
     return list(dict.fromkeys(str(path.resolve()) for path in candidates if path.exists()))

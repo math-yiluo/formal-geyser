@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from formal_geyser.coordination.models import TaskContract, ValidationReport
 
 from .build_verification import BUILD_POLICY, BuildVerifier
-from .mathematical_artifacts import snapshot_module_order, validate_snapshot_sources
+from .mathematical_artifacts import snapshot_module_order, source_work, validate_snapshot_sources
 from .publication import (
     PEER_POLICY,
     validate_metadata,
@@ -30,8 +29,8 @@ from .verification import DEVELOPMENT_POLICY, PROOF_POLICY, ProofVerifier
 def _storage_failure(error: OSError) -> str:
     """Why a check could not read its stored input. Validation reads a candidate only from the
     content store, never from paths the candidate names, so an operating-system error there is a
-    failing disk or store (in the Linux pilot a full disk failed every read), not a defect of the
-    candidate: the check is unavailable and runs again, instead of sending correct work back."""
+    failing disk or store, not a defect of the candidate: the check is unavailable and runs again,
+    instead of sending correct work back."""
     return f"The stored input could not be read: {type(error).__name__}: {error}"
 
 
@@ -50,6 +49,26 @@ class LeanPlugin:
         """The Lean service's jobs and the machine, for the dashboard; None when it is not running."""
         from .lean_service import client
         return await client.current_status(Path(hub.root))
+
+    async def resource_control(self, hub, action: str, payload: dict) -> dict:
+        """The operator's controls of the Lean service, from the dashboard: `settings` (names and
+        values, null to give one back to project.toml), `restart`, and for one job (`job_id`)
+        `pin`, `pause`, `threads`, `requeue` and `cancel`."""
+        import re
+
+        from .lean_service import client, control
+        root = Path(hub.root)
+        if action == "restart":
+            return await control.control(root, "restart")
+        connection = client.connect(root)
+        if action == "settings":
+            return await connection.control("/v1/settings", payload)
+        job = payload.get("job_id")
+        if action not in {"pin", "pause", "threads", "requeue", "cancel"} or not (
+                isinstance(job, str) and re.fullmatch(r"[0-9a-f]{32}", job)):
+            raise KeyError(action)
+        return await connection.control(f"/v1/jobs/{job}/{action}",
+                                        {name: value for name, value in payload.items() if name != "job_id"})
 
     def validate_review_report(self, artifact: dict, report: dict) -> None:
         from .publication import validate_semantic_review
@@ -190,8 +209,8 @@ class LeanPlugin:
         try:
             first = items[0]
             limits = await submission_limits(hub, first["task"], first["artifact"])
-            entries = await asyncio.to_thread(validate_snapshot_sources, hub.blobs, snapshot_sha, **limits)
-            modules = await asyncio.to_thread(snapshot_module_order, hub.blobs, entries)
+            entries = await source_work(validate_snapshot_sources, hub.blobs, snapshot_sha, **limits)
+            modules = await source_work(snapshot_module_order, hub.blobs, entries)
             if not modules:
                 return ValidationReport(verdict="accepted", policy=BUILD_POLICY,
                                         details={**details, "checked_modules": []})
@@ -231,8 +250,8 @@ class LeanPlugin:
         if artifact.get("snapshot"):
             try:
                 limits = await submission_limits(hub, task, artifact)
-                await asyncio.to_thread(self.validate_candidate_snapshot, hub, task, artifact, artifact["snapshot"],
-                                        limits=limits, stored=True)
+                await source_work(self.validate_candidate_snapshot, hub, task, artifact, artifact["snapshot"],
+                                  limits=limits, stored=True)
             except OSError as error:
                 return ValidationReport(verdict="unavailable", policy=contract.acceptance_policy,
                                         details={"reason": _storage_failure(error), "proof_accepted": False})

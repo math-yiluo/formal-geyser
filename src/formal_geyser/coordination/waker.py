@@ -7,26 +7,41 @@ since the subscription meets the wait's need. Its answer is one boolean per pair
 A wake ends the wait (Hub._end_subscription_wait): its worker reconsiders, told only that its
 subscribed task changed, and checks the Library itself. An answer outside the schema, or none in
 time, asks again, WAKE_ATTEMPTS times in all; then the decision waits for the operator as an
-uncertain helper, and the waits it judged go on waiting.
+uncertain helper, and the waits it judged go on waiting. A decision that a pause or a restart
+stops before it answers is asked again, as the same attempt, about the waits that still wait;
+one that failed by itself is asked again as the next attempt, WAKE_ATTEMPTS times in all. A
+decision whose input would be longer than WAKE_INPUT_CHARS becomes several, before any model call.
 """
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, get_args
 from uuid import uuid4
 
 from .errors import HubError
-from .models import Effort, Role
+from .models import CodexEffort, Role
 from .storage import canonical
 
 WAKE_ATTEMPTS = 5
+# A wake decision that recovery cancelled after a restart (faults.FaultIsolation._retry_quiet_helpers),
+# and the same decision once it was asked again (Waker._rewake_cancelled).
+WAKE_RETRY_REASON = "automatic_retry_after_error"
+WAKE_ASKED_AGAIN = "automatic_retry_asked_again"
+# A cancelled decision that is not asked again: it failed by itself WAKE_ATTEMPTS times.
+WAKE_GAVE_UP = (f"The waker failed {WAKE_ATTEMPTS} times; the waits it judged keep waiting until "
+                "their tasks publish again.")
+# The longest input one wake decision is given, in characters: under half of the 1,048,576 that
+# Codex accepts. A longer one is split (wake_parts, Waker._split_wake).
+WAKE_INPUT_CHARS = 500_000
 WAKE_INSTRUCTION = (
-    "Workers wait on other tasks. For each pair below, a waiting worker's need, in its own words, "
-    "and what the task it waits on has published to the Library since it began waiting: decide "
-    "whether the published results meet the need, so that the worker should wake and use them. "
-    "Wake only when they do; a worker woken too early is woken in vain. Answer only with one "
-    "boolean for each pair, under the pair's name.")
+    "Workers wait on other tasks. Each pair below gives a waiting worker's need, in its own words, "
+    "the task it waits on, and when it began waiting; each task lists what it has published to the "
+    "Library, with times. For each pair, decide whether what its task published since the pair "
+    "began waiting meets the need, so that the worker should wake and use it. Wake only when it "
+    "does; a worker woken too early is woken in vain. Answer only with one boolean for each pair, "
+    "under the pair's name.")
 WAKER_PREFERENCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS waker_preferences(
  id INTEGER PRIMARY KEY CHECK(id=1),model TEXT NOT NULL,effort TEXT NOT NULL,updated_at INTEGER NOT NULL);
@@ -45,7 +60,36 @@ def _pair_name(index: int) -> str:
 
 
 def _time(milliseconds: int) -> str:
-    return datetime.fromtimestamp(milliseconds / 1000, UTC).isoformat(timespec="minutes")
+    # To the second: a pair's start and its task's publications are compared.
+    return datetime.fromtimestamp(milliseconds / 1000, UTC).isoformat(timespec="seconds")
+
+
+def wake_parts(packet: dict, budget: int, render: Callable[[dict], str]) -> list[list[str]]:
+    """The pair names of the decisions a wake packet is split into, so that each one's input as
+    `render` writes it stays within `budget` characters: the whole packet when it fits; otherwise
+    in order, the pairs of one task together where they fit and else one by one, each part with
+    only its own pairs' tasks. A pair too long by itself is a part of its own."""
+    tasks = {task["task"]: task for task in packet["tasks"]}
+
+    def size(pairs: list[dict]) -> int:
+        named = dict.fromkeys(pair["task"] for pair in pairs)
+        return len(render({**packet, "tasks": [tasks[name] for name in named], "pairs": pairs}))
+    if size(packet["pairs"]) <= budget:
+        return [[pair["pair"] for pair in packet["pairs"]]]
+    groups: dict[str, list[dict]] = {}
+    for pair in packet["pairs"]:
+        groups.setdefault(pair["task"], []).append(pair)
+    parts: list[list[dict]] = []
+    current: list[dict] = []
+    for group in groups.values():
+        for unit in [group] if size(group) <= budget else [[pair] for pair in group]:
+            if current and size(current + unit) > budget:
+                parts.append(current)
+                current = []
+            current = current + unit
+    if current:
+        parts.append(current)
+    return [[pair["pair"] for pair in part] for part in parts]
 
 
 class Waker:
@@ -55,6 +99,7 @@ class Waker:
         clock: Any
         _get: Any
         _helper: Any
+        _scope_admits: Any
         _event: Any
         _new_worker: Any
         _role: Any
@@ -62,6 +107,7 @@ class Waker:
         _assignment_scope: Any
         _end_subscription_wait: Any
         _check_saved_helper_decision: Any
+        _latest_event: Any
         artifact: Any
 
     def _waker(self, c) -> str:
@@ -125,8 +171,8 @@ class Waker:
         if (not isinstance(model, str) or not model.strip() or len(model) > 200
                 or any(ch.isspace() for ch in model)):
             raise HubError("INVALID_INPUT", "Expected a model name", 422)
-        if effort not in get_args(Effort):
-            raise HubError("INVALID_INPUT", "Expected effort low, medium, high, xhigh or max", 422)
+        if effort not in get_args(CodexEffort):
+            raise HubError("INVALID_INPUT", "Expected effort low, medium, high, xhigh, max or ultra", 422)
         c.execute("INSERT INTO waker_preferences(id,model,effort,updated_at) VALUES(1,?,?,?) "
                   "ON CONFLICT(id) DO UPDATE SET model=excluded.model,effort=excluded.effort,"
                   "updated_at=excluded.updated_at", (model, effort, self.clock()))
@@ -150,11 +196,14 @@ class Waker:
         return await self.db.read(read)
 
     async def wake_packet(self, intent) -> dict:
-        """The decision's input: for each pair whose wait still waits, its name, the wait's need
-        and what the task published to the Library since the wait began. Read when the waker
-        runs, so it is current, and off the coordination writer."""
+        """The decision's input, read when the waker runs, so it is current, and off the
+        coordination writer. Each task waited on appears once (`task_1`, ...): its title and what
+        it published to the Library since the earliest of its waits here began (kind,
+        declaration, statement declaration, entry module, time). Each pair whose wait still
+        waits gives its name, the wait's need, its task and when the wait began."""
         def read(c):
-            pairs = []
+            pairs: list[dict] = []
+            tasks: dict[str, dict] = {}
             for index, pair in enumerate(intent["candidates"]["pairs"]):
                 wait = c.execute("SELECT predicate_json,created_at FROM continuations WHERE id=? AND state='waiting'",
                                  (pair["continuation_id"],)).fetchone()
@@ -162,28 +211,34 @@ class Waker:
                          if item["task_id"] == pair["task_id"]] if wait is not None else []
                 if not needs:
                     continue  # Its wait ended meanwhile.
-                title = c.execute("SELECT json_extract(v.contract_json,'$.title') FROM tasks t JOIN task_revisions v "
-                                  "ON v.task_id=t.id AND v.revision=t.current_revision WHERE t.id=?",
-                                  (pair["task_id"],)).fetchone()[0]
-                published = [dict(row) for row in c.execute(
+                task = tasks.get(pair["task_id"])
+                if task is None:
+                    title = c.execute("SELECT json_extract(v.contract_json,'$.title') FROM tasks t JOIN task_revisions v "
+                                      "ON v.task_id=t.id AND v.revision=t.current_revision WHERE t.id=?",
+                                      (pair["task_id"],)).fetchone()[0]
+                    task = tasks[pair["task_id"]] = {"task": f"task_{len(tasks) + 1}", "title": title,
+                                                     "since": wait["created_at"]}
+                task["since"] = min(task["since"], wait["created_at"])
+                pairs.append({"pair": _pair_name(index), "need": "\n".join(needs), "task": task["task"],
+                              "waiting_since": _time(wait["created_at"])})
+            for task_id, task in tasks.items():
+                task["published"] = [dict(row) for row in c.execute(
                     "SELECT p.candidate_id,a.kind,MIN(p.created_at) AS published_at FROM repository_publications p "
                     "JOIN candidate_bindings b ON b.artifact_id=p.candidate_id JOIN artifacts a ON a.id=p.candidate_id "
                     "WHERE b.task_id=? AND p.created_at>=? GROUP BY p.candidate_id ORDER BY published_at,p.candidate_id",
-                    (pair["task_id"], wait["created_at"]))]
-                pairs.append({"pair": _pair_name(index), "need": "\n".join(needs), "task_title": title,
-                              "published": published})
-            return pairs
-        pairs = await self.db.read(read)
-        for pair in pairs:
+                    (task_id, task.pop("since")))]
+            return list(tasks.values()), pairs
+        tasks, pairs = await self.db.read(read)
+        for task in tasks:
             entries = []
-            for row in pair.pop("published"):
+            for row in task.pop("published"):
                 data = (await self.artifact(row["candidate_id"])).get("data") or {}
-                entries.append({"artifact_id": row["candidate_id"], "kind": row["kind"],
+                entries.append({"kind": row["kind"],
                                 **{key: data[key] for key in ("declaration", "statement_declaration", "entry_module")
                                    if isinstance(data.get(key), str)},
-                                "task_title": pair["task_title"], "published_at": _time(row["published_at"])})
-            pair["published"] = entries
-        return {"instruction": WAKE_INSTRUCTION, "pairs": pairs}
+                                "published_at": _time(row["published_at"])})
+            task["published"] = entries
+        return {"instruction": WAKE_INSTRUCTION, "tasks": tasks, "pairs": pairs}
 
     def _complete_wake(self, c, intent_id, decision) -> dict:
         """Commit a wake decision: each pair answered true ends its wait. No decision (`None`)
@@ -227,9 +282,66 @@ class Waker:
     async def complete_wake(self, intent_id, decision) -> dict:
         return await self.db.call(lambda c: self._complete_wake(c, intent_id, decision), write=True)
 
-    def _wake_again(self, c, helper) -> None:
-        """A wake decision a pause stopped before it answered is asked again, as the same attempt."""
+    def _split_wake(self, c, intent_id, parts) -> dict:
+        """A decision whose input is too long for one model call (wake_parts) becomes one
+        decision for each part of its pairs, the same attempt, and ends without a model call."""
+        helper = self._helper(c, intent_id)
+        if helper["kind"] != "wake":
+            raise HubError("INVALID_INPUT", "Expected a wake decision", 422)
+        if helper["state"] == "completed":
+            return helper["result"]
+        if helper["state"] != "prepared":
+            raise HubError("HELPER_RECONCILIATION_REQUIRED", "Reconcile the decision before splitting it")
+        offer = helper["candidates"]
+        named = {_pair_name(index): pair for index, pair in enumerate(offer["pairs"])}
+        names = [name for part in parts for name in part]
+        if len(parts) < 2 or not all(parts) or len(set(names)) != len(names) or not set(names) <= set(named):
+            raise HubError("INVALID_INPUT", "Split a wake decision into two or more parts of its own pairs", 422)
+        asked = [self._request_wake(c, [], helper["run_id"], origin=offer.get("origin"), attempt=offer["attempt"],
+                                    pairs=[named[name] for name in part]) for part in parts]
+        result = {"outcome": "split", "next_helper_ids": asked}
+        c.execute("UPDATE helper_intents SET state='completed',result_json=?,ended_at=? WHERE id=?",
+                  (canonical(result), self.clock(), intent_id))
+        self._event(c, "wake.split", intent_id, result)
+        return result
+
+    async def split_wake(self, intent_id, parts) -> dict:
+        return await self.db.call(lambda c: self._split_wake(c, intent_id, parts), write=True)
+
+    def _wake_again(self, c, helper, attempt) -> str | None:
+        """A wake decision recovery cancelled is asked again, as `attempt`, about the waits that
+        still wait; None when none does."""
         offer = helper["candidates"]
         pairs = [pair for pair in offer["pairs"] if c.execute(
             "SELECT 1 FROM continuations WHERE id=? AND state='waiting'", (pair["continuation_id"],)).fetchone()]
-        self._request_wake(c, [], helper["run_id"], origin=offer.get("origin"), attempt=offer["attempt"], pairs=pairs)
+        return self._request_wake(c, [], helper["run_id"], origin=offer.get("origin"), attempt=attempt, pairs=pairs)
+
+    def _rewake_cancelled(self, c, run_id, scope=None) -> list[str]:
+        """Wake decisions that recovery cancelled before they answered
+        (FaultIsolation._retry_quiet_helpers) are asked again, once each, about the waits that still
+        wait. Such a decision then says it was asked again (WAKE_ASKED_AGAIN), so it is never asked
+        twice. Returns the new decisions.
+
+        One a pause or a restart stopped is asked again as the same attempt: that is no failure of
+        the waker. One that failed by itself (`helper.failed`: its input refused, its turn failed)
+        is asked again as the next attempt, and after WAKE_ATTEMPTS not again (WAKE_GAVE_UP,
+        `wake.held`)."""
+        asked = []
+        for row in c.execute("SELECT id,source_worker_id FROM helper_intents WHERE kind='wake' AND run_id=? "
+                             "AND state='cancelled' AND reason=? ORDER BY created_at,id",
+                             (run_id, WAKE_RETRY_REASON)).fetchall():
+            if not self._scope_admits(c, run_id, scope, row["source_worker_id"]):
+                continue
+            helper = self._helper(c, row["id"])
+            attempt = helper["candidates"]["attempt"]
+            failed = self._latest_event(c, row["id"], "helper.failed") is not None
+            if failed and attempt >= WAKE_ATTEMPTS:
+                c.execute("UPDATE helper_intents SET reason=? WHERE id=?", (WAKE_GAVE_UP, row["id"]))
+                self._event(c, "wake.held", row["id"], {"failure": "failed", "attempts": attempt})
+                continue
+            again = self._wake_again(c, helper, attempt + 1 if failed else attempt)
+            c.execute("UPDATE helper_intents SET reason=? WHERE id=?", (WAKE_ASKED_AGAIN, row["id"]))
+            self._event(c, "wake.asked_again", row["id"], {"next_helper_id": again})
+            if again is not None:
+                asked.append(again)
+        return asked

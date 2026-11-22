@@ -15,9 +15,10 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
+from . import pools
 from .errors import HubError
 from .models import Actor, Role, TaskContract, ValidationReport
-from .storage import canonical, collected_thread_call
+from .storage import canonical
 
 logger = logging.getLogger(__name__)
 
@@ -28,10 +29,16 @@ BATCH_DELAY_MS = 13 * 60 * 1000
 BATCH_THRESHOLD = 5
 BATCH_DELAY_MAX_MINUTES = 7 * 24 * 60
 BATCH_THRESHOLD_MAX = 1000
+# A contribution deferred for a fault of the service returns to the queue by itself once a batch of
+# mathematics has been published since, or after this long: if the fault lasts, it is deferred again.
+FAULT_RETRY_MS = 6 * 60 * 60 * 1000
+# An automatic retry that waits for other contributions is given up after this long: the deferral
+# then stands as an ordinary one, and the workers waiting on the contribution are told.
+RETRY_ABANDON_MS = 7 * 24 * 60 * 60 * 1000
 BATCH_STATES = ("collecting", "preparing", "prepared", "frozen", "validated", "validation_failed", "publishing", "published", "empty")
-# Integration checkouts no open batch uses, reclaimed in one pass: each is read in full first
-# (about 0.36 GB of Library in the Linux pilot on 2026-11-07). A preparation, which waits for
-# its pass, reclaims fewer; the driver's background passes take the rest.
+# Integration checkouts no open batch uses, reclaimed in one pass: each is read in full first. A
+# preparation, which waits for its pass, reclaims fewer; the driver's background passes take the
+# rest.
 RECLAIM_PER_PASS = 4
 RECLAIM_PER_PREPARATION = 1
 # A checkout a pass kept (private files in it, say) is looked at again after this long, so it
@@ -70,6 +77,8 @@ CREATE TABLE IF NOT EXISTS integration_batch_projections(
  PRIMARY KEY(round_id,candidate_id));
 CREATE TABLE IF NOT EXISTS integration_deferred(
  candidate_id TEXT PRIMARY KEY REFERENCES artifacts(id),reason TEXT NOT NULL,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS integration_retries(
+ candidate_id TEXT PRIMARY KEY REFERENCES artifacts(id),awaits_json TEXT NOT NULL,created_at INTEGER NOT NULL);
 """
 
 
@@ -100,6 +109,7 @@ class BatchIntegration:
         _group_controls: Any
         _workspace_snapshot: Any
         _wake_after_batch: Any
+        _publication_outcome: Any
         _release_conversation: Any
         db: Any
         clock: Any
@@ -265,6 +275,7 @@ class BatchIntegration:
                 # An individual resume creates no new work, except that a resumed Integrator, on
                 # its own or with its group, receives the next batch under the usual rules.
                 return None
+            self._settle_deferred_retries(c)
             waiting = self._batch_waiting(c)
             if not waiting["count"]:
                 return None
@@ -505,14 +516,111 @@ class BatchIntegration:
                 "Only an accepted unpublished contribution may be retried",
             )
         c.execute("DELETE FROM integration_deferred WHERE candidate_id=?", (p["candidate_id"],))
+        c.execute("DELETE FROM integration_retries WHERE candidate_id=?", (p["candidate_id"],))
         self._event(c, "integration.retry_requested", p["candidate_id"], {"reason": p["reason"]})
         return {"candidate_id": p["candidate_id"], "queued_for_next_batch": True}
 
     @staticmethod
     def _deferred_integrations(c):
-        return [dict(row) for row in c.execute(
-            "SELECT d.* FROM integration_deferred d JOIN review_requests r ON r.candidate_id=d.candidate_id "
-            "WHERE r.state='integrating' ORDER BY d.created_at,d.candidate_id")]
+        """The deferred accepted contributions; `retry` on those that return to the queue by
+        themselves (integration_retries)."""
+        result = []
+        for row in c.execute(
+                "SELECT d.*,t.awaits_json FROM integration_deferred d JOIN review_requests r "
+                "ON r.candidate_id=d.candidate_id LEFT JOIN integration_retries t ON t.candidate_id=d.candidate_id "
+                "WHERE r.state='integrating' ORDER BY d.created_at,d.candidate_id"):
+            item = dict(row)
+            awaits = item.pop("awaits_json")
+            if awaits is not None:
+                item["retry"] = json.loads(awaits)
+            result.append(item)
+        return result
+
+    @staticmethod
+    def _deferral_retry(c, p):
+        """When a deferred contribution returns to the queue by itself, from the Integrator's two
+        optional fields: `retry_after_fault` (the contribution is sound; a fault of the service or
+        the machine stopped its batch) and `retry_after` (accepted contributions it needs in the
+        Library first, by candidate ID). None when neither is given: the deferral then stands
+        until the Integrator or the operator retries it."""
+        fault, after = p.get("retry_after_fault", False), p.get("retry_after", [])
+        if (type(fault) is not bool or not isinstance(after, list) or len(after) > 50
+                or not all(isinstance(item, str) and item for item in after)):
+            raise HubError("INVALID_INTEGRATOR_INPUT", "retry_after_fault is true or false, and retry_after "
+                           "lists at most 50 candidate IDs", 422)
+        after = sorted(set(after))
+        if p["candidate_id"] in after:
+            raise HubError("INVALID_INTEGRATOR_INPUT", "A contribution does not wait for itself", 422)
+        for candidate_id in after:
+            if c.execute("SELECT 1 FROM candidate_bindings WHERE artifact_id=?", (candidate_id,)).fetchone() is None:
+                raise HubError("NOT_FOUND", f"{candidate_id} is not a submitted contribution", 404)
+        return {"fault": fault, "candidates": after} if fault or after else None
+
+    @staticmethod
+    def _retry_note(retry):
+        """What the task of a deferred contribution is told about its automatic retry."""
+        awaited = ", ".join(retry["candidates"])
+        if not awaited:
+            when = "the service works again"
+        else:
+            when = (("the service works again and " if retry["fault"] else "") + awaited
+                    + (" is" if len(retry["candidates"]) == 1 else " are") + " published")
+        return (f" It returns to the Integrator's queue by itself once {when}: do not resubmit it, and do not ask "
+                "for a retry. A wait on its publication goes on.")
+
+    def _mathematics_published_since(self, c, since):
+        return c.execute(
+            "SELECT 1 FROM integration_batches b WHERE b.state='published' AND b.ended_at>=? AND EXISTS("
+            "SELECT 1 FROM integration_batch_items i JOIN artifacts a ON a.id=i.candidate_id "
+            "WHERE i.batch_id=b.id AND i.state='published' AND a.kind<>'note.wiki') LIMIT 1", (since,)).fetchone() is not None
+
+    def _settle_deferred_retries(self, c):
+        """Decide the automatic retries of deferred contributions, when no batch is open. One
+        whose condition holds returns to the queue: the contributions it waits for are published,
+        and, for a fault, a batch of mathematics has been published since the deferral or
+        FAULT_RETRY_MS have passed. One that can no longer hold (a contribution it waits for was
+        rejected, withdrawn or superseded) or is older than RETRY_ABANDON_MS is given up: the
+        deferral stands, and its task and the workers waiting on it are told. Returns the
+        candidates queued again."""
+        queued = []
+        for row in c.execute(
+                "SELECT t.candidate_id,t.awaits_json,t.created_at,r.state AS review,(SELECT 1 FROM integration_deferred d "
+                "WHERE d.candidate_id=t.candidate_id) AS deferred FROM integration_retries t "
+                "LEFT JOIN review_requests r ON r.candidate_id=t.candidate_id ORDER BY t.created_at,t.candidate_id").fetchall():
+            candidate_id = row["candidate_id"]
+            if not row["deferred"] or row["review"] != "integrating":
+                # Queued again by hand, or no longer accepted: nothing is left to retry.
+                c.execute("DELETE FROM integration_retries WHERE candidate_id=?", (candidate_id,))
+                continue
+            try:
+                awaits = json.loads(row["awaits_json"])
+                outcomes = {awaited: self._publication_outcome(c, awaited) for awaited in awaits["candidates"]}
+            except (ValueError, KeyError, TypeError):
+                awaits, outcomes = {"fault": False, "candidates": []}, {"its record": ("unreadable", "")}
+            # A deferred contribution may still be published: it is waited for like one in review.
+            lost = sorted(awaited for awaited, outcome in outcomes.items()
+                          if outcome is not None and outcome[0] not in {"published", "deferred"})
+            if lost or self.clock() > row["created_at"] + RETRY_ABANDON_MS:
+                why = ("it waited for " + ", ".join(lost) + ", which will not be published" if lost
+                       else "its condition did not hold in time")
+                c.execute("DELETE FROM integration_retries WHERE candidate_id=?", (candidate_id,))
+                self._event(c, "integration.retry_abandoned", candidate_id, {"reason": why})
+                self._notify(c, self._candidate_binding(c, candidate_id)["task_id"], candidate_id,
+                             f"The automatic retry of deferred candidate {candidate_id} was given up: {why}. The "
+                             "deferral stands: correct and resubmit the contribution, or ask the Integrator.")
+                self._wake_publication_waits(c, candidate_id)
+                continue
+            if any(outcome is None or outcome[0] != "published" for outcome in outcomes.values()):
+                continue
+            if (awaits.get("fault") and self.clock() < row["created_at"] + FAULT_RETRY_MS
+                    and not self._mathematics_published_since(c, row["created_at"])):
+                continue
+            c.execute("DELETE FROM integration_deferred WHERE candidate_id=?", (candidate_id,))
+            c.execute("DELETE FROM integration_retries WHERE candidate_id=?", (candidate_id,))
+            self._event(c, "integration.retry_requested", candidate_id,
+                        {"reason": "The condition of its deferral holds.", "automatic": True, "awaited": awaits})
+            queued.append(candidate_id)
+        return queued
 
     def _integrator_status(self, c, p, actor, attempt, batch):
         return {**batch, "deferred": self._deferred_integrations(c)}
@@ -674,6 +782,7 @@ class BatchIntegration:
                 "PUBLICATION_PENDING", "Reconcile publication before changing its batch"
             )
         reason = p["reason"]  # _integrator_command requires it, nonblank.
+        retry = self._deferral_retry(c, p)
         item = next(
             (
                 x
@@ -692,6 +801,12 @@ class BatchIntegration:
             "INSERT OR REPLACE INTO integration_deferred VALUES(?,?,?)",
             (p["candidate_id"], reason, self.clock()),
         )
+        c.execute("DELETE FROM integration_retries WHERE candidate_id=?", (p["candidate_id"],))
+        if retry is not None:
+            # It returns to the queue by itself (_settle_deferred_retries), and waits on its
+            # publication go on (_publication_outcome).
+            c.execute("INSERT INTO integration_retries VALUES(?,?,?)",
+                      (p["candidate_id"], canonical(retry), self.clock()))
         c.execute(
             "UPDATE integration_batches SET state='collecting',workspace_id=NULL,target_head=NULL,prepared_json=NULL,round_id=NULL WHERE id=?",
             (batch["id"],),
@@ -702,14 +817,14 @@ class BatchIntegration:
             c,
             self._candidate_binding(c, p["candidate_id"])["task_id"],
             p["candidate_id"],
-            reason,
+            reason if retry is None else reason + self._retry_note(retry),
         )
         self._wake_publication_waits(c, p["candidate_id"])
         self._event(
             c,
             "integration.deferred",
             p["candidate_id"],
-            {"batch_id": batch["id"], "reason": reason},
+            {"batch_id": batch["id"], "reason": reason, **({} if retry is None else {"retry": retry})},
         )
         return self._batch(c, batch["id"])
 
@@ -791,13 +906,13 @@ class BatchIntegration:
         _, batch = await self.db.call(lambda c: self._active_batch(c, actor))
         if not batch.get("workspace"):
             raise HubError("BATCH_NOT_PREPARED", "Prepare the batch first", 422)
-        return await asyncio.to_thread(self._repository().resolve, Path(batch["workspace"]), paths)
+        return await pools.run(pools.INTEGRATION, self._repository().resolve, Path(batch["workspace"]), paths)
 
     async def freeze_integration_batch(self, actor):
         _, batch = await self.db.call(lambda c: self._active_batch(c, actor))
         if not batch.get("workspace"):
             raise HubError("BATCH_NOT_PREPARED", "Prepare the batch before validating it", 422)
-        return await asyncio.to_thread(self._repository().finalize, Path(batch["workspace"]), self.blobs)
+        return await pools.run(pools.INTEGRATION, self._repository().finalize, Path(batch["workspace"]), self.blobs)
 
     async def batch_items_for_validation(self, actor, round_id):
         def read(c):
@@ -835,7 +950,7 @@ class BatchIntegration:
     async def _check_batch_files(self, worker_id):
         """Check the task and archive files of an open batch before the coordination call that
         builds its view. That call repeats every check and reuses one only while its files are
-        unchanged, so a first read after a restart no longer holds the coordination thread."""
+        unchanged, so a first read after a restart does not hold the coordination thread."""
         def plan(c):
             batch = c.execute("SELECT id,task_id FROM integration_batches WHERE worker_id=? AND ended_at IS NULL",
                               (worker_id,)).fetchone()
@@ -886,13 +1001,12 @@ class BatchIntegration:
     async def reclaim_integration_workspaces(self, actor=None, *, limit: int = RECLAIM_PER_PASS):
         """Remove the integration checkouts no open batch uses (prune_integration_workspace),
         whatever let them go: a published or empty batch, a deferral or a recovery that prepares
-        anew, a cancelled attempt. They are found on disk, not through recorded rounds: in the
-        Linux pilot a checkout let go before its round was recorded was never removed, and 40
-        of them held about 10 GB on 2026-11-07. The checkouts are listed before the open
-        batches are read, so one prepared meanwhile belongs to a reservation that read sees,
-        and a checkout no batch uses is never used again (a batch reserves a fresh one).
-        `actor`, given by an Integrator's preparation, must own the open batch. One pass runs
-        at a time; a preparation that finds one running reclaims nothing rather than wait."""
+        anew, a cancelled attempt. They are found on disk, not through recorded rounds. The
+        checkouts are listed before the open batches are read, so one prepared meanwhile belongs to
+        a reservation that read sees, and a checkout no batch uses is never used again (a batch
+        reserves a fresh one). `actor`, given by an Integrator's preparation, must own the open
+        batch. One pass runs at a time; a preparation that finds one running reclaims nothing rather
+        than wait."""
         passes = self.__dict__.setdefault("_integration_reclaim_lock", asyncio.Lock())
         if actor is not None and passes.locked():
             return {"checked": 0, "remaining": 0, "reclaimed_bytes": 0, "workspaces": [], "state": "pass_running"}
@@ -942,7 +1056,8 @@ class BatchIntegration:
         for worker_id, name in unused[:limit]:
             workspace = self.workspace(worker_id) / ".taskhub-integration" / name
             try:
-                result = await asyncio.to_thread(self._repository().prune_integration_workspace, workspace, self.blobs)
+                result = await pools.run(pools.MAINTENANCE, self._repository().prune_integration_workspace,
+                                         workspace, self.blobs)
             except (OSError, ValueError) as error:
                 result = {"workspace": str(workspace), "state": "retained_error", "reason": str(error), "bytes": 0}
             if result["state"].startswith("retained"):
@@ -983,7 +1098,7 @@ class BatchIntegration:
         try:
             publication = await self.db.read(target)
             if publication is not None:
-                await collected_thread_call(self._repository().verify_publication, *publication)
+                await pools.collected(pools.INTEGRATION, self._repository().verify_publication, *publication)
         except (HubError, OSError, ValueError, KeyError, TypeError) as error:
             # The transaction repeats every check and reports any real failure.
             logger.warning("Publication checks before quiescence did not complete: %s", error)
@@ -991,9 +1106,9 @@ class BatchIntegration:
     async def prepare_integration_batch(self, actor, command):
         plan = await command("integrator.prepare.reserve", {}, actor=actor, suffix=":reserve")
         retention = await self.reclaim_integration_workspaces(actor, limit=RECLAIM_PER_PREPARATION)
-        snapshot, target, paths, conflicts = await asyncio.to_thread(self._batch_source_tree, plan)
-        prepared = await asyncio.to_thread(
-            self._repository().prepare, self.blobs, snapshot, target, Path(plan["workspace"]), paths
+        snapshot, target, paths, conflicts = await pools.run(pools.INTEGRATION, self._batch_source_tree, plan)
+        prepared = await pools.run(
+            pools.INTEGRATION, self._repository().prepare, self.blobs, snapshot, target, Path(plan["workspace"]), paths
         )
         prepared["candidate_conflicts"] = conflicts
         prepared["workspace_retention"] = retention
@@ -1242,8 +1357,8 @@ class BatchIntegration:
         kinds = {row[0] for row in c.execute("SELECT a.kind FROM integration_batch_items i JOIN artifacts a "
                                              "ON a.id=i.candidate_id WHERE i.batch_id=?", (batch["id"],))}
         if kinds != {"note.wiki"}:
-            # The delay counts from the last batch of mathematics: public notes, which go at
-            # once, would otherwise hold mathematics back each time (Linux pilot, 2026-10-22).
+            # The delay counts from the last batch of mathematics: public notes, which go at once,
+            # would otherwise hold mathematics back each time.
             c.execute("UPDATE integrator_control SET last_finished_at=? WHERE id=1", (self.clock(),))
         if state == "published":
             # The waits subscribed to the tasks it published Lean from are judged now.

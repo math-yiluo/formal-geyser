@@ -6,15 +6,17 @@ from pydantic import AfterValidator, Field, TypeAdapter, ValidationInfo, model_v
 
 from formal_geyser.coordination.models import StrictModel
 from formal_geyser.coordination.snapshot_limits import (
+    FORMER_MAX_SNAPSHOT_BYTES,
     FORMER_MAX_SNAPSHOT_FILES,
     MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILES,
 )
 
-from .paths import content_hash, lean_name, module_path, relative_path
+from .paths import content_hash, lean_module_name, lean_name, module_path, relative_path
 
 Digest = Annotated[str, AfterValidator(content_hash)]
-LeanName = Annotated[str, AfterValidator(lean_name)]
+LeanName = Annotated[str, AfterValidator(lean_name)]  # A declaration's name.
+LeanModule = Annotated[str, AfterValidator(lean_module_name)]  # A module's, which names its file.
 RelativePath = Annotated[str, AfterValidator(relative_path)]
 ArtifactId = Annotated[str, Field(min_length=1, max_length=200)]
 Text = Annotated[str, Field(min_length=1, max_length=200000)]
@@ -67,7 +69,7 @@ class MathematicalRecord(ObjectRecord):
     bundle: LeanMarkdownBundle
     environment_artifact: ArtifactId
     environment_version: int = Field(ge=1)
-    entry_module: LeanName
+    entry_module: LeanModule
     declaration: LeanName
 
     @model_validator(mode="before")
@@ -130,7 +132,7 @@ class BuildCandidateRecord(ObjectRecord):
     task_id: ArtifactId
     task_revision: int = Field(ge=1)
     snapshot: Digest | None = None
-    modules: list[LeanName] = Field(min_length=1, max_length=MAX_SNAPSHOT_FILES)
+    modules: list[LeanModule] = Field(min_length=1, max_length=MAX_SNAPSHOT_FILES)
 
     @model_validator(mode="after")
     def unique_modules(self):
@@ -167,12 +169,19 @@ class ExecutionLimits(StrictModel):
     snapshot_bytes: int = Field(default=67108864, ge=1024, le=MAX_SNAPSHOT_BYTES)
     snapshot_files: int = Field(default=2048, ge=1, le=MAX_SNAPSHOT_FILES)
 
+    # What a snapshot is held to is these two, never the recorded fields themselves. An
+    # environment recorded at a former platform maximum asked for the largest snapshot allowed,
+    # so it allows the present maximum: every task pins its environment, and a replacement
+    # record would mean revising them all. A lower recorded limit is the limit.
     @property
     def snapshot_file_limit(self) -> int:
-        """The snapshot file cap this environment allows. An environment recorded at the former
-        platform maximum asked for the largest snapshot allowed, so it gets the current maximum;
-        every task pins its environment, so a replacement record would mean revising them all."""
-        return MAX_SNAPSHOT_FILES if self.snapshot_files == FORMER_MAX_SNAPSHOT_FILES else self.snapshot_files
+        """The number of files this environment allows in a snapshot."""
+        return MAX_SNAPSHOT_FILES if self.snapshot_files in FORMER_MAX_SNAPSHOT_FILES else self.snapshot_files
+
+    @property
+    def snapshot_byte_limit(self) -> int:
+        """The number of bytes this environment allows in a snapshot."""
+        return MAX_SNAPSHOT_BYTES if self.snapshot_bytes in FORMER_MAX_SNAPSHOT_BYTES else self.snapshot_bytes
 
 
 class EnvironmentRecord(ObjectRecord):
@@ -226,7 +235,7 @@ METADATA_POLICIES = {
 
 
 class LeanTaskPayload(StrictModel):
-    modules: list[LeanName] = Field(default_factory=list, max_length=MAX_SNAPSHOT_FILES)
+    modules: list[LeanModule] = Field(default_factory=list, max_length=MAX_SNAPSHOT_FILES)
     environment_artifact: ArtifactId | None = None
     subject_artifact: ArtifactId | None = None
     parent_task_id: ArtifactId | None = None

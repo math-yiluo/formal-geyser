@@ -78,13 +78,13 @@ def scenario_entry(packet: dict, *, full_context: bool = False) -> dict:
                         and value is not None}
     result["native"]["directories"] = {key: value for key, value in native.get("directories", {}).items()
         if key in {"instructions", "drafts", "graphs", "dag_checker", "library", "wiki", "knowledge_readme", "public_notes", "library_wiki", "literature", "literature_index", "literature_wiki",
-                   "central_literature", "private_notes", "submission_guide", "submission_schemas",
+                   "central_literature", "operator_rulings", "private_notes", "submission_guide", "submission_schemas",
                    "operation_guide", "operation_schemas", "operation_examples",
                    "semantic_review_guide", "semantic_review_schema", "semantic_review_example"}}
-    for key in ("checkpoint", "inputs", "requirements", "resume_requirements", "updates",
+    for key in ("checkpoint", "inputs", "requirements", "updates",
                 "private_talk", "human_messages", "requires_sync", "has_more_updates"):
         if (packet.get("execution_mode") == "message_only"
-                and key in {"checkpoint", "inputs", "requirements", "resume_requirements"}):
+                and key in {"checkpoint", "inputs", "requirements"}):
             continue  # These belong to a historical anchor, not assigned work.
         if packet.get(key):
             result[key] = packet[key]

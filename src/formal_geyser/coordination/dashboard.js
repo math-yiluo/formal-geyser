@@ -1309,12 +1309,63 @@ function agentDraft(status) {
     dispatcher: {model: status?.decision_model?.model || '', effort: status?.decision_model?.effort || ''},
     waker: {model: status?.waker_model?.model || '', effort: status?.waker_model?.effort || ''},
     deadline: String(status?.answer_deadline?.minutes ?? ''),
+    // How much token usage is recorded: live (each sample), turn (at the end of a turn) or off.
+    usageRecording: status?.usage_recording?.mode || 'live',
     // No limit (null) reads as -1; 0 starts no worker session.
     sessions: Object.fromEntries(['codex', 'claude'].map(backend => [backend, String(status?.sessions?.[backend]?.limit ?? -1)])),
-    idle: Object.fromEntries(['codex', 'claude'].map(backend => [backend,
-      String(status?.rotation?.idle_by_backend?.[backend]?.minutes ?? '')])),
     batch: {delay: String(status?.integrator_batch?.delay_minutes ?? ''),
       threshold: String(status?.integrator_batch?.threshold ?? '')}};
+}
+
+// The Rotation tab's editable copy of the rotation settings: each backend's idle minutes and
+// rotation point (the context size past which an aggressive worker's conversation rotates).
+function rotationDraft(status) {
+  const rotation = status?.rotation || {}, perBackend = (view, field) => Object.fromEntries(
+    ['codex', 'claude'].map(backend => [backend, String(rotation[view]?.[backend]?.[field] ?? '')]));
+  // The operator's rotation mode for workers created from now on; '' leaves them to the plan and the project.
+  return {newWorkerRotation: rotation.new_workers?.choice || '',
+    idle: perBackend('idle_by_backend', 'minutes'), context: perBackend('context_by_backend', 'tokens')};
+}
+
+// The commands that save what changed in the Rotation tab. An emptied idle time or rotation
+// point returns to project.toml's value or the default.
+function rotationSettingCommands(status, draft) {
+  const commands = [], saved = rotationDraft(status);
+  if (draft.newWorkerRotation !== saved.newWorkerRotation) {
+    if (!['', 'conservative', 'aggressive'].includes(draft.newWorkerRotation)) throw Error("Choose conservative or aggressive for new workers' rotation.");
+    commands.push(['runtime.set_new_worker_rotation', {mode: draft.newWorkerRotation || null}]);
+  }
+  for (const backend of ['codex', 'claude']) {
+    const text = String(draft.idle[backend]).trim();
+    if (text === saved.idle[backend]) continue;
+    if (text && (!/^\d+$/.test(text) || Number(text) > 10080)) throw Error('Idle rotation must be a whole number of minutes from 0 to 10080.');
+    commands.push(['runtime.set_rotation_idle', {backend, minutes: text ? Number(text) : null}]);
+  }
+  for (const backend of ['codex', 'claude']) {
+    const text = String(draft.context[backend]).trim();
+    if (text === saved.context[backend]) continue;
+    if (text && (!/^\d+$/.test(text) || Number(text) < 20000 || Number(text) > 1000000)) {
+      throw Error('A rotation point must be a whole number of tokens from 20000 to 1000000.');
+    }
+    commands.push(['runtime.set_rotation_context', {backend, tokens: text ? Number(text) : null}]);
+  }
+  return commands;
+}
+
+// Where each rotation setting shown in the Rotation tab comes from, in words.
+function rotationSources(status) {
+  const rotation = status?.rotation || {}, newWorkers = rotation.new_workers || {}, sources = {
+    mode: rotation.mode || '',
+    modeSource: {operator: 'your choice', config: 'project.toml'}[rotation.source] || '',
+    newWorkers: newWorkers.source === 'operator' ? 'your choice'
+      : newWorkers.mode ? (newWorkers.source === 'plan' ? 'assignment plan: ' : 'project mode: ') + newWorkers.mode : '',
+    idle: {}, context: {}};
+  for (const backend of ['codex', 'claude']) {
+    const idle = rotation.idle_by_backend?.[backend] || {}, context = rotation.context_by_backend?.[backend] || {};
+    sources.idle[backend] = (idle.minutes === 0 ? 'off · ' : '') + (idle.source === 'operator' ? 'your choice' : 'project default');
+    sources.context[backend] = {operator: 'your choice', config: 'project.toml', default: 'default'}[context.source] || '';
+  }
+  return sources;
 }
 
 // A reset time in the viewer's own clock.
@@ -1346,13 +1397,20 @@ function windowLabel(window) {
 
 // A profile tab's profiles (Claude's or Codex's): whether each is in the rotation, the one in use,
 // those at a limit and until when, those that cannot be used, and each usage window last reported.
+// A Claude Console API key profile, or an OpenAI profile (Claude Code on an OpenAI model), says so,
+// whether its key file holds a key, and what it spent.
 // Selecting the one in use is offered only to clear its limit or to put it back in the rotation.
 function profileRows(view, now = Date.now()) {
   return (view?.profiles || []).map(profile => {
     const limited = Boolean(profile.limited_until), rotation = profile.in_rotation !== false;
     const kind = {'5h': '5-hour', weekly: 'weekly', overage: 'plan'}[profile.limit_type] || 'usage';
-    const status = (rotation ? '' : 'Not in the rotation · ') + (profile.problem ? 'Cannot be used: ' + profile.problem
-      : profile.signed_in === false ? 'Not signed in'
+    const openai = profile.key_provider === 'openai';
+    const keyLabel = openai ? 'OpenAI API key · ' : 'Console API key · ';
+    const status = (rotation ? '' : 'Not in the rotation · ') + (profile.api_key ? keyLabel : '')
+      + (profile.problem ? 'Cannot be used: ' + profile.problem
+      : profile.signed_in === false ? (profile.api_key ? 'No API key: run taskctl backend claude-key ' + profile.name : 'Not signed in')
+      : limited && profile.api_key ? 'Key refused or out of credit; tried again from ' + resetLabel(profile.limited_until, now)
+        + ' or when a new key is written' + (profile.selected ? ' · in use' : '')
       : limited ? 'At its ' + kind + ' limit until ' + resetLabel(profile.limited_until, now) + (profile.selected ? ' · in use' : '')
       : profile.selected ? 'In use' : 'Available');
     const usage = (profile.usage || []).map(item => windowLabel(item.window) + ': '
@@ -1360,6 +1418,10 @@ function profileRows(view, now = Date.now()) {
       + (item.utilization !== null && item.utilization !== undefined ? Math.round(item.utilization * 100) + '% used' : 'usage not reported')
       + (item.resets_at ? ' · resets ' + resetLabel(item.resets_at, now) : '')
       + ' · reported ' + momentLabel(item.observed_at));
+    if (profile.spent_usd) {
+      usage.push('Spent $' + profile.spent_usd.toFixed(2) + (openai ? ' of OpenAI credit since ' : ' of Console credit since ')
+        + momentLabel(profile.spent_since) + (openai ? ' (at the configured prices)' : ' (as Claude Code prices it)'));
+    }
     return {name: profile.name, home: profile.home, status, usage, selected: Boolean(profile.selected), rotation,
       priority: profile.priority,
       last_limited: profile.last_limited_at ? 'Last at a limit ' + momentLabel(profile.last_limited_at) : '',
@@ -1381,8 +1443,26 @@ function profileHistoryRows(view, label = 'Claude') {
     : item.kind === 'excluded' ? item.profile + ' taken out of the rotation'
     : item.kind === 'included' ? item.profile + ' put in the rotation'
     : item.kind === 'priority' ? 'Priority set: ' + (item.reason || '').split(',').join(' → ')
+    : item.kind === 'key' ? item.profile + ': key ' + (item.reason || 'changed')
     : 'Switched to ' + item.profile + (item.previous && item.previous !== item.profile ? ' from ' + item.previous : '')
       + (reasons[item.reason] ? ': ' + reasons[item.reason] : '')}));
+}
+
+// The Claude tab's Keys: for each key profile (Console or OpenAI), the key in use and every kept key,
+// shown by its label and mask only, with when it was kept, last used, and last refused or out of credit.
+function keyRows(view) {
+  return Object.entries(view?.profiles || {}).map(([profile, item]) => ({
+    profile,
+    title: profile + ' · ' + (item.provider === 'openai' ? 'OpenAI API keys' : 'Claude Console API keys'),
+    active: !item.active ? 'No key in use: keep one below, or run taskctl backend claude-key ' + profile
+      : item.active.kept ? '' : 'In use: ' + item.active.mask + ', a key not kept here (written before keys were kept)',
+    keys: (item.keys || []).map(key => ({
+      id: key.id, label: key.label, name: key.label + ' · ' + key.mask, inUse: Boolean(key.in_use),
+      state: [key.in_use ? 'In use' : 'Kept ' + momentLabel(key.saved_at),
+        key.used_at && !key.in_use ? 'last used ' + momentLabel(key.used_at) : '',
+        key.limited_at ? 'refused or out of credit ' + momentLabel(key.limited_at)
+          + (key.limited_reason ? ': ' + key.limited_reason : '') : ''].filter(Boolean).join(' · ')})),
+  }));
 }
 
 // A header badge: the profile in use, until when every profile is at its limit, or that none in
@@ -1421,19 +1501,16 @@ function agentSettingCommands(status, draft) {
     }
     commands.push(['runtime.set_answer_deadline', {minutes: Number(deadline)}]);
   }
+  if (draft.usageRecording !== saved.usageRecording) {
+    if (!['live', 'turn', 'off'].includes(draft.usageRecording)) throw Error('Choose how usage is recorded: as it comes, once a turn, or not at all.');
+    commands.push(['runtime.set_usage_recording', {mode: draft.usageRecording}]);
+  }
   for (const backend of ['codex', 'claude']) {
     const text = String(draft.sessions[backend]).trim();
     if (text === saved.sessions[backend]) continue;
     const sessions = Number(text);
     if (!/^(-1|\d+)$/.test(text) || sessions > 1024) throw Error('Sessions at once must be a whole number from 0 to 1024, or -1 for no limit.');
     commands.push(['runtime.set_concurrency', {backend, sessions}]);
-  }
-  for (const backend of ['codex', 'claude']) {
-    const text = String(draft.idle[backend]).trim();
-    if (text === saved.idle[backend]) continue;
-    const minutes = Number(text);
-    if (!/^\d+$/.test(text) || minutes > 10080) throw Error('Idle rotation must be a whole number of minutes from 0 to 10080.');
-    commands.push(['runtime.set_rotation_idle', {backend, minutes}]);
   }
   const delay = String(draft.batch.delay).trim(), threshold = String(draft.batch.threshold).trim();
   if (delay !== saved.batch.delay || threshold !== saved.batch.threshold) {
@@ -1459,21 +1536,114 @@ function admissionLabel(task) {
     : ' · set by the operator (contract ' + admission.contract_priority + ')');
 }
 
+// Which tasks wait on a task, by a live wait on it or through other waits (admission.awaited_by:
+// their Task numbers, the nearest first), and where that puts its opening for a worker; '' when
+// nobody waits on it or it has no place in admission. A pinned task goes by its pin.
+function awaitedLabel(task) {
+  const admission = task?.admission, count = admission?.awaited_count || 0;
+  if (!count || !admissionLabel(task)) return '';
+  const first = admission.awaited_by?.[0], more = count - 1;
+  const who = first === undefined ? count + (count === 1 ? ' task' : ' tasks')
+    : 'Task ' + first + (more ? ' and ' + more + ' more' : '');
+  return 'Awaited by ' + who + (admission.pinned_at ? '.'
+    : admission.awaited_pinned_at ? ", a pinned task among them: its opening for a worker goes right after the pinned tasks'."
+    : ': its opening for a worker goes before those of tasks nobody waits on.');
+}
+
+// The Lean service's settings the operator changes from the page (LeanService.set_settings): how
+// each is shown and edited. `empty` says what an empty number means.
+const LEAN_SETTINGS = [
+  {name: 'integrator_first', kind: 'flag', label: 'Integrator first',
+    title: 'While an Integrator job waits to start, or its build waits for permits, no other check starts or resumes.'},
+  {name: 'integrator_threads', kind: 'number', min: 1, label: 'Integrator threads', title: 'The most threads an Integrator job may hold.'},
+  {name: 'integrator_min_threads', kind: 'number', min: 1, label: 'Integrator starts with', empty: 'a quarter',
+    hint: 'quarter',
+    title: 'The fewest threads its build of several modules waits for before it starts. Empty: a quarter of the machine.'},
+  {name: 'integrator_spare_threads', kind: 'number', min: 0, label: 'Kept for dev checks',
+    title: 'With Integrator first: development checks still start while other work holds fewer threads than this.'},
+  {name: 'validation_threads', kind: 'number', min: 1, label: 'Validation threads', title: 'The most threads a validation may hold.'},
+  {name: 'validation_idle_threads', kind: 'number', min: 1, label: 'Validation, when idle', empty: 'no more',
+    hint: 'no more',
+    title: 'The most threads a validation takes while nothing else waits for them. Empty: no more than its own.'},
+  {name: 'validation_slots', kind: 'number', min: 1, label: 'Validations ahead of dev checks',
+    title: 'How many validations may start ahead of development checks that wait. Not a limit: further validations start when there is room. To keep validations from starting, use Start no new.'},
+  {name: 'per_owner', kind: 'number', min: 1, label: 'Checks per worker', title: 'Running checks of one worker within a class.'},
+  {name: 'compile_threads', kind: 'number', min: 1, label: 'Threads per compile', title: 'With compile permits: the most threads one compile is given.'},
+  {name: 'compile_permits', kind: 'flag', restart: true, label: 'Compile permits',
+    title: 'Every Lean process asks before it runs, so a build takes and gives back threads as it goes. Takes a restart of the Lean service.'},
+];
+const LEAN_LANES = [['integrator', 'Integration'], ['interactive', 'Dev checks'], ['official', 'Validations']];
+
+// What the page shows for the settings as they are: a flag as true or false, a number as its text.
+function leanDraft(settings) {
+  const draft = {paused_lanes: [...(settings?.paused_lanes?.value || [])].sort()};
+  for (const item of LEAN_SETTINGS) {
+    const value = settings?.[item.name]?.value;
+    draft[item.name] = item.kind === 'flag' ? Boolean(value) : value == null ? '' : String(value);
+  }
+  return draft;
+}
+
+// What the operator changed: the values to send, null for a number emptied (it goes back to
+// project.toml). A value that is not a whole number in range is an error, and nothing is sent.
+function leanSettingChanges(settings, draft) {
+  const saved = leanDraft(settings), changes = {};
+  for (const item of LEAN_SETTINGS) {
+    const value = draft[item.name];
+    if (value === saved[item.name]) continue;
+    if (item.kind === 'flag') { changes[item.name] = Boolean(value); continue; }
+    const text = String(value).trim();
+    if (!text) { changes[item.name] = null; continue; }
+    const number = Number(text);
+    if (!Number.isInteger(number) || number < item.min || number > 1024) {
+      return {changes: {}, error: item.label + ' is a whole number from ' + item.min + '.'};
+    }
+    changes[item.name] = number;
+  }
+  const lanes = [...(draft.paused_lanes || [])].sort();
+  if (lanes.join() !== saved.paused_lanes.join()) changes.paused_lanes = lanes;
+  return {changes, error: null};
+}
+
+// What the operator can do with one check of the Lean service: the control, its payload, the
+// button's words, and what to ask before it is done.
+function leanJobActions(job) {
+  const actions = [];
+  if (job.state === 'queued') {
+    actions.push(job.pinned ? {action: 'pin', label: 'Unpin', payload: {pinned: false}}
+      : {action: 'pin', label: 'Pin first', payload: {pinned: true}, title: 'First in its class, behind what was pinned before it.'});
+  }
+  actions.push(job.paused ? {action: 'pause', label: 'Let it run', payload: {paused: false}}
+    : {action: 'pause', label: job.state === 'queued' ? 'Hold' : 'Freeze', payload: {paused: true},
+      title: job.state === 'queued' ? 'It does not start until you let it.' : 'Its processes stop and keep their memory until you let it run.'});
+  actions.push({action: 'threads', label: 'Threads…', ask: 'threads',
+    title: 'The most threads this check may hold' + (job.most ? ' (now ' + job.most + ')' : '') + '. It applies when it next starts; a build that runs by permit follows at once.'});
+  if (job.state !== 'queued') {
+    actions.push({action: 'requeue', label: 'Start over', payload: {},
+      confirm: 'Stop this check and queue it again at the head of its class? What its build has compiled is kept.'});
+  }
+  actions.push({action: 'cancel', label: 'Cancel', payload: {},
+    confirm: job.lane === 'interactive' ? 'Cancel this check?'
+      : 'Cancel this check? Whoever waits for it is told that it was cancelled, and its candidate has to be validated again.'});
+  return actions;
+}
+
 if (typeof module !== 'undefined' && module.exports) module.exports = {
+  LEAN_SETTINGS, LEAN_LANES, leanDraft, leanSettingChanges, leanJobActions,
   WorkerHistoryStore, TaskBrowserStore, ProjectSetupStore, correspondencePresentation, requestResolutionPayload,
   workerStateLabel, workerTaskPrefix, principalName, principalNumber, preserveDisclosures,
   selectedRun, projectStatus, personControl, controlConsole, CONTROL_GROUPS, elapsedLabel, workerActivity, actionSummary, taskOutlineState, outlineProgress,
-  turnStream, arrangeMembers, agentDraft, agentSettingCommands, AGENT_ROWS, PEOPLE_STATES, profileRows, profileBadge,
-  profileHistoryRows, durationLabel, pollsToSkip, admissionLabel, taskExecutors, reviewSummary, publicationTree,
+  turnStream, arrangeMembers, agentDraft, agentSettingCommands, rotationDraft, rotationSettingCommands, rotationSources,
+  AGENT_ROWS, PEOPLE_STATES, profileRows, profileBadge, keyRows,
+  profileHistoryRows, durationLabel, pollsToSkip, admissionLabel, awaitedLabel, taskExecutors, reviewSummary, publicationTree,
   treeAncestors, markdownInline, markdownBlocks, GRAPH, graphEdges, layeredLayout, edgeRoute, graphNeighbours
 };
 
 if (typeof document !== 'undefined') {
   const el = id => document.getElementById(id);
   let selected = null, data = null, refreshing = false;
-  // Retired workers are left out of each poll (in the Linux pilot 3,424 of 4,109 workers, half of a
-  // 7 MB overview) and read apart when the overview's retired_count changes, so links and names
-  // still find them. Every worker is indexed by ID and name.
+  // Retired workers are left out of each poll and read apart when the overview's retired_count
+  // changes, so links and names still find them. Every worker is indexed by ID and name.
   const retired = {count: null, records: [], load: null};
   let workerIndex = new Map();
   let workerSignature = '', sessionSignature = '', historySignature = '', pinnedSignature = '';
@@ -1730,7 +1900,7 @@ if (typeof document !== 'undefined') {
     const now = current.backend || 'codex', requested = current.requested_backend, own = current.session_settings;
     line.classList.toggle('hidden', current.kind === 'dispatcher' || current.kind === 'waker');
     el('worker-backend-text').textContent = 'Backend: ' + backendName(now)
-      + (own ? ' · ' + (own.model || 'default model') + ' · ' + own.effort + ' effort' : '')
+      + (own ? ' · this conversation: ' + (own.model || 'default model') + ' · ' + own.effort + ' effort' : '')
       + (requested ? ' · moves to ' + backendName(requested) + ' at its next turn' : '');
     const switchable = (current.kind || 'ordinary') === 'ordinary' && current.work_intention !== 'retired' && current.state !== 'retired';
     button.classList.toggle('hidden', !switchable);
@@ -1746,6 +1916,90 @@ if (typeof document !== 'undefined') {
       catch (error) { notice(error.message); }
       finally { button.disabled = false; }
     };
+  }
+
+  // A worker's own model and effort for its next conversations on its backend. As with a role's
+  // choice, the conversation in progress keeps its own. The role's choices are read when a
+  // worker page shows (at most once a minute), Codex's models when one is changed.
+  const workerModels = {status: null, at: 0, load: null, catalog: null, catalogLoad: null,
+    editing: null, draft: null, saving: false, state: ''};
+  function loadRoleChoices() {
+    if (workerModels.load || Date.now() - workerModels.at < 60000) return;
+    workerModels.load = api('/v1/runtime/backend').then(status => { workerModels.status = status; })
+      .catch(() => { /* shown as unknown until the next read */ })
+      .finally(() => { workerModels.at = Date.now(); workerModels.load = null; renderWorkerHead(); });
+  }
+  function workerCodexCatalog() {
+    if (agents.catalog?.models?.length) return agents.catalog;
+    if (!workerModels.catalog && !workerModels.catalogLoad) {
+      workerModels.catalogLoad = api('/v1/setup/models').then(catalog => { workerModels.catalog = catalog; })
+        .catch(error => { workerModels.catalog = {models: [], error: error.message}; })
+        .finally(() => { workerModels.catalogLoad = null; renderWorkerHead(); });
+    }
+    return workerModels.catalog;
+  }
+  function renderModelControl(current) {
+    const box = el('worker-model');
+    const shown = (current.kind || 'ordinary') === 'ordinary' && current.work_intention !== 'retired' && current.state !== 'retired';
+    box.classList.toggle('hidden', !shown);
+    if (!shown) return;
+    loadRoleChoices();
+    const backend = current.backend || 'codex', role = workerModels.status?.role_models?.worker?.[backend];
+    const own = Boolean(current.own_model), kept = Boolean(current.kept_model || current.kept_effort);
+    const model = current.own_model || current.kept_model || role?.model;
+    const effort = current.own_effort || current.kept_effort || role?.effort;
+    const source = own ? 'its own choice' : kept ? 'kept from before a change of its role\'s choice' : 'its role\'s choice';
+    const running = current.session_settings;
+    el('worker-model-text').textContent = 'Next conversation on ' + backendName(backend) + ': '
+      + (model ? model + ' · ' + (effort || 'no') + ' effort' : workerModels.status ? 'not chosen' : '…') + ' (' + source + ')'
+      + (running && (running.model !== model || running.effort !== effort) ? '. The conversation in progress keeps its own.' : '.');
+    const editing = workerModels.editing === current.id;
+    el('worker-model-edit').classList.toggle('hidden', editing);
+    el('worker-model-form').classList.toggle('hidden', !editing);
+    el('worker-model-state').textContent = workerModels.state;
+    el('worker-model-edit').onclick = () => {
+      Object.assign(workerModels, {editing: current.id, draft: {model: model || '', effort: effort || ''}, state: ''});
+      renderWorkerHead();
+    };
+    if (!editing) return;
+    const draft = workerModels.draft, catalog = backend === 'codex' ? workerCodexCatalog() : null;
+    const models = backend === 'claude' ? (workerModels.status?.claude_models || []).map(item => ({id: item.id, name: item.name}))
+      : (catalog?.models || []).map(item => ({id: item.id, name: item.name || item.id}));
+    const efforts = backend === 'claude' ? (workerModels.status?.claude_efforts || CLAUDE_EFFORTS).map(id => ({id}))
+      : (catalog?.models || []).find(item => item.id === draft.model)?.efforts.map(item => ({id: item.id})) || [];
+    const loading = backend === 'codex' ? !catalog : !workerModels.status;
+    agentOptions(el('worker-model-model'), models, draft.model, loading ? 'Loading models…' : 'Choose a model');
+    agentOptions(el('worker-model-effort'), efforts, draft.effort, 'Choose an effort');
+    if (catalog?.error) el('worker-model-state').textContent = 'The Codex model list is unavailable (' + catalog.error + ').';
+    el('worker-model-model').value = draft.model;
+    el('worker-model-effort').value = draft.effort;
+    el('worker-model-model').onchange = () => {
+      draft.model = el('worker-model-model').value;
+      // A Codex model lists its own efforts: an effort it lacks becomes its default.
+      const chosen = (catalog?.models || []).find(item => item.id === draft.model);
+      if (chosen && !chosen.efforts.some(item => item.id === draft.effort)) draft.effort = chosen.default_effort || '';
+      renderWorkerHead();
+    };
+    el('worker-model-effort').onchange = () => { draft.effort = el('worker-model-effort').value; };
+    el('worker-model-clear').classList.toggle('hidden', !own);
+    for (const id of ['worker-model-save', 'worker-model-clear', 'worker-model-cancel']) el(id).disabled = workerModels.saving;
+    const save = async (choice, done) => {
+      workerModels.saving = true; renderWorkerHead();
+      try {
+        const result = await command('worker.select_model', {worker_id: current.id, ...choice});
+        const next = result?.next_conversation;
+        Object.assign(workerModels, {editing: null, draft: null, state: done + (next?.model
+          ? ' Its next conversation starts with ' + next.model + ' · ' + next.effort + ' effort.' : '')});
+        await refresh();
+      } catch (error) { workerModels.state = error.message; }
+      finally { workerModels.saving = false; renderWorkerHead(); }
+    };
+    el('worker-model-save').onclick = () => {
+      if (!draft.model || !draft.effort) { workerModels.state = 'Choose both a model and an effort.'; renderWorkerHead(); return; }
+      void save({model: draft.model, effort: draft.effort}, 'Saved.');
+    };
+    el('worker-model-clear').onclick = () => void save({model: null, effort: null}, 'It follows its role\'s choice again.');
+    el('worker-model-cancel').onclick = () => { Object.assign(workerModels, {editing: null, draft: null, state: ''}); renderWorkerHead(); };
   }
 
   function renderWorkerHead() {
@@ -1777,6 +2031,7 @@ if (typeof document !== 'undefined') {
       + (current.kind === 'dispatcher' || current.kind === 'waker' ? '' : '\nConversation rotation: ' + (current.rotation_mode ? current.rotation_mode + ' (set for this person)' : 'project mode'));
     renderPersonControl(current);
     renderBackendControl(current);
+    renderModelControl(current);
     renderComposer(); renderPinnedRequests();
   }
   // Pause or resume this person alone. While everyone is paused, a resumed
@@ -2229,6 +2484,11 @@ if (typeof document !== 'undefined') {
     return Number.isInteger(number) ? 'Task ' + number : shortId(id);
   }
   function chip(text, tone = '') { return node('span', text, 'chip' + (tone ? ' ' + tone : '')); }
+  function awaitedChip(task) {
+    const badge = chip('Awaited', 'active');
+    badge.title = awaitedLabel(task);
+    return badge;
+  }
   function stateChip(task) {
     if (task.contract?.kind === 'review') {
       const text = reviewResult(task);
@@ -2627,6 +2887,7 @@ if (typeof document !== 'undefined') {
       const cell = node('div', undefined, 'task-state-cell');
       cell.append(stateChip(task));
       if (place && task.admission.pinned_at) cell.append(chip('Pinned', 'active'));
+      if (awaitedLabel(task)) cell.append(awaitedChip(task));
       if (task.running && !['done', 'retired'].includes(task.state)) cell.append(chip('Running', 'active'));
       state.append(cell);
       if (task.pool_opportunity) {
@@ -2864,6 +3125,7 @@ if (typeof document !== 'undefined') {
         head.append(stateChip(task));
         if (task.running && !['done', 'retired'].includes(task.state)) head.append(chip('Running', 'active'));
         if (task.admission?.pinned_at && admissionLabel(task)) head.append(chip('Pinned', 'active'));
+        if (awaitedLabel(task)) head.append(awaitedChip(task));
         if (task.current_revision > 1 || pinned) head.append(node('span', 'Revision ' + (pinned ? view.selectedRevision + ' of ' : '') + task.current_revision, 'muted'));
         detail.append(head, taskMembers(task));
         const departed = (task.collaboration?.members || []).filter(member => member.executor && member.membership_state === 'left');
@@ -2979,6 +3241,7 @@ if (typeof document !== 'undefined') {
       : 'Saved work and new tasks are taken by priority, 0 first, then the earliest published; '
         + (admission.operator_priority === null ? 'this is the contract\'s priority.' : 'the contract asks for ' + admission.contract_priority + '.')
         + ' Pin to top puts it before every unpinned task. Neither revises the task.', 'muted'));
+    if (awaitedLabel(task)) box.append(node('p', awaitedLabel(task), 'muted'));
     if (mine && admissionState.busy) box.append(node('p', 'Saving…', 'muted'));
     if (mine && admissionState.note) box.append(node('p', admissionState.note, 'muted'));
     if (mine && admissionState.error) box.append(node('p', admissionState.error, 'request-error'));
@@ -3122,32 +3385,37 @@ if (typeof document !== 'undefined') {
       agentOptions(el(prefix + '-model'), catalog, value.model, 'Choose a model');
       agentOptions(el(prefix + '-effort'), codexEfforts(value.model), value.effort, 'Choose an effort');
     }
+    // Claude's models, as the server lists them; a choice not among them is kept as "(current)".
     const claude = draft.models.worker_claude;
-    if (el('agent-worker-claude-model').value !== claude.model) el('agent-worker-claude-model').value = claude.model;
-    agentOptions(el('agent-worker-claude-effort'), CLAUDE_EFFORTS.map(id => ({id})), claude.effort, 'Choose an effort');
+    agentOptions(el('agent-worker-claude-model'), (status.claude_models || []).map(item => ({id: item.id, name: item.name})),
+      claude.model, 'Choose a model');
+    agentOptions(el('agent-worker-claude-effort'), (status.claude_efforts || CLAUDE_EFFORTS).map(id => ({id})), claude.effort, 'Choose an effort');
     for (const [role, backend] of AGENT_ROWS) {
       const prefix = 'agent-' + role + '-' + backend, kept = status.role_models?.[role]?.[backend]?.kept_by_existing || 0;
+      const own = status.role_models?.[role]?.[backend]?.chosen_for_existing || 0;
       el(prefix + '-existing').checked = draft.models[role + '_' + backend].existing;
-      el(prefix + '-kept').textContent = kept ? kept + ' existing keep' + (kept === 1 ? 's' : '') + ' earlier choices' : '';
+      el(prefix + '-kept').textContent = [kept ? kept + ' existing keep' + (kept === 1 ? 's' : '') + ' earlier choices' : '',
+        own ? own + ' ha' + (own === 1 ? 's its' : 've their') + ' own (set on the worker\'s page)' : ''].filter(Boolean).join(' · ');
     }
     agentOptions(el('agent-dispatcher-model'), catalog, draft.dispatcher.model, 'Choose a model');
-    agentOptions(el('agent-dispatcher-effort'), codexEfforts(draft.dispatcher.model).filter(effort => CLAUDE_EFFORTS.includes(effort.id)),
+    agentOptions(el('agent-dispatcher-effort'), codexEfforts(draft.dispatcher.model),
       draft.dispatcher.effort, 'Choose an effort');
     agentOptions(el('agent-waker-model'), catalog, draft.waker.model, 'Choose a model');
-    agentOptions(el('agent-waker-effort'), codexEfforts(draft.waker.model).filter(effort => CLAUDE_EFFORTS.includes(effort.id)),
+    agentOptions(el('agent-waker-effort'), codexEfforts(draft.waker.model),
       draft.waker.effort, 'Choose an effort');
     const deadline = el('agent-answer-deadline');
     if (deadline.value !== draft.deadline) deadline.value = draft.deadline;
     el('agent-answer-deadline-source').textContent = {operator: 'your choice', config: 'project.toml'}[status.answer_deadline?.source] || 'not chosen';
+    el('agent-usage-recording').value = draft.usageRecording;
+    el('agent-usage-recording-source').textContent = [
+      {operator: 'your choice', config: 'project.toml'}[status.usage_recording?.source] || '',
+      {turn: 'token counts move when a turn ends', off: 'token counts stand still'}[status.usage_recording?.mode] || '',
+    ].filter(Boolean).join(' · ');
     for (const backend of ['codex', 'claude']) {
       const input = el('agent-sessions-' + backend), session = status.sessions?.[backend] || {};
       if (input.value !== draft.sessions[backend]) input.value = draft.sessions[backend];
       el('agent-sessions-' + backend + '-live').textContent = (session.live || 0) + ' running'
         + (session.source === 'operator' ? ' · your limit' : ' · project limit');
-      const idle = el('agent-idle-' + backend), rotation = status.rotation?.idle_by_backend?.[backend] || {};
-      if (idle.value !== draft.idle[backend]) idle.value = draft.idle[backend];
-      el('agent-idle-' + backend + '-source').textContent = (rotation.minutes === 0 ? 'off · ' : '')
-        + (rotation.source === 'operator' ? 'your choice' : 'project default');
     }
     for (const [key, field] of [['delay', 'delay_minutes'], ['threshold', 'threshold']]) {
       const input = el('agent-batch-' + key);
@@ -3160,17 +3428,110 @@ if (typeof document !== 'undefined') {
   // The Claude and Codex tabs: each read when it opens and again at most every 30 s while it stays
   // open; the countdowns move with every overview refresh.
   function profileTab(backend, label) {
-    const tab = {backend, view: null, loadedAt: 0, load: null, busy: false, error: '', state: ''};
+    const tab = {backend, view: null, keys: null, loadedAt: 0, load: null, busy: false, error: '', state: ''};
     const part = name => el(backend + '-' + name);
     tab.reload = () => {
       if (tab.load) return tab.load;
       tab.load = (async () => {
-        try { tab.view = await api('/v1/runtime/' + backend + '-profiles'); tab.error = ''; tab.loadedAt = Date.now(); }
+        try {
+          tab.view = await api('/v1/runtime/' + backend + '-profiles');
+          // Only Claude has key profiles; the keys themselves never come back, only labels and masks.
+          if (backend === 'claude') tab.keys = await api('/v1/runtime/' + backend + '-keys');
+          tab.error = ''; tab.loadedAt = Date.now();
+        }
         catch (error) { tab.error = label + ' profiles could not be loaded: ' + error.message; }
         finally { tab.load = null; tab.render(); }
       })();
       return tab.load;
     };
+    // A form for each key profile, made once and kept across renders, so a key being typed is never
+    // lost when the tab refreshes; it is cleared once the key is kept.
+    const keyForms = new Map();
+    function keyForm(profile) {
+      if (keyForms.has(profile)) return keyForms.get(profile);
+      const form = document.createElement('form');
+      form.className = 'key-form';
+      form.autocomplete = 'off';
+      const name = document.createElement('input');
+      name.placeholder = 'Label, e.g. Pro500-A';
+      name.maxLength = 80;
+      name.setAttribute('aria-label', 'Label of the new key for ' + profile);
+      const secret = document.createElement('input');
+      secret.type = 'password';
+      secret.placeholder = 'API key';
+      secret.autocomplete = 'new-password';
+      secret.spellcheck = false;
+      secret.setAttribute('aria-label', 'The new key for ' + profile);
+      const use = document.createElement('input');
+      use.type = 'checkbox';
+      use.checked = true;
+      const useLabel = node('label', '', 'key-use');
+      useLabel.append(use, ' Use it now');
+      const save = node('button', 'Keep key', 'small');
+      save.type = 'submit';
+      form.append(name, secret, useLabel, save);
+      form.onsubmit = event => { event.preventDefault(); void keepKey(profile, name, secret, use); };
+      const entry = {form, save};
+      keyForms.set(profile, entry);
+      return entry;
+    }
+    tab.renderKeys = () => {
+      if (backend !== 'claude') return;
+      const box = part('keys');
+      box.replaceChildren();
+      const groups = keyRows(tab.keys);
+      if (!groups.length) box.append(node('span', 'No Console API key or OpenAI profile is configured.', 'muted'));
+      for (const group of groups) {
+        const section = node('div', undefined, 'key-group');
+        section.append(node('h4', group.title));
+        if (group.active) section.append(node('p', group.active, 'muted'));
+        const list = node('div', undefined, 'key-list');
+        for (const key of group.keys) {
+          const use = node('button', key.inUse ? 'In use' : 'Use', 'small');
+          use.disabled = key.inUse || tab.busy;
+          use.title = 'Make it the key ' + group.profile + ' bills: running conversations use it from their next request.';
+          use.onclick = () => { void keyAction('use', group.profile, key); };
+          const forget = node('button', 'Forget', 'small');
+          forget.disabled = tab.busy;
+          forget.onclick = () => { void keyAction('remove', group.profile, key); };
+          list.append(node('span', key.name, 'key-name'), node('span', key.state, key.inUse ? '' : 'muted'), use, forget);
+        }
+        section.append(list);
+        const entry = keyForm(group.profile);
+        entry.save.disabled = tab.busy;
+        section.append(entry.form);
+        box.append(section);
+      }
+    };
+    async function keepKey(profile, name, secret, use) {
+      const key = secret.value.trim();
+      if (!key) { tab.error = 'Paste the key first.'; tab.render(); return; }
+      const labelText = name.value.trim() || 'Kept ' + new Date().toISOString().slice(0, 16).replace('T', ' ');
+      tab.busy = true; tab.error = ''; tab.render();
+      try {
+        tab.keys = await api('/v1/runtime/' + backend + '-keys/save', {profile, label: labelText, key, use: use.checked});
+        secret.value = ''; name.value = '';
+        tab.state = 'Key ' + labelText + ' kept for ' + profile
+          + (use.checked ? ' and in use: running conversations use it from their next request.' : '.');
+      } catch (error) { tab.error = error.message; }
+      tab.busy = false;
+      await tab.reload();
+      await refresh();
+    }
+    async function keyAction(action, profile, key) {
+      if (action === 'remove' && !confirm('Forget the key ' + key.name + ' of ' + profile + '?'
+          + (key.inUse ? ' It is the key in use: ' + profile + ' has no key until you use another, and '
+            + label + ' moves to the next usable profile.' : ''))) return;
+      tab.busy = true; tab.error = ''; tab.render();
+      try {
+        tab.keys = await api('/v1/runtime/' + backend + '-keys/' + action, {profile, id: key.id});
+        tab.state = action === 'use' ? profile + ' uses ' + key.name + ' from its conversations\' next request.'
+          : 'Forgot ' + key.name + '.';
+      } catch (error) { tab.error = error.message; }
+      tab.busy = false;
+      await tab.reload();
+      await refresh();
+    }
     tab.open = () => {
       tab.state = '';
       void tab.reload();
@@ -3220,6 +3581,7 @@ if (typeof document !== 'undefined') {
         name.append(tick, (row.priority ? row.priority + '. ' : '') + row.name);
         list.append(name, state, order, button);
       });
+      tab.renderKeys();
       history.replaceChildren();
       const entries = profileHistoryRows(view, label);
       if (!entries.length) history.append(node('span', 'No limit or switch recorded yet.', 'muted'));
@@ -3277,6 +3639,78 @@ if (typeof document !== 'undefined') {
     return tab;
   }
   const claudeTab = profileTab('claude', 'Claude'), codexTab = profileTab('codex', 'Codex');
+
+  // Sends the commands in order; '' once all are saved, else what failed and how many were saved.
+  async function sendChanges(commands) {
+    let saved = 0;
+    try {
+      for (const [commandName, payload] of commands) { await command(commandName, payload); saved += 1; }
+    } catch (error) {
+      return (saved ? saved + ' of ' + commands.length + ' changes were saved. ' : '') + error.message;
+    }
+    return '';
+  }
+
+  // The Rotation tab: every rotation setting. Read when it opens, never while polling; saving
+  // sends only what changed.
+  const rotationTab = {status: null, draft: null, load: null, saving: false, error: '', state: ''};
+  function loadRotation() {
+    if (rotationTab.load) return rotationTab.load;
+    rotationTab.load = (async () => {
+      try {
+        rotationTab.status = await api('/v1/runtime/backend');
+        rotationTab.draft = rotationDraft(rotationTab.status); rotationTab.error = '';
+      } catch (error) { rotationTab.error = 'Rotation settings could not be loaded: ' + error.message; }
+      finally { rotationTab.load = null; renderRotation(); }
+    })();
+    renderRotation();
+    return rotationTab.load;
+  }
+  function renderRotation() {
+    if (!el('rotation-dialog').open) return;
+    const status = rotationTab.status, draft = rotationTab.draft, ready = Boolean(status && draft) && !rotationTab.saving;
+    const inputs = {'agent-new-worker-rotation': draft?.newWorkerRotation};
+    for (const backend of ['codex', 'claude']) {
+      inputs['agent-idle-' + backend] = draft?.idle[backend];
+      inputs['rotation-context-' + backend] = draft?.context[backend];
+    }
+    for (const [id, value] of Object.entries(inputs)) {
+      el(id).disabled = !ready;
+      if (draft && el(id).value !== value) el(id).value = value;
+    }
+    el('rotation-save').disabled = !ready;
+    el('rotation-reload').disabled = Boolean(rotationTab.load || rotationTab.saving);
+    el('rotation-state').textContent = rotationTab.load ? 'Loading…' : rotationTab.saving ? 'Saving…' : rotationTab.state;
+    el('rotation-error').textContent = rotationTab.error;
+    if (!status) return;
+    const sources = rotationSources(status);
+    el('rotation-project-mode').textContent = sources.mode;
+    el('rotation-project-mode-source').textContent = sources.modeSource;
+    el('agent-new-worker-rotation-source').textContent = sources.newWorkers;
+    for (const backend of ['codex', 'claude']) {
+      el('agent-idle-' + backend + '-source').textContent = sources.idle[backend];
+      el('rotation-context-' + backend + '-source').textContent = sources.context[backend];
+    }
+  }
+  function editRotation(change) {
+    if (!rotationTab.draft) return;
+    change(rotationTab.draft); rotationTab.state = ''; rotationTab.error = ''; renderRotation();
+  }
+  async function saveRotation() {
+    let commands;
+    try { commands = rotationSettingCommands(rotationTab.status, rotationTab.draft); }
+    catch (error) { rotationTab.error = error.message; renderRotation(); return; }
+    if (!commands.length) { rotationTab.state = 'Nothing has changed.'; renderRotation(); return; }
+    rotationTab.saving = true; rotationTab.error = ''; renderRotation();
+    const failure = await sendChanges(commands);
+    rotationTab.saving = false;
+    const edited = rotationTab.draft;
+    await loadRotation();
+    if (failure) { rotationTab.error = failure; rotationTab.draft = edited; }  // Keep what was not saved.
+    else rotationTab.state = "Saved. A mode for new workers reaches the workers created from now on; idle times and rotation points apply from each conversation's next turn.";
+    renderRotation();
+  }
+
   function editAgents(change) {
     if (!agents.draft) return;
     change(agents.draft); agents.state = ''; agents.error = ''; renderAgentSettings();
@@ -3294,12 +3728,7 @@ if (typeof document !== 'undefined') {
       renderAgentSettings(); return true;
     }
     agents.saving = true; agents.error = ''; renderAgentSettings();
-    let saved = 0, failure = '';
-    try {
-      for (const [commandName, payload] of commands) { await command(commandName, payload); saved += 1; }
-    } catch (error) {
-      failure = (saved ? saved + ' of ' + commands.length + ' changes were saved. ' : '') + error.message;
-    }
+    const failure = await sendChanges(commands);
     agents.saving = false;
     const edited = agents.draft;
     await loadAgentSettings();
@@ -3443,21 +3872,149 @@ if (typeof document !== 'undefined') {
   function bytesLabel(value) {
     return value >= 2 ** 30 ? (value / 2 ** 30).toFixed(1) + ' GiB' : Math.max(1, Math.round(value / 2 ** 20)) + ' MiB';
   }
+  // The operator's controls of the Lean service: its settings, and a restart. The form is drawn
+  // again only when the settings change, and not under the operator's hands.
+  const leanForm = {signature: null, draft: null, dirty: false};
+  async function leanControl(action, payload, button) {
+    if (button) button.disabled = true;
+    try {
+      const result = await api('/v1/runtime/domain-service/' + action, payload || {});
+      await refresh();
+      return result;
+    } catch (error) {
+      notice(error.message);
+      if (button) button.disabled = false;
+      return null;
+    }
+  }
+  function renderLeanControls(service) {
+    const box = el('lean-controls'), settings = service.settings;
+    box.classList.toggle('hidden', !settings);
+    if (!settings) return;
+    const signature = JSON.stringify([settings, service.instance, service.threads]);
+    if (leanForm.dirty || leanForm.signature === signature) return;
+    leanForm.signature = signature;
+    const draft = leanForm.draft = leanDraft(settings), before = box.querySelector('details');
+    const fold = node('details', undefined, 'lean-settings'), body = node('div');
+    fold.open = before ? before.open : true;
+    const changed = LEAN_SETTINGS.filter(item => settings[item.name]?.source === 'operator').length
+      + (draft.paused_lanes.length ? 1 : 0);
+    fold.append(node('summary', 'Controls' + (changed ? ' · ' + changed + ' set here' : '')));
+    const touch = () => { leanForm.dirty = true; apply.disabled = discard.disabled = false; };
+    for (const item of LEAN_SETTINGS) {
+      const setting = settings[item.name];
+      if (!setting) continue;
+      const row = node('label', undefined, 'lean-setting'), name = node('span', item.label);
+      row.title = item.title + '\nproject.toml: ' + (setting.configured == null ? (item.empty || 'not set') : setting.configured);
+      const input = node('input');
+      if (item.kind === 'flag') {
+        input.type = 'checkbox';
+        input.checked = draft[item.name];
+        input.onchange = () => { draft[item.name] = input.checked; touch(); };
+      } else {
+        input.type = 'number';
+        input.min = String(item.min);
+        input.max = String(service.threads || 1024);
+        input.value = draft[item.name];
+        input.placeholder = item.hint || '';
+        input.oninput = () => { draft[item.name] = input.value; touch(); };
+      }
+      row.append(name, input);
+      if (item.restart && setting.running !== undefined && Boolean(setting.running) !== Boolean(setting.value)) {
+        row.append(node('span', 'after a restart; now ' + (setting.running ? 'on' : 'off'), 'control-line'));
+      }
+      if (setting.source === 'operator') {
+        const reset = node('button', 'project.toml', 'small');
+        reset.type = 'button';
+        reset.title = 'Give this setting back to project.toml (' + (setting.configured == null ? (item.empty || 'not set') : setting.configured) + ').';
+        reset.onclick = async event => {
+          event.preventDefault();
+          leanForm.dirty = false;
+          leanForm.signature = null;
+          await leanControl('settings', {[item.name]: null}, reset);
+        };
+        row.append(reset);
+      }
+      body.append(row);
+    }
+    const lanes = node('div', undefined, 'lean-setting lean-wide');
+    lanes.title = 'No check of a ticked class starts; what runs of it goes on.';
+    lanes.append(node('span', 'Start no new'));
+    for (const [lane, label] of LEAN_LANES) {
+      const tick = node('label'), input = node('input');
+      input.type = 'checkbox';
+      input.checked = draft.paused_lanes.includes(lane);
+      input.onchange = () => {
+        draft.paused_lanes = LEAN_LANES.map(item => item[0]).filter(
+          each => each === lane ? input.checked : draft.paused_lanes.includes(each));
+        touch();
+      };
+      tick.append(input, ' ' + label);
+      lanes.append(tick);
+    }
+    body.append(lanes);
+    const buttons = node('div', undefined, 'row'), apply = node('button', 'Apply', 'primary small');
+    const discard = node('button', 'Discard', 'small'), restart = node('button', 'Restart Lean service', 'small');
+    apply.type = discard.type = restart.type = 'button';
+    apply.disabled = discard.disabled = true;
+    apply.onclick = async () => {
+      const {changes, error} = leanSettingChanges(settings, draft);
+      if (error) { notice(error); return; }
+      leanForm.dirty = false;
+      leanForm.signature = null;
+      if (Object.keys(changes).length) await leanControl('settings', changes, apply);
+      else renderLeanControls(service);
+    };
+    discard.onclick = () => { leanForm.dirty = false; leanForm.signature = null; renderLeanControls(service); };
+    restart.title = 'Running checks are queued again and start over (what they compiled is kept), and the open Lean sessions are closed.';
+    restart.onclick = async () => {
+      if (!confirm('Restart the Lean service? Running checks are queued again and start over, and the open Lean sessions are closed.')) return;
+      if (await leanControl('restart', {}, restart)) notice('The Lean service is restarting: running checks are queued again.');
+    };
+    buttons.append(apply, discard, restart);
+    body.append(buttons);
+    fold.append(body);
+    box.replaceChildren(fold);
+  }
+  function leanJobControls(job) {
+    const row = node('div', undefined, 'lean-actions');
+    for (const item of leanJobActions(job)) {
+      const button = node('button', item.label, 'small');
+      button.type = 'button';
+      if (item.title) button.title = item.title;
+      button.onclick = async () => {
+        let payload = item.payload;
+        if (item.ask === 'threads') {
+          const answer = prompt('The most threads this check may hold (empty: as its class has it).', job.thread_cap || '');
+          if (answer === null) return;
+          const number = Number(answer.trim());
+          if (answer.trim() && (!Number.isInteger(number) || number < 1)) { notice('Threads is a whole number from 1.'); return; }
+          payload = {threads: answer.trim() ? number : null};
+        }
+        if (item.confirm && !confirm(item.confirm)) return;
+        await leanControl(item.action, {job_id: job.id, ...payload}, button);
+      };
+      row.append(button);
+    }
+    return row;
+  }
   // The Lean service's checks in its scheduler's order: what runs, what waits, and for how long.
   function renderLean() {
     const service = data.lean_resources, list = el('lean-list'), stats = el('lean-stats');
     // Not a Lean project, or a TaskHub older than the Lean service (it reports no queue).
     const shown = Boolean(service) && (service.running === false || Array.isArray(service.jobs));
-    el('lean-group').classList.toggle('hidden', !shown);
+    el('show-lean').classList.toggle('hidden', !shown);
     stats.classList.toggle('hidden', !shown);
-    if (!shown) return;
+    if (!shown) { if (el('lean-dialog').open) el('lean-dialog').close(); return; }
     list.replaceChildren();
     if (service.running === false) {
       el('lean-count').textContent = '(off)';
       stats.textContent = 'Lean service · off';
+      el('lean-controls').classList.add('hidden');
       list.append(node('p', service.error || 'Not running. It starts with the next Lean check.', 'muted group-empty'));
       return;
     }
+    renderLeanControls(service);
     // Ages count from when this status arrived, so an unchanged overview keeps them right.
     if (leanClock.status !== service) Object.assign(leanClock, {status: service, at: Date.now()});
     const jobs = service.jobs || [], age = job => elapsedLabel(leanClock.at - job.seconds * 1000);
@@ -3473,17 +4030,19 @@ if (typeof document !== 'undefined') {
       ...(sessions.length ? [sessions.length + ' open Lean session' + (sessions.length === 1 ? '' : 's')] : [])].join(' · '),
       'muted group-empty'));
     const lane = job => ({official: 'Validation', interactive: 'Dev check', integrator: 'Integration'}[job.lane] || job.lane)
-      + (job.blocking ? ', priority' : '');
+      + (job.blocking ? ', priority' : '') + (job.pinned ? ', pinned' : '') + (job.paused ? ', held by you' : '');
     const usage = job => [job.threads ? job.threads + (job.threads === 1 ? ' thread' : ' threads') : '',
       job.private_memory ? bytesLabel(job.private_memory) : ''].filter(Boolean).join(' · ');
-    const group = (title, items, detail, emptyText, limit = 40) => {
+    const group = (title, items, detail, emptyText, limit = 200) => {
       list.append(node('h3', title + ' (' + items.length + ')', 'eyebrow queue-heading'));
       for (const [index, job] of items.slice(0, limit).entries()) {
-        const row = node('div', undefined, 'worker'), lines = [job.label, detail(job, index), usage(job)].filter(Boolean);
+        const row = node('div', undefined, 'lean-row'), lines = [job.label, detail(job, index), usage(job)].filter(Boolean);
         row.title = lines.join('\n') + (job.blocking ? '\nA review or a publication waits for it, so it runs before other validations.' : '');
         row.append(worker(job.owner) ? workerButton(job.owner)
           : node('span', {operator: 'You', integrator: 'Integrator', validation: 'Validation'}[job.owner] || job.owner || 'Unknown'),
           ...lines.map(line => node('span', line, 'muted')));
+        // The operator's controls of this check, from a service that has them.
+        if (service.settings) row.append(leanJobControls(job));
         list.append(row);
       }
       if (items.length > limit) list.append(node('p', (items.length - limit) + ' more ' + title.toLowerCase(), 'muted group-empty'));
@@ -3705,6 +4264,7 @@ if (typeof document !== 'undefined') {
       el('show-tasks').textContent = 'Tasks (' + data.task_count + ')';
       el('show-setup').disabled = false;
       el('show-controls').disabled = false;
+      el('show-rotation').disabled = false;
       // After the first run the dialog shows saved settings rather than a fresh setup.
       el('show-setup').textContent = el('setup-heading').textContent = data.runs.length ? 'Project settings' : 'Project setup';
       if (typeof matchMedia === 'function' && !selected && !drawerOffered && matchMedia('(max-width: 580px)').matches) {
@@ -3772,7 +4332,7 @@ if (typeof document !== 'undefined') {
     el(prefix + '-effort').onchange = () => setupChoice() ? setupStore.selectEffort(el(prefix + '-effort').value)
       : editAgents(draft => { draft.models[key].effort = el(prefix + '-effort').value; });
   }
-  el('agent-worker-claude-model').oninput = () => editAgents(draft => { draft.models.worker_claude.model = el('agent-worker-claude-model').value; });
+  el('agent-worker-claude-model').onchange = () => editAgents(draft => { draft.models.worker_claude.model = el('agent-worker-claude-model').value; });
   el('agent-worker-claude-effort').onchange = () => editAgents(draft => { draft.models.worker_claude.effort = el('agent-worker-claude-effort').value; });
   for (const [role, backend] of AGENT_ROWS) {
     const box = el('agent-' + role + '-' + backend + '-existing');
@@ -3783,22 +4343,33 @@ if (typeof document !== 'undefined') {
   el('agent-waker-model').onchange = () => editAgents(draft => { draft.waker.model = el('agent-waker-model').value; });
   el('agent-waker-effort').onchange = () => editAgents(draft => { draft.waker.effort = el('agent-waker-effort').value; });
   el('agent-answer-deadline').oninput = () => editAgents(draft => { draft.deadline = el('agent-answer-deadline').value; });
+  el('agent-usage-recording').onchange = () => editAgents(draft => { draft.usageRecording = el('agent-usage-recording').value; });
   for (const backend of ['codex', 'claude']) {
     el('agent-sessions-' + backend).oninput = () => editAgents(draft => { draft.sessions[backend] = el('agent-sessions-' + backend).value; });
-    el('agent-idle-' + backend).oninput = () => editAgents(draft => { draft.idle[backend] = el('agent-idle-' + backend).value; });
+    el('agent-idle-' + backend).oninput = () => editRotation(draft => { draft.idle[backend] = el('agent-idle-' + backend).value; });
+    el('rotation-context-' + backend).oninput = () => editRotation(draft => { draft.context[backend] = el('rotation-context-' + backend).value; });
   }
+  el('agent-new-worker-rotation').onchange = () => editRotation(draft => { draft.newWorkerRotation = el('agent-new-worker-rotation').value; });
   for (const key of ['delay', 'threshold']) {
     el('agent-batch-' + key).oninput = () => editAgents(draft => { draft.batch[key] = el('agent-batch-' + key).value; });
   }
   el('agent-settings-save').onclick = () => { void saveAgentSettings(); };
   el('agent-settings-reload').onclick = () => { agents.state = ''; void loadAgentSettings(); };
+  el('show-rotation').onclick = () => {
+    if (!data) return;
+    if (!el('rotation-dialog').open) el('rotation-dialog').showModal();
+    rotationTab.state = '';
+    void loadRotation();
+  };
+  el('rotation-save').onclick = () => { void saveRotation(); };
+  el('rotation-reload').onclick = () => { rotationTab.state = ''; void loadRotation(); };
   el('people-toggle').onclick = () => setDrawer(!document.body.classList.contains('drawer-open'));
-  el('lean-stats').onclick = () => {
-    const group = el('lean-group'), scroller = group.closest('.principal-groups');
-    group.open = true;
-    if (typeof matchMedia === 'function' && matchMedia('(max-width: 580px)').matches) setDrawer(true);
-    // Only the sidebar scrolls; scrolling the page would also move a drawer that is sliding in.
-    if (scroller) scroller.scrollTop += group.getBoundingClientRect().top - scroller.getBoundingClientRect().top;
+  // The Lean tab, from the header or from the status bar's summary of the service.
+  el('show-lean').onclick = el('lean-stats').onclick = () => {
+    if (!data) return;
+    leanForm.signature = null;
+    renderLean();
+    if (!el('lean-dialog').open) el('lean-dialog').showModal();
   };
   el('drawer-backdrop').onclick = () => setDrawer(false);
   el('task-filter').oninput = () => {

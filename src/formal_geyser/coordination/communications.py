@@ -158,8 +158,8 @@ class Communications(GatewayReceipts):
     def _read_message(self, c, row) -> dict:
         content = self._read_document(row)
         if "sender_role" not in content:
-            # Old request responses may have come from either a worker or the
-            # operator. Keep their files/hashes intact and do not invent authority.
+            # A request response recorded without its sender may have come from either a worker
+            # or the operator. Keep its files/hashes intact and do not invent authority.
             if content["direction"] == "to_user":
                 sender = self._message_sender(c, Actor(role=Role.WORKER, worker_id=row["worker_id"]))
             elif content.get("request_id") is None:
@@ -278,8 +278,8 @@ class Communications(GatewayReceipts):
         title, text = _text(p["title"], "Title", 1000), _text(p["text"], "Request")
         scope = ({"task_id": attempt["task_id"], "task_revision": attempt["task_revision"]}
                  if kind == "question" else {})
-        # Historical unscoped questions retain their files, IDs and receipts.
-        # New questions cannot silently reuse those ambiguous global records.
+        # Unscoped question records retain their files, IDs and receipts.
+        # A question scoped to its task cannot silently reuse those ambiguous global records.
         key = digest({"kind": kind, "key": source_key, **scope})
         row = c.execute("SELECT * FROM external_requests WHERE request_key=?", (key,)).fetchone()
         if row is None:
@@ -685,8 +685,7 @@ class Communications(GatewayReceipts):
 
     async def accessible_literature(self, source_id: str) -> dict:
         """Resolve one exact native source for citation/validation, without re-registering it: its
-        entry on a read connection, then its files verified off the coordination thread. In the
-        Linux pilot verifying a 60,579-file source held that thread for 44 s."""
+        entry on a read connection, then its files verified off the coordination thread."""
         def read(c):
             row = c.execute("SELECT * FROM literature_entries WHERE id=?", (source_id,)).fetchone()
             if row is None:

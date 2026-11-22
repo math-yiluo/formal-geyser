@@ -1,11 +1,16 @@
 """Exact module closure, checker guards, and configured source-size regressions."""
+import re
 from copy import deepcopy
+from pathlib import Path
 
 import pytest
 
+import formal_geyser
 from formal_geyser import schemas
 from formal_geyser.coordination.snapshot_limits import (
+    FORMER_MAX_SNAPSHOT_BYTES,
     FORMER_MAX_SNAPSHOT_FILES,
+    MAX_SNAPSHOT_BYTES,
     MAX_SNAPSHOT_FILES,
 )
 from formal_geyser.coordination.storage import BlobStore
@@ -13,6 +18,7 @@ from formal_geyser.mathematical_artifacts import (
     module_imports,
     snapshot_module_order,
     source_closure,
+    source_module_graph,
     validate_snapshot_sources,
 )
 from formal_geyser.plugin import LeanPlugin
@@ -73,6 +79,61 @@ def test_source_closure_follows_imports_and_excludes_unrelated_modules(tmp_path)
     assert source_closure(blobs, changed, ["Main.lean"]) == closure
 
 
+def test_each_module_source_is_read_and_parsed_once(tmp_path, monkeypatch):
+    """Imports are remembered by the blob's hash: a second graph of the same Library, as each
+    candidate validation builds, reads no module again."""
+    blobs = BlobStore(tmp_path / "blobs")
+    files = paired_sources({"Top": "import Mid\ndef top : Nat := mid", "Mid": "import Low\ndef mid : Nat := low",
+                            "Low": "def low : Nat := 7"})
+    entries = [{"path": path, "sha256": blobs.put(body)} for path, body in sorted(files.items())]
+    reads = []
+    get = blobs.get
+    monkeypatch.setattr(blobs, "get", lambda sha: (reads.append(sha), get(sha))[1])
+    first = source_module_graph(blobs, entries)
+    seen = len(reads)
+    assert source_module_graph(blobs, entries) == first and len(reads) == seen
+    assert first[1] == {"Top": {"Mid"}, "Mid": {"Low"}, "Low": set()}
+
+
+async def test_a_candidate_base_is_read_off_the_event_loop(tmp_path, monkeypatch):
+    """The base's manifest holds the whole Library: it is read off the event loop."""
+    import threading
+
+    from formal_geyser import verification
+
+    blobs = BlobStore(tmp_path / "blobs")
+    manifest = blobs.put_json({"files": [{"path": "A.lean", "sha256": blobs.put(b"def a : Nat := 1")}]})
+
+    class Database:
+        async def call(self, function):
+            return function(None)
+
+    class Repository:
+        def snapshot(self, commit, store):
+            return manifest
+
+    class Hub:
+        db = Database()
+
+        def __init__(self):
+            self.blobs = blobs
+
+        def _candidate_repository(self, c, artifact_id):
+            return {"base_commit": "0" * 40}
+
+        def _repository(self):
+            return Repository()
+
+    threads = []
+    read = verification.read_snapshot
+    monkeypatch.setattr(verification, "read_snapshot",
+                        lambda store, sha, **options: (threads.append(threading.current_thread()),
+                                                       read(store, sha, **options))[1])
+    files = await verification.candidate_base_files(Hub(), "candidate")
+    assert files == {"A.lean": blobs.put(b"def a : Nat := 1")}
+    assert threads and threading.main_thread() not in threads
+
+
 
 
 def configured_size_case(proof_case):
@@ -97,16 +158,41 @@ async def test_normalization_honors_configured_snapshot_limit(proof_case):
         await LeanPlugin().normalize_submission(hub, task, payload, snapshot)
 
 
-async def test_an_environment_at_the_former_cap_allows_the_current_cap(proof_case, monkeypatch):
-    # Every task pins its environment, and the pilot's was recorded at the former platform cap of
-    # 20,000 files, which candidates holding the whole Library outgrew. A lower limit still binds.
-    assert ExecutionLimits(snapshot_files=FORMER_MAX_SNAPSHOT_FILES).snapshot_file_limit == MAX_SNAPSHOT_FILES
-    assert ExecutionLimits(snapshot_files=4096).snapshot_file_limit == 4096
+async def test_an_environment_recorded_at_a_former_maximum_allows_the_present_one(proof_case, monkeypatch):
+    # Every task pins its environment. One recorded at a former maximum takes the present one,
+    # which candidates holding the whole Library need; a lower recorded limit still binds.
+    for former in FORMER_MAX_SNAPSHOT_FILES:
+        assert former < MAX_SNAPSHOT_FILES
+        assert ExecutionLimits(snapshot_files=former).snapshot_file_limit == MAX_SNAPSHOT_FILES
+    for former in FORMER_MAX_SNAPSHOT_BYTES:
+        assert former < MAX_SNAPSHOT_BYTES
+        assert ExecutionLimits(snapshot_bytes=former).snapshot_byte_limit == MAX_SNAPSHOT_BYTES
+    limits = ExecutionLimits(snapshot_files=4096, snapshot_bytes=8192)
+    assert (limits.snapshot_file_limit, limits.snapshot_byte_limit) == (4096, 8192)
+    # The fixture's snapshot has 2,050 files of some 60 KB in all.
     hub, task, payload, snapshot, environment = configured_size_case(proof_case)
-    monkeypatch.setattr(schemas, "FORMER_MAX_SNAPSHOT_FILES", 1024)
+    monkeypatch.setattr(schemas, "FORMER_MAX_SNAPSHOT_FILES", frozenset({1024}))
     environment["limits"]["snapshot_files"] = 1024
     normalized = await LeanPlugin().normalize_submission(hub, task, payload, snapshot)
     assert normalized["data"]["bundle"]["snapshot"] == snapshot
     environment["limits"]["snapshot_files"] = 1023
     with pytest.raises(RegistryError, match="Snapshot file limit"):
         await LeanPlugin().normalize_submission(hub, task, payload, snapshot)
+    environment["limits"]["snapshot_files"] = 4096
+    monkeypatch.setattr(schemas, "FORMER_MAX_SNAPSHOT_BYTES", frozenset({2048}))
+    environment["limits"]["snapshot_bytes"] = 2048
+    normalized = await LeanPlugin().normalize_submission(hub, task, payload, snapshot)
+    assert normalized["data"]["bundle"]["snapshot"] == snapshot
+    environment["limits"]["snapshot_bytes"] = 2049
+    with pytest.raises(RegistryError, match="Snapshot byte limit"):
+        await LeanPlugin().normalize_submission(hub, task, payload, snapshot)
+
+
+def test_no_module_holds_a_snapshot_to_the_recorded_fields_themselves():
+    # A reader of `limits.snapshot_files` or `limits.snapshot_bytes` pins a running instance to
+    # the maximum of the day its environment was recorded, whatever the platform allows since.
+    raw = re.compile(r"limits\.snapshot_(?:files|bytes)\b")
+    found = [f"{path.relative_to(Path(formal_geyser.__file__).parent).as_posix()}:{number}"
+             for path in sorted(Path(formal_geyser.__file__).parent.rglob("*.py"))
+             for number, line in enumerate(path.read_text(encoding="utf-8").splitlines(), 1) if raw.search(line)]
+    assert found == []

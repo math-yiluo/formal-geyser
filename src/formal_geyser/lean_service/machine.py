@@ -7,9 +7,7 @@ from pathlib import Path
 from .. import cgroups
 
 # Unless configured, the Lean service and every process it starts may hold this share of the
-# machine's memory together; the rest stays for TaskHub, its workers and the system. On the pilot
-# (46 GiB) on 2026-11-09 Lean held 16-22 GiB, TaskHub 12 and the workers' processes 13 when the
-# memory ran out.
+# machine's memory together; the rest stays for TaskHub, its workers and the system.
 SERVICE_MEMORY_SHARE = 0.6
 
 
@@ -34,18 +32,41 @@ def memory(cgroup: Path | None = None) -> tuple[int, int] | None:
     return available, available + swap
 
 
+def total_memory() -> int | None:
+    """This machine's installed memory in bytes; None where it cannot be read."""
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemTotal:"):
+                return int(line.split()[1]) * 1024
+    except (OSError, ValueError, IndexError):
+        pass
+    return None
+
+
 def memory_limit(gib: float | None) -> int | None:
     """The Lean service's memory bound in bytes (LeanServiceConfig.service_memory_gib): that many
     GiB, or by default (None) SERVICE_MEMORY_SHARE of this machine's memory; 0: no bound."""
     if gib is not None:
         return int(gib * 2**30) if gib > 0 else None
-    try:
-        for line in Path("/proc/meminfo").read_text().splitlines():
-            if line.startswith("MemTotal:"):
-                return int(int(line.split()[1]) * 1024 * SERVICE_MEMORY_SHARE)
-    except (OSError, ValueError, IndexError):
-        pass
-    return None
+    total = total_memory()
+    return None if total is None else int(total * SERVICE_MEMORY_SHARE)
+
+
+# Unless configured, a job is large from one part in this many of the memory the Lean service may
+# hold, and never from less than LARGE_MEMORY_LEAST: one large job runs at a time
+# (scheduler.Policy).
+LARGE_MEMORY_PARTS = 5
+LARGE_MEMORY_LEAST = 6 * 2**30
+
+
+def large_memory(gib: float | None, service_gib: float | None) -> int:
+    """The size in bytes from which a job is large (LeanServiceConfig.large_memory_gib): that many
+    GiB (0: no job is large), or by default (None) a fifth of the service's memory bound, of the
+    machine's memory where the service has none, and at least LARGE_MEMORY_LEAST."""
+    if gib is not None:
+        return int(gib * 2**30)
+    bound = memory_limit(service_gib) or total_memory() or 0
+    return max(LARGE_MEMORY_LEAST, bound // LARGE_MEMORY_PARTS)
 
 
 class CpuMeter:

@@ -142,10 +142,9 @@ class DagFiles:
         return self.reference(revision, key, view.manifest_sha256)
 
     def prune(self, head_revision: int, *, now: float | None = None) -> int:
-        """Remove revisions no update can still merge from: below the REVISIONS_KEPT newest and older
-        than REVISION_DAYS. Revision 0, the original pair, stays. An update made from a removed
-        revision is refused as a revision conflict, to be read again and merged. In the Linux pilot
-        2,630 revisions, each a full copy of the pair, held 8.7 GB; about 125 were made a day."""
+        """Remove revisions no update can still merge from: below the REVISIONS_KEPT newest and
+        older than REVISION_DAYS. Revision 0, the original pair, stays. An update made from a
+        removed revision is refused as a revision conflict, to be read again and merged."""
         now = time.time() if now is None else now
         removed = 0
         with self._installation_lock():

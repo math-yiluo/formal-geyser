@@ -17,7 +17,9 @@
 - `project.toml`: the old settings, for reference only; `core.json`: what the bundle holds.
 
 `import_core` seeds a fresh, empty instance from a bundle, with the service stopped: the
-instance must have been initialized from the bundle's `library/` (`taskctl init --from-library`).
+instance must have been initialized from the bundle's `library/` (`taskctl init --from-library`),
+or, when the operator says the Library was changed in between (`migrated`), from whatever Library
+the operator made of it: that Library is then taken as it is, and nothing is compared.
 Each task keeps its id, so what its words, the DAGs and its draft say of other carried tasks
 holds; it starts again at revision 1 with the new instance's environment. A requirement or
 input that names something the new instance does not have (an artifact, a finished or
@@ -25,7 +27,8 @@ unfinished-elsewhere task) is removed, and the task's context says what it was. 
 conversations, workspaces, candidates, reviews, evidence and history stay with the old instance;
 no run is started. A carried task that had a worker keeps its number X for its first executor
 in the new instance, Worker X (worker_names.kept_worker_number); `keep_carried_worker_numbers`
-does the same for an instance seeded before this, renumbering its workers.
+does the same for a seeded instance whose carried tasks did not keep their numbers, renumbering
+its workers.
 """
 from __future__ import annotations
 
@@ -42,6 +45,7 @@ from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
 
+from ..bootstrap_pins import EXTERNAL_DIRECTORY
 from ..registry import read_snapshot
 from .config import load_config
 from .errors import HubError
@@ -168,8 +172,8 @@ def export_core(project: Path, destination: Path) -> dict:
 
 
 def _task_numbers(db: sqlite3.Connection) -> dict[str, int]:
-    """Each work task's number (Task N). An instance from before numbering has none stored: it
-    gets the numbers its first start with numbering would give (task_names.work_task_order)."""
+    """Each work task's number (Task N). An instance without stored numbers gets the numbers its
+    first start with numbering would give (task_names.work_task_order)."""
     if "task_number" in {row[1] for row in db.execute("PRAGMA table_info(tasks)")}:
         return {row[0]: row[1] for row in db.execute("SELECT id,task_number FROM tasks WHERE task_number IS NOT NULL")}
     return {task_id: number for number, task_id in enumerate(work_task_order(db, unnumbered=False))}
@@ -285,20 +289,32 @@ def _export(project: Path, state: Path, destination: Path, db: sqlite3.Connectio
     _write_json(destination / "literature.json", literature)
 
     # The Library at its last recorded publication, from Git. The view under library/ is refreshed
-    # only when something reads it: the Linux pilot's still showed 7ccb886 an hour after 9bb3bef
-    # was published (2026-11-08), and a bundle taken from it lacked that publication.
+    # only when something reads it.
     current_path = project / "library" / "current.json"
     pointer: dict[str, Any] = (json.loads(current_path.read_text(encoding="utf-8")) if current_path.is_file()
                                else {"commit": None})
     repository = state / "repository.git"
     commit = _published_commit(db) if load_config(project).repository.enabled and repository.is_dir() else None
+    packages = []
     if commit is not None:
         library = _export_commit(repository, commit, destination / "library")
+        # The vendored packages, which the repository keeps on branches of their own, go where an
+        # initialization takes them from: beside the Library's sources, one directory each.
+        prefix = f"refs/heads/{EXTERNAL_DIRECTORY}/"
+        kept = [line.split(" ", 1) for line in _git(
+            repository, "for-each-ref", "--format=%(objectname) %(refname)", prefix).decode("utf-8").splitlines()]
+        if kept and any(item["path"].split("/", 1)[0].upper().casefold() == EXTERNAL_DIRECTORY for item in library):
+            raise ValueError(f"The Library uses {EXTERNAL_DIRECTORY}/, where its vendored packages are exported")
+        for package_commit, ref in sorted(kept, key=lambda item: item[1]):
+            name = ref.removeprefix(prefix)
+            files = _export_commit(repository, package_commit, destination / "library" / EXTERNAL_DIRECTORY / name)
+            packages.append({"name": name, "commit": package_commit, "files": len(files)})
     else:  # No managed repository: the view is all there is.
         commit = pointer["commit"]
         library = _copy_tree(project / "library" / pointer["root"], destination / "library") if "root" in pointer else []
     (destination / "library").mkdir(exist_ok=True)
-    _write_json(destination / "library.json", {"commit": commit, "files": library})
+    _write_json(destination / "library.json", {"commit": commit, "files": library,
+                                               **({"packages": packages} if packages else {})})
 
     # Every task, read-only, for the operator; and the old settings.
     history = destination / "history" / "tasks.jsonl"
@@ -321,31 +337,33 @@ def _export(project: Path, state: Path, destination: Path, db: sqlite3.Connectio
             "history_tasks": len(current), "next_task_number": max(numbers.values(), default=-1) + 1}
 
 
-def _describe_artifact(artifact_id: str, references: dict) -> str:
+def _describe_artifact(artifact_id: str, references: dict, migrated: bool = False) -> str:
     record = references["artifacts"].get(artifact_id)
     if record is None:
         return f"artifact {artifact_id} (unknown to the previous instance's ledger)"
     title = f" from task \"{record['title']}\"" if record.get("title") else ""
     if record.get("published_commit"):
         where = ", ".join(record["paths"]) or "the Library"
-        return (f"{record['kind']} {artifact_id}{title}, published in the Library this instance starts from "
-                f"({where})")
+        library = "the previous instance's Library" if migrated else "the Library this instance starts from"
+        return f"{record['kind']} {artifact_id}{title}, published in {library} ({where})"
     return f"{record['kind']} {artifact_id}{title}, {record['status']} and not carried over (it was never published)"
 
 
-def _describe_task(task_id: str, references: dict) -> str:
+def _describe_task(task_id: str, references: dict, migrated: bool = False) -> str:
     record = references["tasks"].get(task_id)
     if record is None:
         return f"task {task_id} (not in the previous instance)"
     if record["state"] == "done":
-        return (f"task {task_id} \"{record['title']}\", done in the previous instance (what it published "
-                f"is in the Library this instance starts from)")
+        library = "was in that instance's Library" if migrated else "is in the Library this instance starts from"
+        return f"task {task_id} \"{record['title']}\", done in the previous instance (what it published {library})"
     return f"task {task_id} \"{record['title']}\", {record['state']} in the previous instance and not carried over"
 
 
 def carried_contract(entry: dict, carried: set[str], references: dict, environments: set[str],
-                     moved_on: str) -> dict:
-    """The contract a carried task is published with in the new instance (see the module)."""
+                     moved_on: str, migrated: bool = False) -> dict:
+    """The contract a carried task is published with in the new instance (see the module).
+
+    `migrated`: the new instance's Library is not the previous one's, and the task is told so."""
     contract = dict(entry["contract"])
     notes: list[str] = []
     payload = dict(contract.get("payload") or {})
@@ -353,18 +371,19 @@ def carried_contract(entry: dict, carried: set[str], references: dict, environme
         del payload["environment_artifact"]  # The new instance binds its own.
     for key in ("subject_artifact",):
         if payload.get(key):
-            notes.append(f"Its {key.replace('_', ' ')} was {_describe_artifact(payload.pop(key), references)}.")
+            notes.append(f"Its {key.replace('_', ' ')} was "
+                         f"{_describe_artifact(payload.pop(key), references, migrated)}.")
     if payload.get("parent_task_id"):
         if payload["parent_task_id"] in carried:
             payload["parent_task_revision"] = 1
         else:
-            notes.append(f"Its parent was {_describe_task(payload.pop('parent_task_id'), references)}.")
+            notes.append(f"Its parent was {_describe_task(payload.pop('parent_task_id'), references, migrated)}.")
             payload.pop("parent_task_revision", None)
     inputs: list[str] = []  # Every input names a record of the previous instance.
     for item in contract.get("inputs", []):
         if item in environments:
             continue
-        notes.append(f"Input {_describe_artifact(item, references)}.")
+        notes.append(f"Input {_describe_artifact(item, references, migrated)}.")
     requirements: list[dict[str, Any]] = []
     for requirement in contract.get("requirements", []):
         requirement = {key: value for key, value in requirement.items() if key != "policy"}
@@ -373,16 +392,20 @@ def carried_contract(entry: dict, carried: set[str], references: dict, environme
                 requirements.append({**requirement, "task_revision": 1})
             else:
                 notes.append(f"Requirement {requirement['key']}: "
-                             f"{_describe_task(requirement['task_id'], references)}; removed.")
+                             f"{_describe_task(requirement['task_id'], references, migrated)}; removed.")
         elif requirement.get("artifact_id"):
             notes.append(f"Requirement {requirement['key']}: "
-                         f"{_describe_artifact(requirement['artifact_id'], references)}; removed.")
+                         f"{_describe_artifact(requirement['artifact_id'], references, migrated)}; removed.")
     contract.update(payload=payload, inputs=inputs, requirements=requirements)
     header = (f"{NOTE_HEADER} on {moved_on}: this task keeps its id and starts again at revision 1 "
               f"(it was revision {entry['revision']}, {entry['state']}). Its workers, their conversations and "
               f"workspaces, its candidates and reviews stayed behind; its shared draft and the shared DAGs "
               f"came along. Ids of other carried tasks still name them here; any other id names a record "
               f"of the previous instance.")
+    if migrated:
+        header += (" The Library of this instance is not the previous instance's: it was changed between the "
+                   "two. A file, a path or a declaration named in this task's words, its draft or below may "
+                   "have moved, changed or gone; what this instance's Library holds is what counts.")
     context = contract.get("context") or ""
     block = "\n\n" + header + ("\n" + "\n".join("- " + note for note in notes) if notes else "")
     room = CONTEXT_LIMIT - len(context)
@@ -432,8 +455,14 @@ def _order(entries: list[dict], carried: set[str], root: str | None) -> list[dic
     return ordered
 
 
-async def import_core(hub, bundle: Path) -> dict:
-    """Seed `hub`, a fresh instance with its service stopped, from `bundle` (see the module)."""
+async def import_core(hub, bundle: Path, *, migrated: bool = False) -> dict:
+    """Seed `hub`, a fresh instance with its service stopped, from `bundle` (see the module).
+
+    `migrated` says the instance was initialized from a Library the operator made of the bundle's
+    (another Lean/Mathlib baseline, or any other revision): files added, removed, moved or
+    rewritten. That Library is taken as it is. Nothing is compared with the bundle's, and the
+    bundle's list of files is not kept beside the instance.
+    """
     bundle = bundle.resolve()
     core = json.loads((bundle / "core.json").read_text(encoding="utf-8"))
     if core.get("format") != FORMAT:
@@ -446,14 +475,15 @@ async def import_core(hub, bundle: Path) -> dict:
         raise HubError("CORE_TARGET_NOT_EMPTY", f"Import into a fresh instance; this one has {counts}", 409)
     environment = None
     if hub.config.domain == "lean":
-        environment = await asyncio.to_thread(_check_library, hub, bundle)
+        environment = await asyncio.to_thread(_check_library, hub, bundle, migrated)
     record_dir.mkdir(parents=True, exist_ok=True)
     if not resuming:
         _write_json(record_dir / "started.json", {"bundle": str(bundle), "started_at": time.time(),
                                                   "moved_on": time.strftime("%Y-%m-%d")})
     # A resumed import repeats the first attempt's commands exactly, so they are retries, not new ones.
     moved_on = json.loads((record_dir / "started.json").read_text(encoding="utf-8"))["moved_on"]
-    for name in ("core.json", "references.json", "library.json"):
+    # After a migration the bundle's list of Library files describes another Library than this one.
+    for name in ("core.json", "references.json", *(() if migrated else ("library.json",))):
         shutil.copyfile(bundle / name, record_dir / name)
     shutil.copyfile(bundle / "history" / "tasks.jsonl", record_dir / "history-tasks.jsonl")
     key = "core-transfer:" + core["bundle_id"] + ":"
@@ -482,9 +512,9 @@ async def import_core(hub, bundle: Path) -> dict:
     environments = set(core.get("environments", []))
     root = core.get("root_task_id") if core.get("root_task_id") in carried else None
     for entry in _order(entries, carried, root):
-        contract = carried_contract(entry, carried, references, environments, moved_on)
-        # A task keeps its id and its number (Task N); a bundle from before numbering has none,
-        # and the task takes the next.
+        contract = carried_contract(entry, carried, references, environments, moved_on, migrated)
+        # A task keeps its id and its number (Task N); a task the bundle gives no number takes
+        # the next.
         await command("task.publish", "task:" + entry["id"],
                       {"contract": contract, "task_id": entry["id"], "deduplicate": False,
                        **({"task_number": entry["number"]} if entry.get("number") is not None else {})})
@@ -520,7 +550,8 @@ async def import_core(hub, bundle: Path) -> dict:
     summary = {"bundle_id": core["bundle_id"], "tasks": len(entries), "drafts": drafts,
                "dag_revision": dag_revision, "literature_skipped": skipped_literature,
                "environment": environment, "library_commit": core["library_commit"],
-               "kept_worker_numbers": len(kept), "record": str(record_dir)}
+               "kept_worker_numbers": len(kept), "record": str(record_dir),
+               **({"migrated": True} if migrated else {})}
     _write_json(record_dir / "import.json", {**summary, "finished_at": time.time()})
     return summary
 
@@ -532,8 +563,9 @@ def _kept_numbers(entries: list[dict]) -> dict[str, int]:
 
 
 async def keep_carried_worker_numbers(hub, bundle: Path) -> dict:
-    """For an instance seeded from `bundle` before carried tasks kept their numbers: keep them
-    now and renumber its workers as if they had been kept from the start, with the service stopped.
+    """For an instance seeded from `bundle` whose carried tasks did not keep their numbers: keep
+    them now and renumber its workers as if they had been kept from the start, with the service
+    stopped.
 
     Each task of the bundle that had a worker keeps its number X. Its first executor here, if it
     has one, becomes Worker X; any other worker whose number a task keeps takes the next number
@@ -602,13 +634,24 @@ def _source(path: str) -> bool:
             and not any(part.casefold() in _SKIPPED_DIRECTORIES for part in parts[:-1]))
 
 
-def _check_library(hub, bundle: Path) -> str:
-    """The new instance's prepared environment, once its initial Library is the bundle's."""
+def _check_library(hub, bundle: Path, migrated: bool = False) -> str:
+    """The new instance's prepared environment, once its initial Library may take the bundle's tasks.
+
+    Without `migrated` that Library must be the bundle's, file for file, which catches an instance
+    initialized from another directory. With `migrated` the operator says the Library was changed
+    between export and initialization, and it is taken as it is: files may have been added,
+    removed, moved or rewritten, Lean and Markdown alike, and nothing here reads the bundle's
+    Library, compares the two or records a difference. What holds of a migrated Library is what
+    holds of any initial Library: initialization compiled it as a whole before the instance
+    became ready.
+    """
     path = hub.state_dir / "initialization.json"
     marker = json.loads(path.read_text(encoding="utf-8")) if path.is_file() else {}
     if marker.get("state") != "ready":
         raise HubError("CORE_TARGET_NOT_READY", "Initialize the instance from the bundle's library/ first "
                        "(taskctl init --domain lean --from-library BUNDLE/library)", 409)
+    if migrated:
+        return marker["environment_artifact"]
     imported = {item["path"]: item["sha256"] for item in read_snapshot(hub.blobs, marker["initial_snapshot"])
                 if _source(item["path"])}
     expected = {item["path"]: item["sha256"]
@@ -619,7 +662,9 @@ def _check_library(hub, bundle: Path) -> str:
     missing = sorted(set(expected) - set(imported))
     changed = sorted(path for path in set(expected) & set(imported) if expected[path] != imported[path])
     if missing or extra or changed:
-        raise HubError("CORE_LIBRARY_MISMATCH", "The instance was not initialized from this bundle's Library", 409,
+        raise HubError("CORE_LIBRARY_MISMATCH",
+                       "The instance was not initialized from this bundle's Library (if the Library was "
+                       "changed on purpose between export and initialization, import with --migrated)", 409,
                        details={"missing": missing[:20], "extra": extra[:20], "changed": changed[:20],
                                 "counts": [len(missing), len(extra), len(changed)]})
     return marker["environment_artifact"]

@@ -274,7 +274,7 @@ test('session selection stays with each person without adding helper sessions to
   assert.equal(app.el('reviewer-list').querySelectorAll('button').length, 1);
 });
 
-test('the sidebar lists the Lean service queue without blocking normal conversation refresh', async () => {
+test('the Lean tab lists the Lean service queue without blocking normal conversation refresh', async () => {
   const app = harness(); await app.load();
   app.state.overview = {...app.state.overview, lean_resources: {
     threads: 16, threads_in_use: 6, memory_available: 12 * 2 ** 30, sessions: [{key: 'session'}],
@@ -286,20 +286,44 @@ test('the sidebar lists the Lean service queue without blocking normal conversat
            {id: 'c', lane: 'interactive', owner: 'operator', label: 'formalizectl check Other', state: 'queued', threads: 0,
             blocking: false, seconds: 125}]}};
   await app.refresh();
-  const group = app.el('lean-group'), list = app.el('lean-list');
-  assert.equal(group.classList.contains('hidden'), false);
+  const tab = app.el('show-lean'), dialog = app.el('lean-dialog'), list = app.el('lean-list');
+  assert.equal(tab.classList.contains('hidden'), false);
   assert.equal(app.el('lean-count').textContent, '(3 checks)');
   assert.equal(app.el('lean-stats').textContent, 'Lean service · 1 running · 2 waiting');
-  group.open = false; app.el('lean-stats').onclick();
-  assert.equal(group.open, true);  // The status bar's summary opens the list.
+  assert.equal(dialog.open, false);
+  app.el('lean-stats').onclick();
+  assert.equal(dialog.open, true);  // The status bar's summary opens the tab, as its header button does.
+  dialog.close(); tab.onclick();
+  assert.equal(dialog.open, true);
   assert.match(list.textContent, /6 of 16 threads in use · 12\.0 GiB free · 1 open Lean session/);
   assert.deepEqual(list.children.filter(row => row.tag === 'h3').map(row => row.textContent), ['Running (1)', 'Waiting (2)']);
-  assert.deepEqual(list.children.filter(row => row.className === 'worker').map(row => row.children.map(item => item.textContent)), [
+  // A service without the operator's controls is listed as it is, with no buttons.
+  assert.equal(app.el('lean-controls').classList.contains('hidden'), true);
+  assert.deepEqual(list.children.filter(row => row.className === 'lean-row').map(row => row.children.map(item => item.textContent)), [
     ['Worker 0', 'Proof candidate c-1', 'Validation, priority · running under 1 min', '6 threads · 3.0 GiB'],
     ['Reviewer 1', 'lean_check Example', '#1 · Dev check · waiting under 1 min'],
     ['You', 'formalizectl check Other', '#2 · Dev check · waiting 2 min']]);
   app.button(direct.id).onclick(); await settle();
   assert.equal(app.el('message').disabled, false);
+  // A service that has the operator's controls shows its settings and each check's buttons.
+  const setting = (value, configured = value, extra = {}) => ({value, configured, source: value === configured ? 'config' : 'operator', ...extra});
+  app.state.overview = {...app.state.overview, lean_resources: {...app.state.overview.lean_resources, instance: 'i1',
+    settings: {integrator_first: setting(true, false), integrator_threads: setting(16), compile_permits: setting(true, false, {running: false}),
+      paused_lanes: {value: ['official'], configured: [], source: 'operator'}},
+    jobs: app.state.overview.lean_resources.jobs.map(job => ({...job, pinned: job.id === 'b', paused: job.id === 'c', most: 4}))}};
+  await app.refresh();
+  const controls = app.el('lean-controls');
+  assert.equal(controls.classList.contains('hidden'), false);
+  assert.match(controls.textContent, /Controls · 3 set here/);
+  assert.match(controls.textContent, /Integrator first.*Integrator threads.*Compile permits.*after a restart; now off.*Start no new.*Validations/);
+  assert.deepEqual(controls.querySelectorAll('button').map(button => button.textContent),
+    ['project.toml', 'project.toml', 'Apply', 'Discard', 'Restart Lean service']);
+  const rows = list.children.filter(row => row.className === 'lean-row');
+  assert.match(rows[1].textContent, /Dev check, pinned/);
+  assert.match(rows[2].textContent, /Dev check, held by you/);
+  assert.deepEqual(rows.map(row => row.children.at(-1).querySelectorAll('button').map(button => button.textContent)), [
+    ['Freeze', 'Threads…', 'Start over', 'Cancel'], ['Unpin', 'Hold', 'Threads…', 'Cancel'],
+    ['Pin first', 'Let it run', 'Threads…', 'Cancel']]);
   app.state.overview = {...app.state.overview, lean_resources: {threads: 16, threads_in_use: 0, sessions: [],
     counts: {running: 0, queued: 0, suspended: 0}, jobs: []}};
   await app.refresh();
@@ -312,11 +336,12 @@ test('the sidebar lists the Lean service queue without blocking normal conversat
   assert.match(list.textContent, /Not running\. It starts with the next Lean check\./);
   app.state.overview = {...app.state.overview, lean_resources: null};  // Not a Lean project.
   await app.refresh();
-  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(tab.classList.contains('hidden'), true);
+  assert.equal(dialog.open, false);  // The tab closes with its service.
   assert.equal(app.el('lean-stats').classList.contains('hidden'), true);
   // A TaskHub older than the Lean service reports its memory admission, which is no queue.
   app.state.overview = {...app.state.overview, lean_resources: {reserved_jobs: 2, waiting: [{label: 'Proof candidate'}]}};
   await app.refresh();
-  assert.equal(group.classList.contains('hidden'), true);
+  assert.equal(tab.classList.contains('hidden'), true);
   assert.doesNotMatch(app.el('lean-stats').textContent + list.textContent, /undefined/);
 });

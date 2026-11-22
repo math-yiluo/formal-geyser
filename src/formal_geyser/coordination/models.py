@@ -31,12 +31,12 @@ class Limits(StrictModel):
 
 
 # The one Codex version whose app-server protocol this runtime was audited against.
-AUDITED_CODEX_VERSION = "0.160.0"
+AUDITED_CODEX_VERSION = "0.167.2"
 
 
 class RoleEfforts(StrictModel):
-    """A reviewer's and the Integrator's effort as a project chose it before the [reviewers] and
-    [integrator] sections, which take precedence. Neither takes the workers' `effort` any more."""
+    """A reviewer's and the Integrator's effort set in a backend's section; the [reviewers] and
+    [integrator] sections take precedence. Neither takes the workers' `effort`."""
     review_effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
     integrator_effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
 
@@ -81,19 +81,67 @@ class CodexConfig(RoleEfforts):
 Backend = Literal["codex", "claude"]
 BACKENDS: tuple[str, ...] = ("codex", "claude")
 
+# The Claude models offered for a choice, newest first: those the audited Claude Code (2.1.323)
+# knows, from Claude 4.5 on. Codex lists its own (model_catalog); Claude Code has no such list
+# without a signed-in session. Another model name may still be typed.
+CLAUDE_MODELS: tuple[tuple[str, str], ...] = (
+    ("claude-fable-5-2", "Claude Fable 5.2"), ("claude-opus-5-5", "Claude Opus 5.5"),
+    ("claude-sonnet-5-5", "Claude Sonnet 5.5"), ("claude-haiku-5-5", "Claude Haiku 5.5"),
+    ("claude-fable-5-1", "Claude Fable 5.1"), ("claude-opus-4-8", "Claude Opus 4.8"),
+    ("claude-opus-4-7", "Claude Opus 4.7"), ("claude-opus-4-6", "Claude Opus 4.6"),
+    ("claude-sonnet-4-6", "Claude Sonnet 4.6"), ("claude-opus-4-5", "Claude Opus 4.5"),
+    ("claude-sonnet-4-5", "Claude Sonnet 4.5"), ("claude-haiku-4-5", "Claude Haiku 4.5"))
+# The effort levels Claude Code takes (the Agent SDK's EffortLevel).
+CLAUDE_EFFORTS: tuple[str, ...] = ("low", "medium", "high", "xhigh", "max")
+
+
+class OpenAIModelConfig(StrictModel):
+    """One OpenAI model a Claude profile on OpenAI uses: its context window (Claude Code compacts
+    before it), its most output tokens, and its prices in dollars per million tokens, which price
+    what the profile spends (absent: not counted)."""
+    context_tokens: int | None = Field(default=None, ge=1000)
+    max_output_tokens: int | None = Field(default=None, ge=1)
+    input_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    cached_input_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    output_usd: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+
+
+class OpenAIGatewayConfig(StrictModel):
+    """How the Claude profiles named in ``claude.openai_profiles`` run Claude Code on OpenAI
+    (runtime.openai_gateway): the model every such session uses, the one for Claude Code's
+    small-model calls, the Responses API's address, the reasoning effort each Claude Code effort
+    level asks for, and the models' limits and prices."""
+    model: str = Field(min_length=1, max_length=200)
+    small_model: str | None = Field(default=None, min_length=1, max_length=200)
+    base_url: str = Field(default="https://api.openai.com/v1", pattern=r"^https?://\S+$", max_length=2000)
+    efforts: dict[str, str] = Field(default_factory=dict)
+    models: dict[str, OpenAIModelConfig] = Field(default_factory=dict)
+
+    @model_validator(mode="after")
+    def known_models(self):
+        for name in filter(None, (self.model, self.small_model)):
+            if name not in self.models:
+                raise ValueError(f"claude.openai.models must describe {name!r} (its context window and prices)")
+        unknown = set(self.efforts) - set(CLAUDE_EFFORTS)
+        if unknown:
+            raise ValueError("claude.openai.efforts names Claude Code effort levels: " + ", ".join(CLAUDE_EFFORTS))
+        return self
+
 
 class ClaudeConfig(RoleEfforts):
-    """Claude Code driven through the pinned Agent SDK, billed only to a Claude subscription.
+    """Claude Code driven through the pinned Agent SDK, billed to a Claude subscription, or to a
+    Claude Console API key on the profiles named in ``api_key_profiles``.
 
     ``home`` is the CLAUDE_CONFIG_DIR in which the operator signed in once with ``/login``;
-    further sign-ins are ``profiles``. The runtime never reads or forwards a credential and
-    refuses API-key billing.
+    further sign-ins are ``profiles``. The runtime never reads or forwards a credential: Claude
+    Code reads a Console key from its file itself, and API-key billing is refused on every other
+    profile.
     """
     home: str | None = Field(default=None, min_length=1)
     # None selects the Claude Code binary bundled with the pinned SDK.
     executable: str | None = Field(default=None, min_length=1)
-    sdk_version: str = "0.2.163"
-    cli_version: str = "2.1.286"
+    sdk_version: str = "0.2.181"
+    cli_version: str = "2.1.323"
     # The workers' model and effort on Claude; no default, as for Codex.
     model: str | None = None
     effort: Literal["low", "medium", "high", "xhigh", "max"] | None = None
@@ -104,11 +152,34 @@ class ClaudeConfig(RoleEfforts):
     # Subscription sign-ins used one at a time, in order of preference (see claude_profiles): the
     # first is ``home`` itself, each other one ``home/profiles/<name>``. Empty: ``home`` alone.
     profiles: list[str] = Field(default_factory=list, max_length=32)
+    # The profiles billed to a Claude Console API key instead of a subscription (see
+    # claude_profiles): each one's key is the file ``home/api-keys/<name>``, which
+    # `taskctl backend claude-key` writes.
+    api_key_profiles: list[str] = Field(default_factory=list, max_length=32)
+    # The profiles that run Claude Code on OpenAI models (``openai``), billed to an OpenAI API key:
+    # each one's key is the file ``home/openai-keys/<name>``, which `taskctl backend claude-key`
+    # writes. They rotate with the others, like the Console key profiles.
+    openai_profiles: list[str] = Field(default_factory=list, max_length=32)
+    openai: OpenAIGatewayConfig | None = None
 
     @field_validator("profiles")
     @classmethod
     def profile_entries(cls, value: list[str]) -> list[str]:
         return profile_entries(value, "Claude")
+
+    @model_validator(mode="after")
+    def configured_api_key_profiles(self):
+        if (len(set(self.api_key_profiles)) != len(self.api_key_profiles)
+                or any(name not in self.profiles for name in self.api_key_profiles)):
+            raise ValueError("claude.api_key_profiles must name configured Claude profiles, each once")
+        if (len(set(self.openai_profiles)) != len(self.openai_profiles)
+                or any(name not in self.profiles for name in self.openai_profiles)):
+            raise ValueError("claude.openai_profiles must name configured Claude profiles, each once")
+        if set(self.openai_profiles) & set(self.api_key_profiles):
+            raise ValueError("A Claude profile bills either a Console API key or an OpenAI key, not both")
+        if self.openai_profiles and self.openai is None:
+            raise ValueError("claude.openai_profiles needs [claude.openai]: the OpenAI model and its prices")
+        return self
 
     @field_validator("allowed_domains")
     @classmethod
@@ -167,48 +238,71 @@ class LeanServiceConfig(StrictModel):
     # Blocking validations that may run at once ahead of interactive checks.
     validation_slots: int = Field(default=4, ge=0, le=64)
     # The most threads a validation starts with. Its build restores the Library from Lake's cache
-    # and compiles the few modules a candidate changes: in the Linux pilot, of 5,236 validations
-    # in three days, the median used 0.43 cores, the 99th percentile 0.93, the most 7.3, yet each
-    # was given threads for all 18,000 modules, so one or two held the machine at a time.
+    # and compiles the few modules a candidate changes.
     validation_threads: int = Field(default=4, ge=1, le=1024)
+    # The most threads a validation takes when it starts while no other job waits (absent, or no
+    # more than `validation_threads`: only those). A validation that rebuilds thousands of modules
+    # runs for hours on its few threads. Threads its build does not use go back to the queue after
+    # two minutes.
+    validation_idle_threads: int | None = Field(default=None, ge=1, le=1024)
+    # A job is large when it needs or holds more than this, and one large job runs at a time (0: no
+    # job is large). Absent: a fifth of the memory the service may hold (`service_memory_gib`), and
+    # at least 6 GiB.
+    large_memory_gib: float | None = Field(default=None, ge=0, allow_inf_nan=False)
+    # The most threads the Integrator's build of a whole batch takes.
+    integrator_threads: int = Field(default=6, ge=1, le=1024)
+    # The fewest threads the Integrator's build of several modules starts with: it waits until
+    # that many are free (absent: a quarter of the machine's, and no more than
+    # `integrator_threads`). The number it starts with is the number it keeps, so a low floor
+    # starts it sooner and narrower. With `compile_permits` it has no effect: the build starts at
+    # once and takes threads as they come free.
+    integrator_min_threads: int | None = Field(default=None, ge=1, le=1024)
+    # The Integrator has the machine while one of its jobs waits to start, or (with
+    # `compile_permits`) its build has compiles waiting: no other job starts or resumes, and no
+    # other build is given a new compile, so every thread and all memory that comes free goes to it.
+    integrator_first: bool = False
+    # Development checks still start then, while other work holds fewer threads than this.
+    integrator_spare_threads: int = Field(default=0, ge=0, le=1024)
+    # Every Lean process of a job asks the service before it runs (lean_service/permits.py): a
+    # Lake build is started wide and each of its compiles waits for a permit, so a running build
+    # is given threads as they come free and gives them back as its compiles end, and each
+    # compile is admitted by what its own module held when it was last compiled. Without it a
+    # build keeps the number of threads it started with, and is sized as that many processes of
+    # its largest kind.
+    compile_permits: bool = False
+    # With `compile_permits`, the most threads one compile is given (its LEAN_NUM_THREADS) when its
+    # job has that many to spare; a build with more modules ready than threads gives each one. A
+    # compile holds the threads it was given until it ends, so more than it uses is wasted on it.
+    compile_threads: int = Field(default=2, ge=1, le=64)
     # The most Lake builds at once, of every lane. Each holds a build slot with a full copy of the
-    # Library's build: in the Linux pilot 9.6 GB a slot, and 13 builds at once filled the disk.
-    # A build past it waits, first come first served, for a slot to free; 0: no limit.
+    # Library's build. A build past it waits, first come first served, for a slot to free; 0: no
+    # limit.
     build_slots: int = Field(default=8, ge=0, le=1024)
     # Worker processes for each check's reading, syncing and hashing of the Library sources and
-    # build outputs; 0 runs that work in the service's own threads, which share one interpreter:
-    # in the Linux pilot it held the service at one core while the machine was 80% idle.
+    # build outputs; 0 runs that work in the service's own threads, which share one interpreter.
     bookkeeping_processes: int = Field(default=8, ge=0, le=64)
     sandbox: Literal["codex", "none"] = "codex"
     warm_gib: float = Field(default=6, ge=0, allow_inf_nan=False)  # Library .olean pages kept resident.
     sessions: int = Field(default=6, ge=0, le=64)  # Resident development-check sessions; 0 turns them off.
     session_idle_minutes: float = Field(default=10, gt=0, allow_inf_nan=False)
-    # A development check, or a validation, that has not ended after this long is stopped and
-    # ends unavailable (0: no limit); its suspended time does not count. Lean's heartbeat limit
-    # bounds each declaration's elaboration; this bounds what it cannot, such as a kernel
-    # reduction, and the inspection and kernel replay that run without heartbeats. In the Linux
-    # pilot the longest of 1,198 development checks took 11 minutes, of 210 validations 13.
+    # A development check, or a validation, that has not ended after this long is stopped and ends
+    # unavailable (0: no limit); its suspended time does not count. Lean's heartbeat limit bounds
+    # each declaration's elaboration; this bounds what it cannot, such as a kernel reduction, and
+    # the inspection and kernel replay that run without heartbeats.
     check_minutes: float = Field(default=30, ge=0, allow_inf_nan=False)
     validation_minutes: float = Field(default=60, ge=0, allow_inf_nan=False)
-    # A check one of whose Lean processes holds more private memory than this (resident or
-    # swapped out) is stopped and ends unavailable, as one past its time (0: no limit). In the
-    # Linux pilot two inspections grew past 8 GB, the machine's memory ran out, every check was
-    # stopped and queued again, and they started over first: no check ended for 12 minutes. Of
-    # 11,500 checks there that ended, the largest held 13.9 GB in all, all but three less than 9.
+    # A check one of whose Lean processes holds more private memory than this (resident or swapped
+    # out) is stopped and ends unavailable, as one past its time (0: no limit).
     process_memory_gib: float = Field(default=12, ge=0, allow_inf_nan=False)
     # The most memory the Lean service and every process it starts may hold together, which the
-    # kernel enforces on its scope (MemoryMax): past it the kernel reclaims and then ends one of
-    # the service's own processes, never TaskHub's. Absent: 60% of the machine's memory; 0: no
-    # bound. On the pilot on 2026-11-09 the memory ran out with Lean, TaskHub and the workers'
-    # processes all scored alike, and the kernel ended TaskHub, and with it every worker.
+    # kernel enforces on its scope (MemoryMax): past it the kernel reclaims and then ends one of the
+    # service's own processes, never TaskHub's. Absent: 60% of the machine's memory; 0: no bound.
     service_memory_gib: float | None = Field(default=None, ge=0, allow_inf_nan=False)
     # How long a submission waits for its validation before the validation continues in the
     # background and its result arrives as a notification.
     validation_wait_seconds: float = Field(default=90, ge=0, allow_inf_nan=False)
     # Days a finished check keeps its result (for its caller and for reuse by content) and its
-    # specification; after them only its telemetry stays. In the Linux pilot every check that ran
-    # again with the same content did so within a day of the first, and seven days of results
-    # held 64 GB (lean_service/store.py).
+    # specification; after them only its telemetry stays.
     result_days: float = Field(default=2, gt=0, le=90, allow_inf_nan=False)
     # Each hour, at most this much of the idle build slots' identical outputs is compared and
     # shared on disk where the filesystem shares extents (XFS with reflink, btrfs; not ext4):
@@ -217,13 +311,16 @@ class LeanServiceConfig(StrictModel):
 
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
+# The efforts Codex 0.167.2's models advertise (each lists its own in model_catalog; Codex's
+# protocol takes any it advertises). The Dispatcher and the Waker run on Codex and take these.
+CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 
 class DecisionConfig(StrictModel):
     """The Dispatcher's model, which decides task assignment and recruitment, each decision in a
     new, small conversation without tools. No default; the operator's recorded choice overrides it."""
     model: str | None = Field(default=None, min_length=1, max_length=200)
-    effort: Effort | None = None
+    effort: CodexEffort | None = None
 
 
 class RoleModelConfig(StrictModel):
@@ -234,15 +331,30 @@ class RoleModelConfig(StrictModel):
 
 
 RotationMode = Literal["conservative", "aggressive"]
+# The context size at which an aggressive worker's conversation is asked to rotate, per backend.
+ROTATION_CONTEXT_TOKENS: dict[str, int] = {"codex": 100_000, "claude": 130_000}
+ROTATION_CONTEXT_MIN, ROTATION_CONTEXT_MAX = 20_000, 1_000_000
 
 
 class RotationConfig(StrictModel):
     """When a conversation is replaced by a new one that continues the same task. Conservative
     rotates a conversation idle for idle_minutes; aggressive also rotates one whose context
-    exceeds context_tokens. The operator's recorded choice overrides the mode."""
+    exceeds its backend's size: codex_context_tokens or claude_context_tokens, else
+    context_tokens (one size for both backends), else ROTATION_CONTEXT_TOKENS.
+    The operator's recorded choices override the mode, the idle time and the sizes."""
     mode: RotationMode = "conservative"
     idle_minutes: int = Field(default=40, ge=1, le=24 * 60)
-    context_tokens: int = Field(default=100_000, ge=20_000, le=1_000_000)
+    context_tokens: int | None = Field(default=None, ge=ROTATION_CONTEXT_MIN, le=ROTATION_CONTEXT_MAX)
+    codex_context_tokens: int | None = Field(default=None, ge=ROTATION_CONTEXT_MIN, le=ROTATION_CONTEXT_MAX)
+    claude_context_tokens: int | None = Field(default=None, ge=ROTATION_CONTEXT_MIN, le=ROTATION_CONTEXT_MAX)
+
+    def context_size(self, backend: str) -> tuple[int, str]:
+        """The backend's size and where it comes from: project.toml (`config`) or `default`."""
+        own = self.codex_context_tokens if backend == "codex" else self.claude_context_tokens
+        configured = own if own is not None else self.context_tokens
+        if configured is not None:
+            return configured, "config"
+        return ROTATION_CONTEXT_TOKENS[backend], "default"
 
 
 class AssignmentConfig(StrictModel):
@@ -250,20 +362,11 @@ class AssignmentConfig(StrictModel):
     number and repeats: Worker 0 takes its first entry, Worker 1 the next. What this leaves
     open follows the operator's backend choice and the project's rotation mode; the operator
     can still change an agent's mode later. Reviewers and the Integrator run on Codex, whatever
-    backend workers use: their models are chosen for Codex only (session_settings), so
-    reviewer_backend and integrator_backend, kept for older project files, may only say so."""
+    backend workers use: their models are chosen for Codex only (session_settings), so the plan
+    names no backend for them."""
     worker_backends: list[Backend] = Field(default_factory=list, max_length=64)
     worker_rotation: list[RotationMode] = Field(default_factory=list, max_length=64)
-    reviewer_backend: Backend | None = None
     reviewer_rotation: RotationMode | None = None
-    integrator_backend: Backend | None = None
-
-    @field_validator("reviewer_backend", "integrator_backend")
-    @classmethod
-    def codex_roles(cls, value: Backend | None) -> Backend | None:
-        if value not in (None, "codex"):
-            raise ValueError("Reviewers and the Integrator run on Codex; leave this out or set it to \"codex\"")
-        return value
 
     def backend(self, kind: str, number: int | None) -> Backend | None:
         if kind == "ordinary":
@@ -294,6 +397,22 @@ class ConcurrencyConfig(StrictModel):
     launch_ramp_minutes: float = Field(default=10, ge=0, le=24 * 60, allow_inf_nan=False)
 
 
+UsageRecordingMode = Literal["live", "turn", "off"]
+USAGE_RECORDING_MODES = ("live", "turn", "off")
+
+
+class CoordinationConfig(StrictModel):
+    """TaskHub's own bookkeeping. bookkeeping_processes: worker processes that capture workspace
+    snapshots, verify large native trees and do the per-file work of Library checkouts outside
+    TaskHub's interpreter (formal_geyser.offload), so its threads and event loop do not wait
+    for them; 0 does that work in TaskHub's threads. The number bounds bookkeeping, not agents.
+    usage_recording: how much of the runtimes' token usage is recorded (usage_recording.py): each
+    sample as it comes (live), a turn's samples when it ends (turn), or none (off). The
+    operator's recorded choice overrides it."""
+    bookkeeping_processes: int = Field(default=4, ge=0, le=64)
+    usage_recording: UsageRecordingMode = "live"
+
+
 class WaitConfig(StrictModel):
     """How long a wait for a person's answer (a worker's or the operator's) lasts before its worker
     reconsiders. No default; the operator's recorded choice overrides it."""
@@ -305,14 +424,13 @@ class WakerConfig(StrictModel):
     published results meet a waiting worker's need. Chosen when the project is initialized; the
     operator's recorded choice overrides it. While neither chose one, wake decisions wait."""
     model: str | None = Field(default=None, min_length=1, max_length=200)
-    effort: Effort | None = None
+    effort: CodexEffort | None = None
 
 
 class ProjectConfig(StrictModel):
     schema_version: Literal[1] = 1
     name: str = "FormalGeyser"
     domain: str = "general"
-    collaboration_mode: Literal["collaborative"] = "collaborative"
     limits: Limits = Field(default_factory=Limits)
     codex: CodexConfig = Field(default_factory=CodexConfig)
     claude: ClaudeConfig = Field(default_factory=ClaudeConfig)
@@ -325,6 +443,7 @@ class ProjectConfig(StrictModel):
     sync: GitSyncConfig = Field(default_factory=GitSyncConfig)
     environment: dict[str, Any] = Field(default_factory=dict)
     lean_service: LeanServiceConfig = Field(default_factory=LeanServiceConfig)
+    coordination: CoordinationConfig = Field(default_factory=CoordinationConfig)
     decisions: DecisionConfig = Field(default_factory=DecisionConfig)
     rotation: RotationConfig = Field(default_factory=RotationConfig)
     waits: WaitConfig = Field(default_factory=WaitConfig)
@@ -346,36 +465,24 @@ class ProjectConfig(StrictModel):
         raise ValueError(f"Unknown native backend: {backend}")
 
     def runtime_profile(self, backend: str) -> dict[str, Any]:
-        """The identity a native session is bound to; Codex keeps its historical shape."""
+        """The identity a native session is bound to: the backend's configuration, which for
+        Claude also names the backend."""
         if backend == "claude":
             return {"backend": "claude", **self.claude.model_dump(mode="json")}
         return self.backend_config(backend).model_dump(mode="json")
 
 
-def _ignored_policy(schema: dict[str, Any]) -> None:
-    # A call that still names the former field validates; the field is dropped before use.
-    schema.setdefault("properties", {})["policy"] = {
-        "type": "string", "description": "Ignored: a requirement no longer names a policy."}
-
-
 class Requirement(StrictModel):
     """A dependency on an artifact or on a task revision. It holds once the artifact's newest version
-    (or, for a task, an output of the completed task) is accepted, whatever kind it is: the kind is
+    (or, for a task, an output of the completed task) is accepted, or once the task's completion
+    answers the named revision (collaboration.completion_requirement), as it does for a task closed
+    on Library declarations or on other tasks' results. The output may be of any kind: the kind is
     the provider's own (lean.definition, lean.statement, lean.proof), never chosen by the one who
-    waits. Until 2026-11-07 a requirement named a policy too, and a wrong one never held."""
-    model_config = ConfigDict(extra="forbid", strict=True, json_schema_extra=_ignored_policy)
+    requires it: a requirement names no policy."""
     key: str = Field(min_length=1, max_length=128)
     task_id: str | None = None
     task_revision: int | None = Field(default=None, ge=1)
     artifact_id: str | None = None
-
-    @model_validator(mode="before")
-    @classmethod
-    def legacy_policy(cls, value):
-        # Stored contracts and predicates, and habits, still carry the former field.
-        if isinstance(value, dict) and "policy" in value:
-            value = {key: item for key, item in value.items() if key != "policy"}
-        return value
 
     @model_validator(mode="after")
     def one_provider(self):
@@ -427,7 +534,7 @@ class Predicate(StrictModel):
     `mode` says; the own-submission results (W2: validations, publications,
     completion_declaration_id) and a person's answer (W3: answers from workers, external_response_id
     from the operator) combine by `mode`. A wait for an answer also ends at the project's answer
-    deadline. Since 2026-11-07 a pause takes no `requirements`: stored waits keep theirs."""
+    deadline."""
     mode: Literal["all", "any"] = "all"
     subscriptions: list[Subscription] = Field(default_factory=list, max_length=20)
     # Staged candidates whose machine validation result, whatever its verdict, is awaited.

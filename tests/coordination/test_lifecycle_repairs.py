@@ -77,8 +77,7 @@ async def case(tmp_path_factory):
 async def test_revision_reconsiders_saved_wait_without_satisfying_dependency(case, already_quiet):
     hub, task, run, attempt, _ = case
     dependency = await publish(hub, "Unfinished prerequisite")
-    predicate = {"mode": "all", "requirements": [{"key": "result", "task_id": dependency["id"],
-                 "task_revision": 1, "policy": "general.peer@1"}]}
+    predicate = {"mode": "all", "subscriptions": [{"task_id": dependency["id"], "need": "Its result."}]}
     checkpoint = {"summary": "The required result is still missing.", "next_action": "Reconsider the revised task."}
     waiting = await legacy_wait(hub, {"reason": "Blocked", "checkpoint": checkpoint,
                             "predicate": predicate}, worker(attempt))
@@ -113,8 +112,7 @@ async def test_departure_ends_continuation_and_makes_the_worker_idle_for_new_wor
     await claim(hub, task, run, plan="Preserve the remaining execution.")
     dependency = await publish(hub, "Independent prerequisite")
     waiting = await legacy_wait(hub, {"reason": "Waiting for prerequisite", "predicate": {
-        "requirements": [{"key": "result", "task_id": dependency["id"], "task_revision": 1,
-                          "policy": "general.peer@1"}]}}, worker(attempt))
+        "subscriptions": [{"task_id": dependency["id"], "need": "Its result."}]}}, worker(attempt))
     await quiet(hub, attempt)
     await command(hub, "task.leave", {"task_id": task["id"], "worker_id": attempt["worker_id"],
                   "permanent": True, "reason": "This executor permanently leaves its saved work."})

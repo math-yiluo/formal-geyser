@@ -20,8 +20,9 @@ from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Resp
 from starlette.types import ASGIApp, Receive, Scope, Send
 
 from .. import allocator
+from . import instruments
 from .errors import HubError
-from .library_metrics import LibraryMetrics, seconds_to_next_hour
+from .library_metrics import LibraryMetrics, keep_counted
 from .local_operator import COOKIE, issue_token, operator_request, sign_in
 from .models import Actor, Command, Role
 from .project_setup import (
@@ -40,7 +41,12 @@ from .transcripts import TranscriptStore, inline_message_bodies
 
 logger = logging.getLogger(__name__)
 DEFAULT_MAX_COMMAND_BYTES = 262144
-OVERVIEW_SECONDS = 3.0  # The longest the dashboard's overview is shared before it is built again.
+OVERVIEW_SECONDS = 3.0  # The longest the dashboard's overview is shared before it is built again,
+OVERVIEW_BUILDS = 3.0  # or this many times what its last build took, if that is longer,
+OVERVIEW_LONGEST = 30.0  # and never longer than this: one build held up by a long read is not the measure.
+# Of a run's row, what moves with every usage sample and the page never shows: left out of what
+# the overview's tag is made from, so that an overview unchanged for the page is answered with 304.
+RUN_COUNTERS = frozenset({"turns_used", "tokens_used", "codex_tokens_used", "claude_tokens_used"})
 RELEASE_MEMORY_SECONDS = 300.0  # How often TaskHub gives freed memory back (release_memory).
 
 
@@ -168,16 +174,17 @@ def create_app(
     library_metrics = LibraryMetrics(root)
     make_runner = runner_factory or _default_runner_factory
 
-    async def count_library_hourly() -> None:
-        """Count the Library at start only when no count is saved, then every hour on the hour.
-        A request never counts: it serves the last count."""
-        if library_metrics.latest() is None:
-            await asyncio.to_thread(library_metrics.refresh)
-        while True:
-            if library_metrics.error:
-                logger.warning("Counting the published Library failed: %s", library_metrics.error)
-            await asyncio.sleep(seconds_to_next_hour(time.time()))
-            await asyncio.to_thread(library_metrics.refresh)
+    async def latest_publication() -> str | None:
+        """The commit of the Library's latest recorded publication; None before the first."""
+        def read(c):
+            row = c.execute("SELECT commit_sha FROM repository_publications "
+                            "ORDER BY created_at DESC,rowid DESC LIMIT 1").fetchone()
+            return row[0] if row else None
+        return await app.state.hub.db.read(read)
+
+    async def count_library() -> None:
+        """Count within a minute of each publication and every hour (library_metrics.keep_counted)."""
+        await keep_counted(library_metrics, latest_publication, lambda: app.state.hub.public_content())
 
     async def release_memory_periodically() -> None:
         """Give the system back what the allocator freed, and say how much this process holds."""
@@ -225,7 +232,7 @@ def create_app(
                     f"Coordination database: {active_hub.db.diagnostics()['pending']} calls queued or running."])
                 watchdog.start()
             driver.start_timer()
-            library_count = asyncio.create_task(count_library_hourly(), name="taskhub-library-count")
+            library_count = asyncio.create_task(count_library(), name="taskhub-library-count")
             releasing = (asyncio.create_task(release_memory_periodically(), name="taskhub-release-memory")
                          if release_memory else None)
             try:
@@ -299,12 +306,16 @@ def create_app(
         })
 
     # The dashboard's overview, built at most once every OVERVIEW_SECONDS for every tab that asks
-    # (one build at a time), and again at once after an operator command or a change in the
-    # driver's own state. In the Linux pilot each poll, every 2 s per tab, built 7 MB in 1.3-4.5 s.
-    overview_cache: dict[str, Any] = {"key": None, "at": 0.0, "built": None, "building": None}
+    # (one build at a time), and again at once after an operator command or a change in the driver's
+    # own state. A build that took long is shared for OVERVIEW_BUILDS times as long as it took: on a
+    # machine that is busy the page is a little older and the builds do not follow each other at
+    # once.
+    overview_cache: dict[str, Any] = {"key": None, "at": 0.0, "built": None, "building": None, "seconds": 0.0}
 
     @app.get("/v1/overview", dependencies=[Depends(operator)])
-    async def overview(request: Request, compact: bool = Query(default=False)):
+    async def overview(request: Request, compact: bool = Query(default=True)):
+        # Compact unless asked in full (`compact=false`): every task with its contract, its
+        # collaboration and its files, and every retired worker.
         if not compact:
             body, tag = await _overview(False)
         else:
@@ -316,11 +327,14 @@ def create_app(
                 "startup": driver.startup_resume}))
             if cache["building"] is not None:
                 await asyncio.shield(cache["building"])
-            if cache["key"] != key or time.monotonic() - cache["at"] > OVERVIEW_SECONDS:
+            shared = max(OVERVIEW_SECONDS, min(OVERVIEW_BUILDS * cache["seconds"], OVERVIEW_LONGEST))
+            if cache["key"] != key or time.monotonic() - cache["at"] > shared:
                 cache["building"] = building = asyncio.ensure_future(_overview(True))
+                began = time.monotonic()
                 try:
                     cache["built"] = await asyncio.shield(building)
                     cache["key"], cache["at"] = key, time.monotonic()
+                    cache["seconds"] = cache["at"] - began
                 finally:
                     if cache["building"] is building:
                         cache["building"] = None
@@ -362,7 +376,7 @@ def create_app(
             codex_summary() if codex_summary else no_profile(),
             active.retired_worker_count() if compact else no_count())
         if compact:
-            # The dashboard never shows runtime profiles; they were a third of every poll.
+            # The dashboard never shows runtime profiles, which would make every poll much larger.
             # It shows the model and effort the current conversation began with.
             workers = [{**{key: value for key, value in worker.items() if key != "profile_json"},
                         "session_settings": bound_settings(worker)} for worker in workers]
@@ -390,11 +404,13 @@ def create_app(
             # An unchanged overview costs the browser nothing: it keeps the page it has.
             # Memory figures and clocks move every second; only the jobs and their states count.
             lean = payload["lean_resources"] or {}
-            basis = {**payload, "lean_resources": {
-                "counts": lean.get("counts"),
-                "jobs": [[job.get("id"), job.get("state"), job.get("threads")] for job in lean.get("jobs", [])]}}
+            basis = {**payload, "runs": [{key: value for key, value in run.items() if key not in RUN_COUNTERS}
+                                         for run in payload["runs"]], "lean_resources": {
+                "counts": lean.get("counts"), "settings": lean.get("settings"), "instance": lean.get("instance"),
+                "jobs": [[job.get("id"), job.get("state"), job.get("threads"), job.get("pinned"), job.get("paused"),
+                          job.get("most")] for job in lean.get("jobs", [])]}}
             return body, '"' + hashlib.sha256(canonical(jsonable_encoder(basis)).encode("utf-8")).hexdigest()[:32] + '"'
-        # Off the event loop: encoding a large overview held it for seconds.
+        # Off the event loop: encoding a large overview can hold it for seconds.
         return await asyncio.to_thread(encode)
 
     async def _all_tasks(active):
@@ -528,6 +544,8 @@ def create_app(
             "workers": counts[1],
             "lean_resources": await domain_resources(active),
             "coordination": active.db.diagnostics(),
+            # The event loop's lateness, the thread pools' waits and the tool calls' durations.
+            **instruments.snapshot(),
         }
 
     @app.get("/v1/repository", dependencies=[Depends(operator)])
@@ -699,6 +717,72 @@ def create_app(
         # selections; select one with runtime.select_claude_profile.
         return await app.state.hub.claude_profiles()
 
+    @app.get("/v1/runtime/claude-keys", dependencies=[Depends(operator)])
+    async def runtime_claude_keys():
+        # The Claude tab's Keys: each key profile's kept keys, shown by label and mask only.
+        return await app.state.hub.claude_keys()
+
+    @app.post("/v1/runtime/claude-keys/{action}", dependencies=[Depends(operator)])
+    async def runtime_claude_key(action: str, request: Request):
+        # Keep, use or forget a key profile's key (ClaudeProfiles.claude_key_command). Not a
+        # command: commands are recorded with their payloads, and a key must reach no record. The
+        # body is read here, not by a model, so that no validation error repeats what was sent.
+        try:
+            payload = json.loads(await request.body() or b"{}")
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HubError("INVALID_INPUT", "Expected a JSON object", 422)
+        result = await app.state.hub.claude_key_command(action, payload)
+        app.state.overview_generation += 1
+        return result
+
+    @app.post("/v1/runtime/domain-service/{action}", dependencies=[Depends(operator)])
+    async def runtime_domain_service(action: str, request: Request):
+        # The operator's controls of the domain's shared service, the Lean service (the plugin's
+        # resource_control): its settings, a restart, and one job. Each is recorded as an event.
+        from ..registry import EnvironmentUnavailable
+        from .plugins import load_plugin
+
+        active = app.state.hub
+        control = getattr(load_plugin(active.config.domain), "resource_control", None)
+        if control is None:
+            raise HubError("NOT_FOUND", "This project's domain has no service to control", 404)
+        try:
+            payload = json.loads(await request.body() or b"{}")
+        except ValueError:
+            payload = None
+        if not isinstance(payload, dict):
+            raise HubError("INVALID_INPUT", "Expected a JSON object", 422)
+
+        async def carry_out():
+            try:
+                return await control(active, action, payload)
+            except KeyError as error:
+                raise HubError("NOT_FOUND", "The service has no such job or control", 404) from error
+            except EnvironmentUnavailable as error:  # Before ValueError, which it is as well.
+                raise HubError("SERVICE_UNAVAILABLE", str(error), 503) from error
+            except ValueError as error:
+                raise HubError("INVALID_INPUT", str(error), 422) from error
+            finally:
+                app.state.domain_resources = None  # The next overview reads the service again.
+                app.state.overview_generation += 1
+
+        await active.db.write(lambda c: active._event(c, "domain_service.operator_control", "lean-service",
+                                                      {"action": action, **payload}))
+        if action == "restart":
+            # A restart waits for the running service to end: the page follows it in the status.
+            previous = getattr(app.state, "domain_restart", None)
+            if previous is not None and not previous.done():
+                raise HubError("ALREADY_RESTARTING", "The service is being restarted")
+            def restarted(task: asyncio.Task) -> None:
+                if not task.cancelled() and task.exception() is not None:
+                    logger.error("The domain service's restart failed: %s", task.exception())
+            app.state.domain_restart = asyncio.create_task(carry_out())
+            app.state.domain_restart.add_done_callback(restarted)
+            return {"restarting": True}
+        return await carry_out()
+
     @app.get("/v1/runtime/codex-profiles", dependencies=[Depends(operator)])
     async def runtime_codex_profiles():
         # The Codex tab, as the Claude tab; null without configured Codex profiles.
@@ -706,7 +790,8 @@ def create_app(
 
     @app.get("/v1/runtime/rotation", dependencies=[Depends(operator)])
     async def runtime_rotation():
-        # Set the mode with runtime.set_rotation_mode, or per person with worker.set_rotation_mode.
+        # Set the mode with runtime.set_rotation_mode, for workers created next with
+        # runtime.set_new_worker_rotation, or per person with worker.set_rotation_mode.
         return await app.state.hub.rotation_summary()
 
     @app.get("/v1/diagnostics/cpu", dependencies=[Depends(operator)])

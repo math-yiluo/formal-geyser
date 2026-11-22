@@ -8,33 +8,66 @@ from __future__ import annotations
 import asyncio
 import json
 import logging
-import stat
+import sys
+import threading
+from collections import OrderedDict
+from collections.abc import Mapping
 from pathlib import Path
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
-from .content import TreeView, _path, _relative
+from .. import offload
+from . import pools
+from .content import _path, _relative
 from .draft_paths import is_draft_path
 from .errors import HubError, WorkerWorkspaceError
 from .graph_paths import is_graph_path
+from .library_checkout import blob_source, refresh_files
 from .library_rest import at_rest, restore_workspace
 from .models import Role
 from .repository import RepositoryStore
-from .storage import canonical, collected, collected_thread_call, snapshot_identity
+from .storage import canonical, collected, collected_thread_call, trusted_directory
 
 logger = logging.getLogger(__name__)
 
 
-def _writable(path: Path) -> None:
-    """Let the owner write a workspace file a refresh is about to update. A worker that copies a
-    file out of the published Library, whose files are read-only, with `cp` keeps that mode; the
-    refresh then failed on it and refused every admission of the worker (Linux pilot: Worker 281,
-    61 times in three hours; 23 workspaces held such files)."""
-    try:
-        mode = path.stat(follow_symlinks=False).st_mode
-    except FileNotFoundError:
-        return
-    if stat.S_ISREG(mode) and not mode & stat.S_IWUSR:
-        path.chmod(stat.S_IMODE(mode) | stat.S_IWUSR)
+def _shared(value):
+    return sys.intern(value) if type(value) is str else value
+
+
+class _LibraryFiles:
+    """The path-to-hash maps of the Library snapshots that refreshes compare, by blob store and
+    snapshot: the `kept` most recently read, each read-only. A snapshot is named by its content, so
+    its map never changes. After a publication every worker's next attempt compares the new head
+    with its base. Paths and hashes are shared between the maps."""
+
+    def __init__(self, kept: int = 2):
+        self.kept = kept
+        self._lock = threading.Lock()
+        self._maps: OrderedDict[tuple[str, str], Mapping[str, str]] = OrderedDict()
+
+    def files(self, blobs, snapshot: str) -> Mapping[str, str]:
+        key = (str(blobs.root), snapshot)
+        with self._lock:
+            known = self._maps.get(key)
+            if known is not None:
+                self._maps.move_to_end(key)
+                return known
+        files = MappingProxyType({_shared(item["path"]): _shared(item["sha256"])
+                                  for item in blobs.get_json(snapshot)["files"]})
+        with self._lock:
+            self._maps[key] = files
+            self._maps.move_to_end(key)
+            while len(self._maps) > self.kept:
+                self._maps.popitem(last=False)
+        return files
+
+    def clear(self) -> None:
+        with self._lock:
+            self._maps.clear()
+
+
+LIBRARY_FILES = _LibraryFiles()
 
 
 class RepositoryCoordination:
@@ -142,65 +175,23 @@ class RepositoryCoordination:
         pending = {item["path"]: item for item in report["conflicts"] if item["path"] not in resolved}
         if base_commit == head and not resolved:
             return report
-        current = {item["path"]: item["sha256"] for item in self.blobs.get_json(repository.snapshot(head, self.blobs))["files"]}
-        baseline = ({item["path"]: item["sha256"] for item in self.blobs.get_json(repository.snapshot(base_commit, self.blobs))["files"]}
+        current = LIBRARY_FILES.files(self.blobs, repository.snapshot(head, self.blobs))
+        baseline = (LIBRARY_FILES.files(self.blobs, repository.snapshot(base_commit, self.blobs))
                     if base_commit is not None else {})
         root = self.workspace(worker_id).resolve()
-        changes = []
-        # Preflight all paths before any write. File/directory collisions become
-        # explicit conflicts; linked paths remain forbidden. One listing per directory, and a
-        # file unchanged since the workspace's last snapshot keeps the hash that snapshot read.
-        # Only paths the publication changed, and open conflicts, are looked at: for any other
-        # path the steps below change nothing. In the Linux pilot reading every Library file of
-        # each of thirty workers back after a day took 44% of the service's CPU.
-        view, known = TreeView(root), self.blobs.known_hashes(root)
+        # Only paths the publication changed, and open conflicts, are looked at: for any other path
+        # the steps below change nothing.
         changed = {name for name in baseline.keys() | current.keys() if baseline.get(name) != current.get(name)}
-        for name in sorted(changed | set(pending)):
-            state, entry = view.state(name)
-            target = root / name
-            before, incoming = baseline.get(name), current.get(name)
-            obstructed = state in {"directory", "other", "under_file"}
-            local = None
-            if state == "file":
-                assert entry is not None
-                cached = known.get(name)
-                if cached is not None and cached[0] == snapshot_identity(entry.stat(follow_symlinks=False)):
-                    local = cached[1]
-                else:
-                    local = self.blobs.put(target.read_bytes())
-            if not obstructed and local == incoming:
-                pending.pop(name, None)
-                continue
-            if name in resolved and before == incoming:
-                continue
-            if name not in pending and before == incoming:
-                continue  # Public bytes did not change; this is private work.
-            if not obstructed and name not in pending and local == before:
-                changes.append((target, incoming))
-                continue
-            conflict = pending.get(name, {})
-            conflict = {**conflict, "path": name, "base_sha256": conflict.get("base_sha256", before),
-                        "local_sha256": local, "public_sha256": incoming,
-                        "reason": "path_obstructed" if obstructed else "both_changed"}
-            if incoming is not None:
-                conflict["public_file"] = ".private/repository-incoming/" + incoming
-            else:
-                conflict.pop("public_file", None)
-            pending[name] = conflict
-        for target, incoming in changes:
-            if incoming is None:
-                target.unlink(missing_ok=True)
-            else:
-                target.parent.mkdir(parents=True, exist_ok=True)
-                _writable(target)
-                target.write_bytes(self.blobs.get(incoming))
-        for conflict in pending.values():
-            if conflict.get("public_file"):
-                destination = _path(root, conflict["public_file"], private=True)
-                destination.parent.mkdir(parents=True, exist_ok=True)
-                destination.write_bytes(self.blobs.get(conflict["public_sha256"]))
+        names = sorted(changed | set(pending))
+        files = [(name, baseline.get(name), current.get(name)) for name in names]
+        known = self.blobs.known_hashes(root).subset(names)
+        trusted = next((str(folder) for folder in (root, *root.parents) if trusted_directory(folder)), None)
+        # The per-file loop runs in a bookkeeping worker process when TaskHub has them, and
+        # this thread waits for it without the interpreter lock; otherwise it runs here.
+        conflicts = offload.run(refresh_files, blob_source(self.blobs), root, trusted, files, known, pending,
+                                resolved)
         report = {"base_commit": head, "previous_base_commit": base_commit,
-                  "conflicts": list(pending.values()), "resolved_paths": [],
+                  "conflicts": conflicts, "resolved_paths": [],
                   "guidance": "Private edits are preserved. Merge each conflict using its base/local/public hashes and public_file (null means deletion), then add its path to resolved_paths. The next refresh acknowledges those paths. Selected unresolved paths cannot be submitted."}
         report_path = _path(root, ".private/repository-refresh.json", private=True)
         report_path.parent.mkdir(parents=True, exist_ok=True)
@@ -210,9 +201,7 @@ class RepositoryCoordination:
     async def refresh_repository_worker(self, worker_id, *, admission_attempt=None):
         """Bring a worker's Library checkout to the current head (three-way), and record the
         attempt's admission. A reviewer's claims leave out the checkout until it needs one
-        (`ensure_library_copy`): it reads the published Library. In the Linux pilot a full copy
-        for each new reviewer, some thirty an hour, was much of the eighth of the service's CPU
-        that refreshing checkouts took, while only 29% of reviewers ever compiled anything."""
+        (`ensure_library_copy`): it reads the published Library."""
         if not self.config.repository.enabled:
             return None
         async with self._workspace_lock(worker_id):
@@ -239,7 +228,7 @@ class RepositoryCoordination:
                     c.execute("INSERT INTO attempt_workspaces VALUES(?,?,?)", (admission_attempt, head, self.clock()))
                 await self.db.write(admit)
                 return None
-            report = await collected_thread_call(self._refresh_repository_files, worker_id, previous, head)
+            report = await pools.collected(pools.WORKSPACES, self._refresh_repository_files, worker_id, previous, head)
             def commit(c):
                 row = c.execute("SELECT base_commit FROM repository_bases WHERE worker_id=?", (worker_id,)).fetchone()
                 if self._snapshot_binding(c, worker_id) != binding or (row[0] if row else None) != previous:
@@ -289,8 +278,8 @@ class RepositoryCoordination:
             await self.refresh_repository_worker(result["worker_id"], admission_attempt=result["id"])
         except BaseException as error:
             # Every failure releases the claim, a lock that stayed busy and a cancellation as much
-            # as a damaged checkout: its caller never receives it, so nothing would start or end
-            # it, and it would count as a live session until a restart (Linux pilot).
+            # as a damaged checkout: its caller never receives it, so nothing would start or end it,
+            # and it would count as a live session until a restart.
             if isinstance(error, asyncio.CancelledError):
                 failure_reason = "Workspace preparation was cancelled before the claim was handed over"
             elif isinstance(error, (HubError, OSError, ValueError)):

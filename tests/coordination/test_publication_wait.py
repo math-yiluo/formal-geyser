@@ -6,7 +6,11 @@ from pathlib import Path
 
 import pytest
 
-from formal_geyser.coordination.batch_integration import BATCH_DELAY_MS
+from formal_geyser.coordination.batch_integration import (
+    BATCH_DELAY_MS,
+    FAULT_RETRY_MS,
+    RETRY_ABANDON_MS,
+)
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.models import Actor, Role
 from tests.coordination.lifecycle_helpers import select_review
@@ -185,3 +189,126 @@ async def test_only_an_unsettled_candidate_of_the_own_task_is_awaited(case):
         await command(hub, "task.pause", {"reason": "Nothing.", "checkpoint": CHECKPOINT, "predicate": {}},
                       worker_actor(stranger))
     assert refused.value.code == "WAIT_CONDITION_REQUIRED" and "publications" in refused.value.message
+
+
+async def deferred(hub, run, now, candidate, **retry):
+    """The accepted candidate, deferred by the Integrator in a batch that then ends empty."""
+    assignment = await integrator(hub, run, now)
+    await command(hub, "integrator.defer", {"candidate_id": candidate["artifact_id"],
+                                            "reason": "Lake could not start.", **retry}, worker_actor(assignment))
+    status = await command(hub, "integrator.status", {}, worker_actor(assignment))
+    await command(hub, "integrator.finish_empty", {}, worker_actor(assignment))
+    await quiet(hub, assignment)
+    return status["deferred"]
+
+
+async def retries(hub):
+    return await hub.db.call(lambda c: c.execute("SELECT count(*) FROM integration_retries").fetchone()[0])
+
+
+async def test_a_deferral_for_a_fault_keeps_the_wait_and_ends_by_itself(case):
+    hub, run, now = case
+    task, author, candidate = await staged(hub, run, "Sound contribution")
+    await pause(hub, author, candidate["artifact_id"])
+    await accepted(hub, run, candidate)
+    [listed] = await deferred(hub, run, now, candidate, retry_after_fault=True)
+    assert listed["retry"] == {"fault": True, "candidates": []}
+    assert (await wait_of(hub, author))["state"] == "waiting"
+    told = await notices(hub, task["id"], candidate["artifact_id"])
+    assert any("Lake could not start." in text and "queue by itself once the service works again" in text
+               for text in told)
+    # Nothing was published since, and six hours have not passed.
+    assert await integrator(hub, run, now) is None and await retries(hub) == 1
+    now[0] += FAULT_RETRY_MS
+    await publish_batch(hub, await integrator(hub, run, now))
+    wait = await wait_of(hub, author)
+    assert (wait["state"], wait["wake_reason"]) == ("reconsider", "candidate_published")
+    assert await retries(hub) == 0
+
+
+async def test_a_deferral_for_a_fault_ends_once_mathematics_has_been_published_since(case):
+    hub, run, now = case
+    _, author, candidate = await staged(hub, run, "Sound contribution")
+    _, _, other = await staged(hub, run, "Later contribution")
+    await pause(hub, author, candidate["artifact_id"])
+    await accepted(hub, run, candidate)
+    await deferred(hub, run, now, candidate, retry_after_fault=True)
+    await accepted(hub, run, other)
+    await publish_batch(hub, await integrator(hub, run, now))  # The service works: the other is published.
+    assert (await wait_of(hub, author))["state"] == "waiting"
+    await publish_batch(hub, await integrator(hub, run, now))
+    assert (await wait_of(hub, author))["wake_reason"] == "candidate_published"
+
+
+async def test_a_deferral_that_waits_for_another_contribution_ends_when_that_one_is_published(case):
+    hub, run, now = case
+    task, author, candidate = await staged(hub, run, "Dependent contribution")
+    _, _, needed = await staged(hub, run, "Needed contribution")
+    await pause(hub, author, candidate["artifact_id"])
+    await accepted(hub, run, candidate)
+    [listed] = await deferred(hub, run, now, candidate, retry_after=[needed["artifact_id"]])
+    assert listed["retry"] == {"fault": False, "candidates": [needed["artifact_id"]]}
+    told = await notices(hub, task["id"], candidate["artifact_id"])
+    assert any(f"once {needed['artifact_id']} is published" in text for text in told)
+    now[0] += FAULT_RETRY_MS
+    assert await integrator(hub, run, now) is None  # What it needs is not published: time does not end it.
+    await accepted(hub, run, needed)
+    await publish_batch(hub, await integrator(hub, run, now))
+    assert (await wait_of(hub, author))["state"] == "waiting"
+    await publish_batch(hub, await integrator(hub, run, now))
+    assert (await wait_of(hub, author))["wake_reason"] == "candidate_published"
+
+
+async def test_an_automatic_retry_is_given_up_when_what_it_waits_for_will_not_be_published(case):
+    hub, run, now = case
+    task, author, candidate = await staged(hub, run, "Dependent contribution")
+    _, _, needed = await staged(hub, run, "Needed contribution")
+    _, writer, late = await staged(hub, run, "Late contribution")
+    for attempt, waited in ((author, candidate), (writer, late)):
+        await pause(hub, attempt, waited["artifact_id"])
+    await accepted(hub, run, candidate)
+    await accepted(hub, run, late)
+    assignment = await integrator(hub, run, now)
+    for item, awaited in ((candidate, needed), (late, candidate)):
+        await command(hub, "integrator.defer", {"candidate_id": item["artifact_id"], "reason": "Needs a module.",
+                                                "retry_after": [awaited["artifact_id"]]}, worker_actor(assignment))
+    await command(hub, "integrator.finish_empty", {}, worker_actor(assignment))
+    await quiet(hub, assignment)
+    await command(hub, "artifact.withdraw", {"artifact_id": needed["artifact_id"], "reason": "Route abandoned."})
+    assert await integrator(hub, run, now) is None
+    wait = await wait_of(hub, author)
+    assert (wait["state"], wait["wake_reason"]) == ("reconsider", "candidate_deferred")
+    told = await notices(hub, task["id"], candidate["artifact_id"])
+    assert any("was given up" in text and needed["artifact_id"] in text for text in told)
+    # The contribution that waits for the deferred one waits on: that one may still be published.
+    assert (await wait_of(hub, writer))["state"] == "waiting" and await retries(hub) == 1
+    now[0] += RETRY_ABANDON_MS
+    assert await integrator(hub, run, now) is None
+    assert (await wait_of(hub, writer))["wake_reason"] == "candidate_deferred" and await retries(hub) == 0
+
+
+async def test_a_retry_by_hand_ends_an_automatic_one_and_a_deferral_names_real_contributions(case):
+    hub, run, now = case
+    _, author, candidate = await staged(hub, run, "Sound contribution")
+    await accepted(hub, run, candidate)
+    assignment = await integrator(hub, run, now)
+    for retry, code in (({"retry_after": [candidate["artifact_id"]]}, "INVALID_INTEGRATOR_INPUT"),
+                        ({"retry_after": ["no-such-candidate"]}, "NOT_FOUND"),
+                        ({"retry_after_fault": "yes"}, "INVALID_INTEGRATOR_INPUT"),
+                        ({"retry_after": "all"}, "INVALID_INTEGRATOR_INPUT")):
+        with pytest.raises(HubError) as refused:
+            await command(hub, "integrator.defer", {"candidate_id": candidate["artifact_id"],
+                                                    "reason": "Lake could not start.", **retry},
+                          worker_actor(assignment))
+        assert refused.value.code == code
+    await command(hub, "integrator.defer", {"candidate_id": candidate["artifact_id"],
+                                            "reason": "Lake could not start.", "retry_after_fault": True},
+                  worker_actor(assignment))
+    await command(hub, "integrator.finish_empty", {}, worker_actor(assignment))
+    await quiet(hub, assignment)
+    await pause(hub, author, candidate["artifact_id"])  # A wait on it is accepted: it is on its way.
+    await command(hub, "integrator.retry", {"candidate_id": candidate["artifact_id"],
+                                            "reason": "The service was repaired."})
+    assert await retries(hub) == 0
+    await publish_batch(hub, await integrator(hub, run, now))
+    assert (await wait_of(hub, author))["wake_reason"] == "candidate_published"

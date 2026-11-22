@@ -30,7 +30,6 @@ def packet():
         "worker_identity": {"worker_id": "Worker 4", "display_name": "Worker 4"},
         "inputs": [{"id": "artifact-a", "status": "accepted"}],
         "requirements": [{"task_id": "dependency", "satisfied": False, "artifact_ids": []}],
-        "resume_requirements": [],
         "subscriptions": {"count": 1, "tasks": [{"id": "dependency", "state": "open"}]},
         "future_field": {"exact": "Future context must survive"},
         "attempt": {"id": "attempt-1", "fencing_token": 1, "snapshot": "snapshot-a"},
@@ -252,7 +251,6 @@ def test_changed_task_dependencies_survive_and_unknown_backend_fields_stay_priva
     updated["inputs"] = []
     updated["requirements"] = [{"task_id": "dependency", "satisfied": True,
                                 "artifact_ids": ["accepted-result"]}]
-    updated["resume_requirements"] = [{"artifact_id": "accepted-result", "satisfied": True}]
     updated["future_field"]["exact"] = "New field content survives without an allowlist."
     body = json.loads(prepare(store, updated).text)
     assert body["task"]["revision"] == 2
@@ -260,7 +258,7 @@ def test_changed_task_dependencies_survive_and_unknown_backend_fields_stay_priva
     assert "future_field" not in str(body)
     list_paths = {tuple(change["path"]) for change in body.get("changes", [])
                   if isinstance(change["value"], list)}
-    assert {("requirements",), ("resume_requirements",)} <= list_paths
+    assert ("requirements",) in list_paths
     assert ["inputs"] in body["removed_fields"]
 
 

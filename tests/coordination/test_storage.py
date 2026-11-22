@@ -23,6 +23,64 @@ def test_blob_round_trip_and_hash_integrity(tmp_path):
         store.get(first)
 
 
+def test_blob_reads_and_writes_never_wait_for_the_store_lock(tmp_path):
+    """The lock guards the caches only: a writer or a reader of blobs is never held by another
+    thread that holds it, such as a snapshotting thread."""
+    store = BlobStore(tmp_path / "objects")
+    cached = store.put(b"read before")
+    store.get(cached)
+    held, release = threading.Event(), threading.Event()
+
+    def hold():
+        with store._lock:
+            held.set()
+            release.wait(10)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    try:
+        assert held.wait(5)
+        done = threading.Event()
+        result: dict[str, object] = {}
+
+        def work():
+            result["sha"] = store.put(b"written while the lock is held")
+            result["body"] = store.read(result["sha"])
+            done.set()
+
+        worker = threading.Thread(target=work)
+        worker.start()
+        assert done.wait(5), "a blob write or verified read waited for the store's lock"
+        assert result["body"] == b"written while the lock is held"
+        worker.join()
+    finally:
+        release.set()
+        holder.join()
+    assert store.get(cached) == b"read before"
+
+
+def test_blob_hashing_and_file_io_happen_outside_the_store_lock(tmp_path, monkeypatch):
+    from formal_geyser.coordination import storage
+
+    store = BlobStore(tmp_path / "objects")
+    seen = []
+    write = storage.atomic_write
+    monkeypatch.setattr(storage, "atomic_write",
+                        lambda path, body, **options: (seen.append(("write", store._lock._is_owned())),
+                                                       write(path, body, **options))[1])
+    sha = store.put(b"outside the lock")
+    read = Path.read_bytes
+
+    def reading(path):
+        if path.parent.parent == store.root:
+            seen.append(("read", store._lock._is_owned()))
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", reading)
+    assert store.get(sha) == b"outside the lock"
+    assert seen == [("write", False), ("read", False)]
+
+
 def test_snapshot_restores_exact_files_without_shared_mutable_workspace(tmp_path):
     store = BlobStore(tmp_path / "objects")
     source = tmp_path / "source"
@@ -38,6 +96,36 @@ def test_snapshot_restores_exact_files_without_shared_mutable_workspace(tmp_path
     assert not (target / ".git").exists()
     with pytest.raises(FileExistsError):
         store.restore(snapshot, target)
+
+
+def test_a_snapshot_in_a_bookkeeping_process_matches_one_taken_here(tmp_path, monkeypatch):
+    """With `[coordination] bookkeeping_processes`, the listing, reading and storing run in a
+    worker process; the result, the remembered hashes and the record are those taken here."""
+    from formal_geyser import offload
+    from formal_geyser.coordination import storage
+
+    source = tmp_path / "source"
+    (source / "nested").mkdir(parents=True)
+    for name in ("a.lean", "b.lean", "nested/c.md"):
+        (source / name).write_text("content of " + name, encoding="utf-8")
+    time.sleep(2.1)  # Settled: remembered by both.
+    here = BlobStore(tmp_path / "here")
+    here_record: dict = {}
+    expected = here.snapshot(source, record=here_record)
+    store = BlobStore(tmp_path / "objects")
+    offload.configure(2)
+    try:
+        # The parent's listing would fail: only a worker process can take this snapshot.
+        monkeypatch.setattr(storage, "snapshot_entries", lambda directory: (_ for _ in ()).throw(AssertionError))
+        record: dict = {}
+        assert store.snapshot(source, record=record) == expected
+        assert record == here_record and len(store.known_hashes(source)) == 3
+        assert {item["path"] for item in store.get_json(expected)["files"]} == {"a.lean", "b.lean", "nested/c.md"}
+        (source / "link").symlink_to(source / "a.lean")
+        with pytest.raises(ValueError, match="escapes"):
+            store.snapshot(source)  # A refusal in the worker process is the caller's.
+    finally:
+        offload.shutdown()
 
 
 def test_a_snapshot_reads_again_only_files_that_changed(tmp_path, monkeypatch):
@@ -95,8 +183,6 @@ def test_an_exact_snapshot_reads_every_file(tmp_path, monkeypatch):
 
 
 def test_remembered_files_are_bounded_over_all_workspaces_and_share_their_paths(tmp_path, monkeypatch):
-    # On the pilot on 2026-11-09 each of up to 256 remembered workspaces held the Library's
-    # 42,700 files, about 21 MB each, and TaskHub grew to 11.8 GiB.
     from formal_geyser.coordination import storage
 
     monkeypatch.setattr(storage, "SNAPSHOT_SETTLED_NANOSECONDS", 0)

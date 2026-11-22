@@ -1,4 +1,4 @@
-"""How tasks relate, for the Task center (DESIGN.md, "Task center").
+"""How tasks relate, for the Task center.
 
 Two kinds of relation, read only:
 
@@ -7,20 +7,17 @@ Two kinds of relation, read only:
   root: the operator or the system published it. Reviews hang under the task they review and are
   counted there, not listed.
 - **Dependencies.** What an open task needs before it can go on, each with whether it is met: a
-  requirement of its current contract binds the task itself; a waiting worker's subscription,
-  stored requirement or request to the operator binds that worker. A link's ``source`` is what is
+  requirement of its current contract binds the task itself; a waiting worker's subscription
+  or request to the operator binds that worker. A link's ``source`` is what is
   needed (a task, or ``operator``) and its ``target`` the task that needs it. Unmet links that form a
   cycle are a deadlock; a task that reaches the operator through unmet links waits on the operator.
   A wait on the worker's own submission or on a peer's answer involves no other task: a note.
 
-Nothing here grants authority, wakes a worker or changes a record, apart from the one-time
-backfill of ``task_origins`` at startup.
+Nothing here grants authority, wakes a worker or changes a record.
 """
 from __future__ import annotations
 
 import json
-import logging
-import sqlite3
 from collections import defaultdict, deque
 from collections.abc import Iterable
 from dataclasses import asdict, dataclass
@@ -30,11 +27,8 @@ from .errors import HubError
 from .task_browser import NO_REVIEWS, TERMINAL, _executions, _running_ids, review_counts
 from .worker_names import _display_name
 
-log = logging.getLogger(__name__)
-
 OPERATOR = "operator"
 """The source of a link that only the operator's answer to a request can meet."""
-ORIGIN_BACKFILL = "task_origins.publish_receipts"
 CHILD_LIMIT = 200
 REVIEW_LIMIT = 100
 
@@ -66,41 +60,6 @@ class Note:
 
 
 # ------------------------------------------------------------------------ publication
-def backfill_task_origins(c, now: int) -> int:
-    """Record, once, where each task published before ``task_origins`` existed came from: the task
-    of the attempt whose ``task.publish`` call returned it. A call received after the task existed
-    returned an existing task (deduplication), so it never names an origin. Every other task gets an
-    empty origin, as one the operator published. Runs in the caller's transaction."""
-    if c.execute("SELECT 1 FROM ledger_backfills WHERE name=?", (ORIGIN_BACKFILL,)).fetchone():
-        return 0
-    # A display record never stops startup: if the fill fails it is undone, logged, and tried
-    # again at the next start. (In the Linux pilot it reads 195,053 receipts in under 20 s.)
-    c.execute("SAVEPOINT task_origin_backfill")
-    try:
-        before = c.execute("SELECT COUNT(*) FROM task_origins").fetchone()[0]
-        c.execute(
-            "INSERT OR IGNORE INTO task_origins(task_id,source_task_id,worker_id,attempt_id,recorded_at) "
-            "SELECT t.id,a.task_id,a.worker_id,a.id,? FROM native_call_receipts r "
-            # CASE reads only valid JSON, wherever the planner evaluates it.
-            "JOIN attempts a ON a.id=r.attempt_id JOIN tasks t ON t.id=CASE WHEN json_valid(r.response_json) "
-            "THEN json_extract(r.response_json,'$.id') END "
-            "WHERE CASE WHEN json_valid(r.command_json) THEN json_extract(r.command_json,'$.name') END='task.publish' "
-            "AND r.created_at<=t.created_at "
-            "AND a.task_id<>t.id ORDER BY r.created_at,r.rowid", (now,))
-        c.execute("INSERT OR IGNORE INTO task_origins(task_id,source_task_id,worker_id,attempt_id,recorded_at) "
-                  "SELECT id,NULL,NULL,NULL,? FROM tasks", (now,))
-        c.execute("INSERT INTO ledger_backfills VALUES(?,?)", (ORIGIN_BACKFILL, now))
-        added = c.execute("SELECT COUNT(*) FROM task_origins").fetchone()[0] - before
-    except sqlite3.Error:
-        c.execute("ROLLBACK TO task_origin_backfill")
-        c.execute("RELEASE task_origin_backfill")
-        log.exception("Filling task_origins from publish receipts failed; it is tried again at the next start")
-        return 0
-    c.execute("RELEASE task_origin_backfill")
-    log.info("Recorded the origins of %d tasks from their publish receipts", added)
-    return added
-
-
 def _work_rows(c, where: str = "", args: Iterable[Any] = ()) -> list[dict]:
     """Work tasks (no reviews): id, title, state, creation, and the task they hang under."""
     return [dict(row) for row in c.execute(
@@ -201,20 +160,21 @@ class _Collector:
         except HubError:  # A named artifact or task that no longer exists never holds.
             return False
 
-    def requirement(self, task_id: str, requirement: dict, *, agent: str | None, kind: str) -> None:
+    def requirement(self, task_id: str, requirement: dict) -> None:
+        """A requirement of `task_id`'s contract: a link from its provider, or a note without one."""
         provider, detail = _provider(self.c, requirement), _requirement_detail(requirement)
         met = self.met(requirement)
         if provider is None or provider == task_id:
-            self.notes.append(Note(task_id, agent, "requirement", met, detail))
+            self.notes.append(Note(task_id, None, "requirement", met, detail))
         else:
-            self.links.append(Link(provider, task_id, kind, met, agent, detail))
+            self.links.append(Link(provider, task_id, "requirement", met, None, detail))
 
     def contract(self, task_id: str | None) -> None:
         sql, args = _CONTRACT_REQUIREMENTS, [task_id]
         if task_id is not None:
             sql, args = sql + _ABOUT_TASK, [task_id, task_id, task_id, task_id]
         for row in self.c.execute(sql, args).fetchall():
-            self.requirement(row["task_id"], json.loads(row["requirement"]), agent=None, kind="requirement")
+            self.requirement(row["task_id"], json.loads(row["requirement"]))
 
     def waits(self, task_id: str | None) -> None:
         for row in self.c.execute(
@@ -231,8 +191,6 @@ class _Collector:
                 continue
             self.links.append(Link(subscription["task_id"], task_id, "subscription", False, agent,
                                    subscription.get("need", "")))
-        for requirement in predicate.get("requirements", []):
-            self.requirement(task_id, requirement, agent=agent, kind="wait")
         if predicate.get("external_response_id"):
             request = self.c.execute("SELECT kind FROM external_requests WHERE id=?",
                                      (predicate["external_response_id"],)).fetchone()
@@ -257,9 +215,7 @@ class _Collector:
 
 
 def _names_task(c, predicate: dict, task_id: str) -> bool:
-    if any(item.get("task_id") == task_id for item in predicate.get("subscriptions", [])):
-        return True
-    return any(_provider(c, requirement) == task_id for requirement in predicate.get("requirements", []))
+    return any(item.get("task_id") == task_id for item in predicate.get("subscriptions", []))
 
 
 def collect(hub, c, *, task_id: str | None = None) -> tuple[list[Link], list[Note]]:

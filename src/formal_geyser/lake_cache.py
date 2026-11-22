@@ -95,7 +95,7 @@ def _used(slot: Path) -> float:
 
 @contextmanager
 def _idle_slots(root: Path, namespace: Path):
-    """Hold only one idle namespace at a time, including older slot-only locks."""
+    """Hold only one idle namespace at a time: its namespace lock and each of its slots' locks."""
     with ExitStack() as locks:
         if not locks.enter_context(lock_file(root / "locks" / (namespace.name + ".lock"))):
             yield None

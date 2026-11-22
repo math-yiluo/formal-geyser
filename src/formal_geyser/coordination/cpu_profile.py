@@ -16,6 +16,9 @@ from collections import defaultdict
 from pathlib import Path
 
 PROJECT = "/formal_geyser/"
+# The instruments' frames stand between a measured call and its caller (a pool call's start, a
+# counted SQL statement): the time is charged to the code on either side, as without them.
+TRANSPARENT = "/formal_geyser/coordination/instruments.py"
 MAX_SECONDS = 300.0
 
 
@@ -24,7 +27,7 @@ def _project_frames(frame) -> tuple[str, str]:
     inner = outer = None
     while frame is not None:
         code = frame.f_code
-        if PROJECT in code.co_filename:
+        if PROJECT in code.co_filename and not code.co_filename.endswith(TRANSPARENT):
             label = f"{Path(code.co_filename).name}:{code.co_name}"
             inner = inner or label
             outer = label

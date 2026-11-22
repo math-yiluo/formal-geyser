@@ -7,11 +7,11 @@ import logging
 from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
+from . import pools
 from .artifact_files import ArtifactFiles
 from .content import ContentError
 from .errors import HubError
 from .models import Role
-from .storage import collected_thread_call
 
 logger = logging.getLogger(__name__)
 _SNAPSHOTS: ContextVar[dict | None] = ContextVar("prepared_workspace_snapshots", default=None)
@@ -102,7 +102,7 @@ class WorkspacePreparation:
                 base = (base_commit, self._repository().snapshot(base_commit, self.blobs))
             return ArtifactFiles(self.content).prepare_sources(self.blobs, snapshot, base)
         try:
-            prepared[worker_id]["sources"] = await collected_thread_call(write)
+            prepared[worker_id]["sources"] = await pools.collected(pools.WORKSPACES, write)
         except (ContentError, HubError, OSError, ValueError, KeyError, TypeError) as error:
             # Staging then writes the files itself and reports any real defect.
             logger.warning("Submission files for %s were not prepared: %s", command.name, error)
@@ -112,7 +112,7 @@ class WorkspacePreparation:
         for value in (prepared or {}).values():
             sources = value.get("sources")
             if sources is not None and not sources.consumed:
-                await collected_thread_call(ArtifactFiles(self.content).discard, sources)
+                await pools.collected(pools.WORKSPACES, ArtifactFiles(self.content).discard, sources)
 
     def _snapshot_binding(self, c, worker_id):
         worker = self._get(c, "workers", worker_id)
@@ -136,7 +136,7 @@ class WorkspacePreparation:
                     if self.blobs.snapshot(self.workspace(worker_id)) != first:
                         raise HubError("SNAPSHOT_CHANGED", "Workspace changed during snapshot preparation")
                     return first
-                snapshot = await collected_thread_call(capture)
+                snapshot = await pools.collected(pools.WORKSPACES, capture)
                 result[worker_id] = {"binding": binding, "snapshot": snapshot}
         return result
 

@@ -1,11 +1,9 @@
 """PDF pages as grayscale PNG images, for workers to look at.
 
-Text extraction finds nothing in a scanned page and garbles formulas, so a worker can ask for
-the page as an image, which it reads with its own image viewer. In the Linux pilot reviewers
-otherwise installed PyMuPDF, pypdfium2 and OCR models into their workspaces, a few hundred MB
-each. PDFium renders here; it is native code reading documents from anywhere and not
-thread-safe, so it runs in a process of its own, with a time and a memory limit, and a crash or
-a hang ends only that process.
+Text extraction finds nothing in a scanned page and garbles formulas, so a worker can ask for the
+page as an image, which it reads with its own image viewer. PDFium renders here; it is native code
+reading documents from anywhere and not thread-safe, so it runs in a process of its own, with a time
+and a memory limit, and a crash or a hang ends only that process.
 
 The process reads the PDF from an inherited file descriptor and writes `<key>-p<page>.png` into
 a directory; it prints a JSON list of {page, name, width, height}:

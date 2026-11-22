@@ -11,6 +11,7 @@ from typing import Any
 
 from .errors import HubError
 from .task_names import TASK_ALIAS, task_name
+from .wait_graph import Awaited, awaited_place, awaited_tasks
 from .worker_names import worker_identity
 
 VIEWS = frozenset({"all", "running", "pool", "history"})
@@ -117,11 +118,12 @@ def _executions(c, task_ids: list[str], terminal: set[str]) -> dict[str, tuple[l
     return {task_id: (members[task_id], list(attempts[task_id].values())) for task_id in task_ids}
 
 
-def _summaries(c, rows, *, running: set[str], opportunities: dict | None = None) -> list[dict[str, Any]]:
-    """The summaries of these task rows, read together: the same few statements for any number
-    of tasks. The dashboard's overview summarizes every task a worker refers to (573 in the
-    pilot) every two seconds; task by task that was 4,519 statements, 22 to 31 s on the busy
-    service."""
+def _summaries(c, rows, *, running: set[str], opportunities: dict | None = None,
+               awaited: dict[str, Awaited] | None = None) -> list[dict[str, Any]]:
+    """The summaries of these task rows, read together: the same few statements for any number of
+    tasks. The dashboard's overview summarizes every task a worker refers to every two seconds, too
+    often to read them task by task. Given `awaited` (awaited_tasks), each summary's admission also
+    says which tasks wait on it; the overview, which shows no admission, does not read it."""
     task_ids = [row["id"] for row in rows]
     ids = json.dumps(task_ids)
     executions = _executions(c, task_ids, {row["id"] for row in rows if row["state"] in TERMINAL})
@@ -171,7 +173,8 @@ def _summaries(c, rows, *, running: set[str], opportunities: dict | None = None)
         result["admission"] = {
             "priority": contract_priority if operator_priority is None else operator_priority,
             "contract_priority": contract_priority, "operator_priority": operator_priority,
-            "pinned_at": place["pinned_at"] if place else None}
+            "pinned_at": place["pinned_at"] if place else None,
+            **({} if awaited is None else awaited_place(awaited.get(task_id)))}
         result.update(contract={"title": contract["title"], "kind": contract["kind"]},
                       collaboration=collaboration, active_attempts=attempts, running=task_id in running,
                       reviews_pending=counted.get(task_id, NO_REVIEWS)["open"],
@@ -210,6 +213,7 @@ async def task_page(hub, *, view: str = "all", query: str = "", offset: int = 0,
         # This is the exact scheduler helper, not a frontend approximation such
         # as state == ready. An executing task can offer a collaborator slot.
         pool = {item["task_id"]: item for item in hub._opportunities(c)}
+        awaited = awaited_tasks(c)
         kinds = {"work": "NOT " + _REVIEW_KIND, "review": _REVIEW_KIND, "both": "1"}[kind]
 
         def count(condition="1", values=()):
@@ -246,10 +250,12 @@ async def task_page(hub, *, view: str = "all", query: str = "", offset: int = 0,
         # The immutable contract cache is a search index only. Displayed bodies
         # are always checked against their authoritative native file when a task is opened.
         if view == "pool":
-            # In the order TaskHub takes them: reviews, then pinned tasks, priority and age.
+            # In the order TaskHub takes them: reviews, then pinned tasks, the tasks other tasks
+            # wait on, priority and age. A review gets its own reviewer, whoever waits.
             matching = {row[0] for row in c.execute("SELECT t.id FROM (" + _TASK_ROWS + where + ") t", values)}
-            ordered = [item["task_id"] for item in sorted(
-                pool.values(), key=lambda item: (item["opportunity"] != "review", hub._admission_key(item)))
+            ordered = [item["task_id"] for item in sorted(pool.values(), key=lambda item: (
+                item["opportunity"] != "review",
+                hub._admission_key(item, None if item["opportunity"] == "review" else awaited)))
                 if item["task_id"] in matching]
             total = len(ordered)
             start = _page_offset(offset, limit, total)
@@ -263,7 +269,8 @@ async def task_page(hub, *, view: str = "all", query: str = "", offset: int = 0,
             rows = c.execute(_TASK_ROWS + where + _ORDER[sort] + " LIMIT ? OFFSET ?",
                              (*values, limit, start)).fetchall()
         return {"view": view, "query": query, "kind": kind, "sort": sort, "until": until, "newer": newer,
-                "now": hub.clock(), "items": _summaries(c, rows, running=running, opportunities=pool),
+                "now": hub.clock(),
+                "items": _summaries(c, rows, running=running, opportunities=pool, awaited=awaited),
                 "total": total, "counts": counts, "offset": start, "limit": limit,
                 "has_more": start + len(rows) < total,
                 "next_offset": start + limit if start + len(rows) < total else None}
@@ -303,9 +310,9 @@ async def task_detail(hub, task_id: str, *, revision: int | None = None) -> dict
 
 
 async def task_overview(hub) -> dict:
-    """Only the task labels workers not retired refer to are needed outside the task browser:
-    a retired reviewer keeps its review as its current task, so all of them were 3,700 tasks,
-    half of a 7 MB overview, in the Linux pilot."""
+    """Only the task labels workers not retired refer to are needed outside the task browser: a
+    retired reviewer keeps its review as its current task, so those of all workers would grow with
+    every review ever made."""
     def read(c):
         running = _running_ids(c)
         rows = c.execute(_TASK_ROWS + " WHERE t.id IN ("

@@ -1,20 +1,27 @@
-"""Hourly counts of the latest materialized public Library, never worker trees.
+"""Counts of the latest materialized public Library, never worker trees: within a minute of each
+publication, and every hour on the hour.
 
 The count is saved under `.task-based`, so a restart of TaskHub or a new dashboard serves the
 last count at once instead of reading every published Lean file again."""
 from __future__ import annotations
 
+import asyncio
 import json
+import logging
 import re
 import threading
 import time
 from datetime import datetime, timedelta
 from pathlib import Path
+from typing import Any, Awaitable, Callable
 
 from .content import FileReference, _hash, _path, _paths, _read, _sha
 from .storage import atomic_json
 
 SAVED_COUNT = Path(".task-based") / "library-metrics.json"
+# How often the latest publication is looked up (one row) to count a new Library version.
+PUBLICATION_CHECK_SECONDS = 60.0
+logger = logging.getLogger(__name__)
 
 
 def seconds_to_next_hour(now: float) -> float:
@@ -154,3 +161,38 @@ class LibraryMetrics:
         self._key, self._counts = key, counts
         self._result = {"commit": commit, "lean_files": files, "lean_lines": lines, "counted_at": counted_at}
         self._snapshot = dict(self._result)
+
+
+async def keep_counted(metrics: LibraryMetrics, latest_publication: Callable[[], Awaitable[str | None]],
+                       refresh_view: Callable[[], Awaitable[Any]], *, clock: Callable[[], float] = time.time,
+                       sleep: Callable[[float], Awaitable[Any]] = asyncio.sleep,
+                       check_seconds: float = PUBLICATION_CHECK_SECONDS) -> None:
+    """Count the Library at start only when no count is saved; then, within `check_seconds` of a
+    publication that the count does not show, move the Library's navigation to it (`refresh_view`)
+    and count it; and every hour on the hour. A request never counts: it serves the last count."""
+    if metrics.latest() is None:
+        await asyncio.to_thread(metrics.refresh)
+    tried: str | None = None  # The publication last counted for, so a failed view is not retried each minute.
+    next_hour = clock() + seconds_to_next_hour(clock())
+    while True:
+        await sleep(max(0.0, min(check_seconds, next_hour - clock())))
+        hourly = clock() >= next_hour
+        try:
+            latest = await latest_publication()
+        except Exception as error:  # The hour still counts what the navigation names.
+            logger.warning("Reading the latest Library publication failed: %s", error)
+            latest = None
+        counted = (metrics.latest() or {}).get("commit")
+        if latest is not None and latest != counted and (latest != tried or hourly):
+            tried = latest
+            try:
+                await refresh_view()
+            except Exception as error:  # The count then reads the navigation as it stands.
+                logger.warning("Moving the Library navigation to %s failed: %s", latest[:12], error)
+        elif not hourly:
+            continue
+        await asyncio.to_thread(metrics.refresh)
+        if metrics.error:
+            logger.warning("Counting the published Library failed: %s", metrics.error)
+        if hourly:  # Each hour also tries again a publication the count still lacks.
+            next_hour = clock() + seconds_to_next_hour(clock())

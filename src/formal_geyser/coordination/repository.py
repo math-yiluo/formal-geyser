@@ -23,6 +23,7 @@ from typing import Any, Iterator
 
 import portalocker
 
+from ..bootstrap_pins import EXTERNAL_DIRECTORY
 from .content import unsafe_characters, unsafe_component
 from .draft_paths import is_draft_path
 from .graph_paths import is_graph_path
@@ -40,6 +41,8 @@ from .storage import (
 # of these has work its snapshot lacks.
 _UNSNAPSHOTTED = (SKIPPED_DIRECTORIES - {".git"}) | {"drafts", "graphs"}
 _OID = re.compile(r"[0-9a-f]{40}\Z")
+_PACKAGE = re.compile(r"[A-Za-z][A-Za-z0-9_-]{0,63}\Z")
+_MAX_PACKAGE_RECORD = 1024 * 1024  # Above any pin: at most 2,000 roots of at most 240 characters.
 _HASH = re.compile(r"[0-9a-f]{64}\Z")
 _ZERO = "0" * 40
 _MAX_FILES = MAX_SNAPSHOT_FILES
@@ -155,6 +158,16 @@ def _paths(values: list[str], *, max_files: int = _MAX_FILES) -> list[str]:
     return sorted(files)
 
 
+class _CheckedNames:
+    """What one finalize has checked already: each name _relative accepted, and each list of file
+    names _paths accepted. Both checks depend on the names alone, so the same names are not checked
+    again; any other name or list is."""
+
+    def __init__(self) -> None:
+        self.names: set[str] = set()
+        self.lists: dict[frozenset[str], list[str]] = {}
+
+
 class RepositoryStore:
     """An owned bare repository with a private worktree for each review session."""
 
@@ -177,6 +190,33 @@ class RepositoryStore:
         self.ref = f"refs/heads/{branch}"
         self.control = self.state_dir / "repository-control"
         self._mutex = threading.RLock()
+        self._checked: _CheckedNames | None = None  # Set while finalize runs.
+
+    def _name(self, value: str) -> str:
+        """_relative(value); within one finalize, once for each name."""
+        checked = self._checked
+        if checked is None:
+            return _relative(value)
+        if value not in checked.names:
+            checked.names.add(_relative(value))
+        return value
+
+    def _file_names(self, values: list[str]) -> list[str]:
+        """_paths(values) under this store's file limit; within one finalize, once for the same
+        names. A list without a repeated name that holds exactly the names of a checked one
+        passes every check of _paths as that one did, with the same sorted result."""
+        checked = self._checked
+        if checked is None or type(values) is not list:
+            return _paths(values, max_files=self.max_files)
+        try:
+            names = frozenset(values)
+        except TypeError:
+            return _paths(values, max_files=self.max_files)
+        ordered = checked.lists.get(names) if len(names) == len(values) else None
+        if ordered is None:
+            ordered = checked.lists[names] = _paths(values, max_files=self.max_files)
+            checked.names.update(ordered)
+        return list(ordered)
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -500,7 +540,7 @@ class RepositoryStore:
             try:
                 fields, name = record.split(b"\t", 1)
                 mode, kind, sha = fields.decode("ascii").split(" ")
-                path = _relative(name.decode("utf-8"))
+                path = self._name(name.decode("utf-8"))
             except (ValueError, UnicodeError) as error:
                 raise RepositoryError("Invalid Git tree entry") from error
             self._oid(sha)
@@ -516,7 +556,7 @@ class RepositoryStore:
                 raise RepositoryError("Symlinks, submodules, and special Git files are forbidden")
             entries[path] = (mode, sha)
             objects[sha] = kind
-        _paths(list(entries), max_files=self.max_files)
+        self._file_names(list(entries))
         contents = self._objects(directory, objects)
         if sum(len(contents[sha]) for _, sha in entries.values()) > self.max_bytes:
             raise RepositoryError("Repository snapshot exceeds the configured byte limit")
@@ -567,8 +607,8 @@ class RepositoryStore:
 
     def snapshot(self, commit: str, blobs: BlobStore) -> str:
         # A commit's tree is immutable; reuse its snapshot while the blob remains. While the
-        # verified control files are unchanged, the reuse takes no lock: worker checkouts
-        # otherwise waited behind long integration work for an answer already known.
+        # verified control files are unchanged, the reuse takes no lock, so worker checkouts do
+        # not wait behind long integration work for an answer already known.
         key = (str(self.path), str(blobs.root), self._oid(commit))
         cached = _SNAPSHOTS.get(key)
         if cached is not None and blobs.has(cached) and self._ownership_current(any_age=True):
@@ -581,6 +621,76 @@ class RepositoryStore:
             result = self._snapshot(commit, blobs, self.path)
             _SNAPSHOTS[key] = result
             return result
+
+    @staticmethod
+    def _package_ref(name: str) -> str:
+        if not isinstance(name, str) or not _PACKAGE.fullmatch(name):
+            raise RepositoryError("Invalid package name")
+        return f"refs/heads/{EXTERNAL_DIRECTORY}/{name}"
+
+    def check_package(self, blobs: BlobStore, snapshot: str) -> int:
+        """Hold a package's snapshot to what store_package requires of its files, before anything
+        depends on the answer: this store's path rules and its file limit. The number of files."""
+        files = self._manifest(blobs, snapshot)
+        if not files:
+            raise RepositoryError("A package keeps at least one file")
+        return len(files)
+
+    def store_package(self, blobs: BlobStore, name: str, snapshot: str, record: str) -> str:
+        """Keep the files of one vendored package: a commit without parents on the branch
+        `external/<name>`, outside the Library's tree and its history, with `record` as message.
+
+        The branch is made once. Afterwards only the same files under the same record are
+        accepted, as that same commit: nothing moves the branch, and no publication reads it.
+        """
+        if (not isinstance(record, str) or not record or "\0" in record
+                or len(record.encode("utf-8")) > _MAX_PACKAGE_RECORD):
+            raise RepositoryError("A bounded nonempty package record is required")
+        if self.branch == EXTERNAL_DIRECTORY or self.branch.startswith(EXTERNAL_DIRECTORY + "/"):
+            raise RepositoryError(f"The public branch {self.branch} is named like the branches of vendored "
+                                  "packages, so this repository keeps none")
+        with self._locked():
+            self._owned()
+            ref = self._package_ref(name)
+            entries = {}
+            total = 0
+            files = self._manifest(blobs, snapshot)
+            if not files:
+                raise RepositoryError("A package keeps at least one file")
+            for path, sha in files.items():
+                content = blobs.get(sha)
+                total += len(content)
+                if total > self.max_bytes:
+                    raise RepositoryError("Package snapshot exceeds the configured byte limit")
+                entries[path] = ("100644", self._hash_bytes(content, self.path))
+            commit = self._commit(self.path, self._tree(entries, self.path), None, record)
+            current = self._git(["rev-parse", "--verify", "--quiet", ref], git_dir=self.path,
+                                allowed=(0, 1)).decode("ascii").strip()
+            if not current:
+                self._git(["update-ref", ref, commit, _ZERO], git_dir=self.path)
+            elif current != commit:
+                raise RepositoryError(f"This repository already keeps other files as the package {name}")
+            return commit
+
+    def _package_commits(self) -> dict[str, str]:
+        prefix = f"refs/heads/{EXTERNAL_DIRECTORY}/"
+        raw = self._git(["for-each-ref", "--format=%(objectname) %(refname)", prefix], git_dir=self.path)
+        result = {}
+        for line in raw.decode("utf-8").splitlines():
+            commit, _, ref = line.partition(" ")
+            if ref == self.ref:
+                continue  # A public branch of such a name is the Library's, not a package.
+            name = ref.removeprefix(prefix)
+            if not ref.startswith(prefix) or not _PACKAGE.fullmatch(name):
+                raise RepositoryError(f"Unexpected branch beside the vendored packages: {ref}")
+            result[name] = self._oid(commit)
+        return result
+
+    def package_commits(self) -> dict[str, str]:
+        """The vendored packages this repository keeps: the commit of each, by name."""
+        with self._locked():
+            self._owned()
+            return self._package_commits()
 
     def _session_path(self, workspace: Path) -> tuple[Path, Path]:
         workspace = _safe_path(workspace)
@@ -617,7 +727,7 @@ class RepositoryStore:
             try:
                 fields, name = record.split(b"\t", 1)
                 mode, sha, stage = fields.decode("ascii").split(" ")
-                path = _relative(name.decode("utf-8"))
+                path = self._name(name.decode("utf-8"))
             except (ValueError, UnicodeError) as error:
                 raise RepositoryError("Invalid integration index") from error
             self._oid(sha)
@@ -628,7 +738,7 @@ class RepositoryStore:
                 entries[path] = (mode, sha)
             else:
                 conflicts.add(path)
-        _paths(list(names), max_files=self.max_files)
+        self._file_names(list(names))
         return entries, sorted(conflicts)
 
     @staticmethod
@@ -755,7 +865,7 @@ class RepositoryStore:
     def _working_bytes(self, workspace: Path, paths: list[str]) -> dict[str, bytes | None]:
         result: dict[str, bytes | None] = {}
         total = 0
-        for name in _paths(paths, max_files=self.max_files):
+        for name in self._file_names(paths):
             path = _safe_path(workspace / name)
             if not path.exists():
                 result[name] = None
@@ -832,58 +942,64 @@ class RepositoryStore:
 
     def finalize(self, workspace: Path, blobs: BlobStore) -> dict[str, Any]:
         with self._session_locked(self._session_path(workspace)[1]):
-            workspace, metadata, session = self._session(workspace)
-            entries, conflicts = self._index(workspace)
-            if conflicts:
-                raise UnresolvedConflicts("Resolve and explicitly stage every conflict first")
-            contents = self._working_bytes(workspace, list(entries))
-            self._stage(workspace, contents)
-            tree = self._oid(self._git(["write-tree"], git_dir=workspace / ".git",
-                                       workspace=workspace).decode("ascii").strip())
-            self._entries(workspace / ".git", tree)
-            if self._working_bytes(workspace, list(entries)) != contents:
-                raise RepositoryError("The integration workspace changed while it was being frozen")
-            target = session["target_head"]
-            candidate = session["candidate_commit"]
-            commit = self._commit(
-                workspace / ".git", tree, target,
-                f"TaskHub reviewed integration\n\nTarget: {target}\nCandidate: {candidate}\n",
-            )
-            # Only new review objects travel back; alternates supply immutable ancestry.
-            pack = self._git(["pack-objects", "--stdout", "--revs", "--no-reuse-delta"],
-                             git_dir=workspace / ".git",
-                             body=f"{commit}\n^{target}\n^{candidate}\n".encode("ascii"))
-            with self._locked():
-                self._git(["index-pack", "--stdin", "--fix-thin"], git_dir=self.path, body=pack)
-            snapshot = self._snapshot(commit, blobs, self.path)
-            # Once published, this commit is the head every worker checkout reads first.
-            _SNAPSHOTS[(str(self.path), str(blobs.root), commit)] = snapshot
-            changed = self._git(["diff-tree", "--no-commit-id", "--name-only", "--no-renames",
-                                 "-r", "-z", target, commit], git_dir=self.path)
-            result = {"commit": commit, "snapshot": snapshot, "target_head": target, "tree": tree,
-                      "changed_paths": [part.decode("utf-8") for part in changed.split(b"\0") if part],
-                      "files": blobs.get_json(snapshot)["files"]}
-            with self._locked():  # Publication reads this record under the repository lock.
-                self._write_json(self.control / "publications" / f"{commit}.json", result)
-            session["final"] = result
-            self._write_json(metadata, session)
-            return result
+            self._checked = _CheckedNames()  # The index, the tree and the snapshot name the same files.
+            try:
+                return self._finalize(workspace, blobs)
+            finally:
+                self._checked = None
+
+    def _finalize(self, workspace: Path, blobs: BlobStore) -> dict[str, Any]:
+        workspace, metadata, session = self._session(workspace)
+        entries, conflicts = self._index(workspace)
+        if conflicts:
+            raise UnresolvedConflicts("Resolve and explicitly stage every conflict first")
+        contents = self._working_bytes(workspace, list(entries))
+        self._stage(workspace, contents)
+        tree = self._oid(self._git(["write-tree"], git_dir=workspace / ".git",
+                                   workspace=workspace).decode("ascii").strip())
+        self._entries(workspace / ".git", tree)
+        if self._working_bytes(workspace, list(entries)) != contents:
+            raise RepositoryError("The integration workspace changed while it was being frozen")
+        target = session["target_head"]
+        candidate = session["candidate_commit"]
+        commit = self._commit(
+            workspace / ".git", tree, target,
+            f"TaskHub reviewed integration\n\nTarget: {target}\nCandidate: {candidate}\n",
+        )
+        # Only new review objects travel back; alternates supply immutable ancestry.
+        pack = self._git(["pack-objects", "--stdout", "--revs", "--no-reuse-delta"],
+                         git_dir=workspace / ".git",
+                         body=f"{commit}\n^{target}\n^{candidate}\n".encode("ascii"))
+        with self._locked():
+            self._git(["index-pack", "--stdin", "--fix-thin"], git_dir=self.path, body=pack)
+        snapshot = self._snapshot(commit, blobs, self.path)
+        # Once published, this commit is the head every worker checkout reads first.
+        _SNAPSHOTS[(str(self.path), str(blobs.root), commit)] = snapshot
+        changed = self._git(["diff-tree", "--no-commit-id", "--name-only", "--no-renames",
+                             "-r", "-z", target, commit], git_dir=self.path)
+        result = {"commit": commit, "snapshot": snapshot, "target_head": target, "tree": tree,
+                  "changed_paths": [part.decode("utf-8") for part in changed.split(b"\0") if part],
+                  "files": blobs.get_json(snapshot)["files"]}
+        with self._locked():  # Publication reads this record under the repository lock.
+            self._write_json(self.control / "publications" / f"{commit}.json", result)
+        session["final"] = result
+        self._write_json(metadata, session)
+        return result
 
     def prune_integration_workspace(self, workspace: Path, blobs: BlobStore) -> dict[str, Any]:
         """Remove an owned checkout that no open batch uses; its exact files stay recorded.
 
-        A frozen checkout still equal to its frozen snapshot needs nothing more: that snapshot
-        and its commit live outside it. Any other one, never frozen, changed after freezing, or
-        left part-way through preparation when its batch was deferred, recovered, emptied or
-        cancelled, is first read in full into an exact snapshot that the session receipt
-        records, and only then removed. In the Linux pilot such checkouts were kept for good:
-        40 of them, about 10 GB, on 2026-11-07. A checkout holding what a snapshot leaves out
-        (private files, drafts, graphs, build directories) is kept, and so is a linked one.
+        A frozen checkout still equal to its frozen snapshot needs nothing more: that snapshot and
+        its commit live outside it. Any other one, never frozen, changed after freezing, or left
+        part-way through preparation when its batch was deferred, recovered, emptied or cancelled,
+        is first read in full into an exact snapshot that the session receipt records, and only then
+        removed. A checkout holding what a snapshot leaves out (private files, drafts, graphs, build
+        directories) is kept, and so is a linked one.
 
         Only the session record is read and updated under the checkout's lock. The walk, the
-        snapshot and the removal touch that ended checkout alone: under the repository lock
-        they took over 30 seconds once other threads kept the interpreter busy, and worker
-        checkouts waiting for the lock failed (Linux pilot).
+        snapshot and the removal touch that ended checkout alone: under the repository lock they
+        could outlast LOCK_SECONDS while other threads keep the interpreter busy, and worker
+        checkouts waiting for the lock would fail.
         """
         workspace, metadata = self._session_path(workspace)
         if not workspace.exists():

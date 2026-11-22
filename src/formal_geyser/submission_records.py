@@ -1,13 +1,13 @@
 """Normalize native submission records without granting publication authority."""
 from __future__ import annotations
 
-import asyncio
 from copy import deepcopy
 from typing import Any
 
 from formal_geyser.coordination.content import PRIVATE_DIRECTORY
 from formal_geyser.coordination.models import TaskContract
 
+from .mathematical_artifacts import source_work
 from .paths import module_path, relative_path
 from .publication import PEER_POLICY, publication_policy, validate_publication
 from .registry import ObjectRegistry, RegistryError, read_snapshot, reference_ids
@@ -117,10 +117,15 @@ async def normalize_submission_record(hub, task: dict, payload: dict,
     paths = _paths(result.get("repository_paths", []))
     refs = _input_refs(result.get("input_refs", []))
     limits = await submission_limits(hub, task, payload)
-    files = {item["path"]: item["sha256"] for item in read_snapshot(hub.blobs, snapshot_sha, **limits)}
-    if any(part.upper().casefold() in {".task-based", ".taskhub-contributions", PRIVATE_DIRECTORY}
-           for path in files for part in path.split("/")):
-        raise RegistryError("Source snapshots must exclude contribution control files and private notes")
+
+    def source_files() -> dict[str, str]:
+        files = {item["path"]: item["sha256"] for item in read_snapshot(hub.blobs, snapshot_sha, **limits)}
+        if any(part.upper().casefold() in {".task-based", ".taskhub-contributions", PRIVATE_DIRECTORY}
+               for path in files for part in path.split("/")):
+            raise RegistryError("Source snapshots must exclude contribution control files and private notes")
+        return files
+    # Off the event loop: a first read parses the manifest and looks at every file's blob.
+    files = await source_work(source_files)
     task_payload = LeanTaskPayload.model_validate(contract.payload)
     required_paths: list[str] = []
     record_refs: list[str] = []
@@ -165,7 +170,7 @@ async def normalize_submission_record(hub, task: dict, payload: dict,
     result["input_refs"] = sorted(set(refs) | set(contract.inputs) | set(record_refs))
     result["repository_paths"] = _paths(list(dict.fromkeys([*paths, *required_paths])))
     validate_publication(contract, kind, data, policy)
-    await asyncio.to_thread(plugin.validate_candidate_snapshot, hub, task, result, snapshot_sha, limits=limits)
+    await source_work(plugin.validate_candidate_snapshot, hub, task, result, snapshot_sha, limits=limits)
     # The core staging boundary validates selected paths against the worker
     # workspace base. A manifest cannot supply its own integration base.
     return result

@@ -10,14 +10,25 @@ from pathlib import Path
 import pytest
 
 from formal_geyser import bootstrap_cache as cache
-from formal_geyser.bootstrap_pins import LEAN_COMMIT, LEAN_TOOLCHAIN
+from formal_geyser.bootstrap_pins import (
+    BASELINES,
+    DEFAULT_BASELINE,
+    LEAN_TOOLCHAIN,
+    PackagePin,
+    closure_sha256,
+)
 
 
 class FakeCommands:
     """Synthetic external processes; production receipt/lock code remains active."""
 
-    def __init__(self, root: Path):
+    def __init__(self, root: Path, baseline=DEFAULT_BASELINE):
         self.root = root
+        self.baseline = baseline
+        # The files a pinned package's checkout holds, by package name.
+        self.packages: dict[str, dict[str, str]] = {}
+        self.package_builds = 0
+        self.package_build_ok = True
         self.prefix = root / "installed-toolchain"
         self._toolchain(self.prefix)
         self.calls: list[dict] = []
@@ -27,7 +38,7 @@ class FakeCommands:
         self.import_ok = True
         self.installed = True
         self.local_prefix: Path | None = None
-        self.lean_hash = LEAN_COMMIT
+        self.lean_hash = baseline.lean_commit
         self.gets = 0
         self.builds = 0
         self.fail_fetch_once = False
@@ -73,22 +84,36 @@ class FakeCommands:
                 self.local_prefix = Path(env["ELAN_HOME"]) / "toolchains/pinned"
                 self._toolchain(self.local_prefix)
                 return cache._Result(0)
-            assert argv[1:] == ["run", LEAN_TOOLCHAIN, "lean", "--print-prefix"]
+            assert argv[1:] == ["run", self.baseline.lean_toolchain, "lean", "--print-prefix"]
             prefix = self.local_prefix if env.get("ELAN_HOME", "").endswith("elan") else self.prefix if self.installed else None
             return cache._Result(0, str(prefix)) if prefix else cache._Result(1, stderr="not installed")
         if name == "lean":
             if argv[1:] == ["--githash"]:
                 return cache._Result(0, self.lean_hash)
-            assert argv[1:] == ["--stdin"] and stdin == b"import Mathlib\n"
+            assert argv[1:] == ["--stdin"] and stdin.startswith(b"import Mathlib\n")
+            also = [line.removeprefix("import ") for line in stdin.decode().splitlines()[1:]]
             roots = [Path(path) for path in env["LEAN_PATH"].split(os.pathsep)]
             mathlib = roots[0].parents[3]
             required = [roots[0], *(mathlib / ".lake/packages" / item["name"] / ".lake/build/lib/lean"
                 for item in self.manifest["packages"] if item["name"] not in self.unused_packages)]
             okay = self.import_ok and all(root in roots and root.is_dir() and any(root.rglob("*.olean"))
                                            for root in required)
+            okay = okay and all(any((root / (module.replace(".", "/") + ".olean")).is_file() for root in roots)
+                                for module in also)
             return cache._Result(0 if okay else 1, stderr="" if okay else "missing compiled module")
         if name == "lake":
             assert argv[1] == "--no-cache"
+            if cwd.parent.name == "package-builds":
+                assert argv[2] == "build" and all(item.startswith("+") and item.endswith(":olean") for item in argv[3:])
+                assert not (cwd / "source" / "lakefile.toml").exists() and "LAKE_HOME" not in env
+                self.package_builds += 1
+                if self.package_build_ok:
+                    for source in (cwd / "source").rglob("*.lean"):
+                        output = (cwd / ".lake/build/lib/lean" / source.relative_to(cwd / "source")).with_suffix(".olean")
+                        output.parent.mkdir(parents=True, exist_ok=True)
+                        output.write_bytes(b"synthetic package olean")
+                return cache._Result(0 if self.package_build_ok else 1,
+                                     stderr="" if self.package_build_ok else "package build failed")
             if argv[2:] == ["exe", "cache", "get"]:
                 self.gets += 1
                 downloads = Path(env["MATHLIB_CACHE_DIR"])
@@ -130,8 +155,12 @@ class FakeCommands:
             (root / ".git/fetched").write_text(args[-1])
         elif args[:3] == ["checkout", "--quiet", "--detach"]:
             (root / ".git/HEAD").write_text(args[3] + "\n")
+            if root.parent.name == "packages" and root.parent.parent.name != ".lake":
+                for relative, text in self.packages[root.name].items():
+                    (root / relative).parent.mkdir(parents=True, exist_ok=True)
+                    (root / relative).write_text(text)
             if root.name == "mathlib":
-                (root / "lean-toolchain").write_text(LEAN_TOOLCHAIN + "\n")
+                (root / "lean-toolchain").write_text(self.baseline.lean_toolchain + "\n")
                 (root / "lake-manifest.json").write_text(json.dumps(self.manifest))
                 (root / "Mathlib.lean").write_text("import Init\n")
                 (root / "Mathlib.md").write_text("Synthetic upstream-source fixture.\n")
@@ -352,3 +381,215 @@ def test_disk_reserve_preserves_room_for_recovery(tmp_path, monkeypatch):
         cache._check_disk_space(tmp_path)
     monkeypatch.setattr(cache.shutil, "disk_usage", lambda _: SimpleNamespace(free=cache._DISK_RESERVE))
     cache._check_disk_space(tmp_path)
+
+
+async def test_another_supported_baseline_has_its_own_cache_and_pins(tmp_path, monkeypatch):
+    other = BASELINES[1]
+    assert other != DEFAULT_BASELINE
+    fake = FakeCommands(tmp_path, other)
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    receipt = await cache.prepare_cache(root, baseline=other)
+    assert receipt["pins"] == other.pins() and cache.validate_cache(receipt) == receipt
+    assert Path(receipt["cache_directory"]).name == cache._directory(other) != cache._DIRECTORY
+    assert receipt["verification"]["lean_commit"] == other.lean_commit
+    assert all(call["env"]["ELAN_TOOLCHAIN"] == other.lean_toolchain for call in fake.calls)
+    assert "packages" not in receipt
+    # A receipt of pins that are no supported baseline is refused, whatever else it says.
+    with pytest.raises(cache.CacheError, match="pins"):
+        cache.validate_cache({**receipt, "pins": {**other.pins(), "lean_commit": "0" * 40}})
+
+
+EXTRA = {
+    "lakefile.toml": 'name = "extra"\n\n[leanOptions]\nautoImplicit = false\nmaxSynthPendingDepth = 3\n'
+                     'pp.unicode.fun = true\n\n[[require]]\nname = "mathlib"\nrev = "main"\n',
+    "Extra/A.lean": "import Mathlib.Init\nimport Extra.B\ntheorem a : True := trivial\n",
+    "Extra/B.lean": "import Mathlib.Init\ntheorem b : True := trivial\n",
+    "Extra/Unused.lean": "import Extra.A\n",
+}
+EXTRA_OPTIONS = (("autoImplicit", False), ("maxSynthPendingDepth", 3), ("pp.unicode.fun", True))
+
+
+def extra_pin(**changes) -> PackagePin:
+    return PackagePin(**{"name": "Extra", "repository": "https://github.com/example/extra", "commit": "e" * 40,
+                         "roots": ("Extra.A",), **changes})
+
+
+async def test_a_pinned_package_is_read_compiled_once_and_registered_as_a_library(tmp_path, monkeypatch):
+    fake = FakeCommands(tmp_path)
+    fake.packages["Extra"] = EXTRA
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    # Reading completes the pin and compiles nothing.
+    (resolved,) = await cache.resolve_packages(root, packages=[extra_pin()])
+    closure = {name: EXTRA[name].encode() for name in ("Extra/A.lean", "Extra/B.lean")}
+    assert resolved.lean_options == EXTRA_OPTIONS and resolved.source_sha256 == closure_sha256(closure, EXTRA_OPTIONS)
+    assert fake.package_builds == 0 and fake.gets == 0
+    receipt = await cache.prepare_cache(root, packages=[resolved])
+    assert cache.validate_cache(receipt) == receipt and fake.package_builds == 1
+    (entry,) = receipt["packages"]
+    directory = root / cache._DIRECTORY
+    assert entry["modules"] == 2 and entry["source_sha256"] == resolved.source_sha256
+    assert entry["checkout"] == entry["source_root"] == str(directory / "packages/Extra")
+    assert receipt["library_roots"][-1] == entry["library_root"] == str(
+        directory / "package-builds/Extra/.lake/build/lib/lean")
+    assert receipt["source_roots"][-1] == entry["source_root"]
+    assert receipt["verification"]["package_roots"] == ["Extra.A"]
+    # The workspace is this instance's: the closure only, the package's options, no configuration of its own.
+    workspace = directory / "package-builds/Extra"
+    assert sorted(path.name for path in (workspace / "source/Extra").iterdir()) == ["A.lean", "B.lean"]
+    config = (workspace / "lakefile.toml").read_text()
+    assert "maxSynthPendingDepth = 3" in config and "pp.unicode.fun = true" in config and "mathlib" not in config.lower()
+    stubs = [(workspace / ".prebuilt" / str(index) / "lakefile.toml").read_text()
+             for index in range(len(receipt["library_roots"]) - 1)]
+    assert all(Path(item).as_posix() in stub for item, stub in zip(receipt["library_roots"][:-1], stubs, strict=True))
+    assert all(f'path = ".prebuilt/{index}"' in config for index in range(len(stubs)))
+    build = next(call for call in fake.calls if call["cwd"] == workspace)
+    assert build["argv"][2:] == ["build", "+Extra.A:olean"]
+    # A ready cache is reused after one import of Mathlib and the package's roots; nothing is rebuilt.
+    assert await cache.prepare_cache(root, packages=[extra_pin()]) == receipt
+    assert fake.package_builds == 1 and fake.calls[-1]["stdin"] == b"import Mathlib\nimport Extra.A\n"
+    # Its packages cannot change afterwards.
+    with pytest.raises(cache.CacheError, match="other package pins"):
+        await cache.prepare_cache(root)
+    with pytest.raises(cache.CacheError, match="other package pins"):
+        await cache.prepare_cache(root, packages=[extra_pin(commit="f" * 40)])
+
+
+@pytest.mark.parametrize("failure", ["hash", "collision", "missing_root", "no_options", "build"])
+async def test_a_package_that_differs_from_its_pin_or_collides_is_refused(tmp_path, monkeypatch, failure):
+    fake = FakeCommands(tmp_path)
+    fake.packages["Extra"] = dict(EXTRA)
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    pin, match = extra_pin(), ""
+    if failure == "hash":
+        pin, match = extra_pin(source_sha256="0" * 64), "hashes to"
+    elif failure == "collision":
+        fake.packages["Extra"]["Mathlib.lean"] = "import Mathlib.Init\n"
+        pin, match = extra_pin(roots=("Extra.A", "Mathlib")), "both provide the module Mathlib"
+    elif failure == "missing_root":
+        pin, match = extra_pin(roots=("Extra.Absent",)), "has no module Extra.Absent"
+    elif failure == "no_options":
+        del fake.packages["Extra"]["lakefile.toml"]
+        match = "name them in the lock"
+    else:
+        fake.package_build_ok = False
+        match = "command failed"
+    with pytest.raises(cache.CacheError, match=match):
+        await cache.prepare_cache(root, packages=[pin])
+    assert not (root / cache._DIRECTORY / "ready.json").exists()
+    if failure == "no_options":
+        # Options named in the lock replace the package's own, which are then not read.
+        receipt = await cache.prepare_cache(root, packages=[extra_pin(lean_options=())])
+        assert receipt["packages"][0]["lean_options"] == {}
+
+
+KEPT = {"Extra/A.lean": EXTRA["Extra/A.lean"].encode(), "Extra/B.lean": EXTRA["Extra/B.lean"].encode(),
+        "LICENSE": b"Synthetic license text.\n"}
+
+
+def vendored_pin(**changes) -> PackagePin:
+    closure = {name: body for name, body in KEPT.items() if name.endswith(".lean")}
+    return extra_pin(**{"lean_options": EXTRA_OPTIONS, "source_sha256": closure_sha256(closure, EXTRA_OPTIONS),
+                        "vendored": True, **changes})
+
+
+async def test_a_vendored_package_is_compiled_from_the_files_the_instance_keeps(tmp_path, monkeypatch):
+    fake = FakeCommands(tmp_path)
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    reads = []
+
+    def kept(pin):
+        reads.append(pin.name)
+        return dict(KEPT)
+    pin = vendored_pin()
+    # Reading holds the files to the pin and writes none of them.
+    assert await cache.resolve_packages(root, packages=[pin], kept=kept) == (pin,)
+    directory = root / cache._DIRECTORY
+    written = directory / "packages/Extra"
+    assert not written.exists() and fake.package_builds == 0
+    receipt = await cache.prepare_cache(root, packages=[pin], kept=kept)
+    assert cache.validate_cache(receipt) == receipt and fake.package_builds == 1
+    (entry,) = receipt["packages"]
+    assert entry["vendored"] is True and entry["modules"] == 2 and entry["source_sha256"] == pin.source_sha256
+    assert entry["checkout"] == entry["source_root"] == receipt["source_roots"][-1] == str(written)
+    assert sorted(path.relative_to(written).as_posix() for path in written.rglob("*") if path.is_file()) == [
+        cache._OWNER, "Extra/A.lean", "Extra/B.lean", "LICENSE"]
+    workspace = directory / "package-builds/Extra"
+    assert sorted(path.name for path in (workspace / "source/Extra").iterdir()) == ["A.lean", "B.lean"]
+    assert not (workspace / "source/LICENSE").exists()
+    # Nothing was fetched for it: no command ran in or on its directory.
+    assert not any(str(written) in " ".join(map(str, call["argv"])) or call["cwd"] == written for call in fake.calls)
+    # A ready cache reads nothing of the package again and rebuilds nothing.
+    count = len(reads)
+    assert await cache.prepare_cache(root, packages=[pin], kept=kept) == receipt
+    assert len(reads) == count and fake.package_builds == 1
+    # The same package fetched is another package to this cache.
+    fake.packages["Extra"] = EXTRA
+    with pytest.raises(cache.CacheError, match="other package pins"):
+        await cache.prepare_cache(root, packages=[extra_pin()])
+    # Readiness holds the directory to the marker written with it, as it holds a checkout to its
+    # Git identity; what was compiled from it is bound by the environment's library manifests.
+    (written / cache._OWNER).write_text(json.dumps({"schema_version": 1}))
+    with pytest.raises(cache.CacheError, match="changed owner"):
+        cache.validate_cache(receipt)
+
+
+@pytest.mark.parametrize("failure", ["hash", "outside", "missing_root", "nested", "none", "foreign"])
+async def test_a_vendored_package_that_differs_from_its_pin_is_refused(tmp_path, monkeypatch, failure):
+    fake = FakeCommands(tmp_path)
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    files, pin = dict(KEPT), vendored_pin()
+
+    def kept(_pin):
+        return files
+    if failure == "hash":
+        files["Extra/B.lean"] += b"\n"
+        match = "hash to"
+    elif failure == "outside":
+        files["Extra/Unused.lean"] = EXTRA["Extra/Unused.lean"].encode()
+        match = "outside the import closure"
+    elif failure == "missing_root":
+        del files["Extra/A.lean"]
+        match = "has no module Extra.A"
+    elif failure == "nested":
+        files["docs/NOTICE"] = b""
+        match = "neither a module nor a file at its top"
+    elif failure == "none":
+        match = "is vendored"
+    else:
+        # A directory that is not this package's own is never replaced.
+        await cache.resolve_packages(root, packages=[pin], kept=kept)
+        stray = root / cache._DIRECTORY / "packages/Extra/stray.txt"
+        stray.parent.mkdir(parents=True)
+        stray.write_text("someone else's")
+        match = "Refusing a dependency directory"
+    with pytest.raises(cache.CacheError, match=match):
+        await cache.prepare_cache(root, packages=[pin], kept=None if failure == "none" else kept)
+    assert not (root / cache._DIRECTORY / "ready.json").exists()
+    if failure == "foreign":
+        assert stray.read_text() == "someone else's"
+
+
+async def test_a_vendored_package_replaces_what_this_cache_made_for_it_and_what_a_stopped_run_left(
+        tmp_path, monkeypatch):
+    fake = FakeCommands(tmp_path)
+    fake.packages["Extra"] = EXTRA
+    fake.install(monkeypatch)
+    root = tmp_path / "project/.dependencies"
+    # The operator tried the package fetched first: its checkout stands where the files will be.
+    await cache.resolve_packages(root, packages=[extra_pin()])
+    packages = root / cache._DIRECTORY / "packages"
+    assert (packages / "Extra/.git").is_dir()
+    # A run stopped while replacing and writing left its two working directories behind.
+    for name in ("Extra.writing", "Extra.replaced"):
+        (packages / name / "Extra").mkdir(parents=True)
+        (packages / name / "Extra/A.lean").write_text("half written")
+    receipt = await cache.prepare_cache(root, packages=[vendored_pin()], kept=lambda _pin: dict(KEPT))
+    assert cache.validate_cache(receipt) == receipt
+    assert [path.name for path in packages.iterdir()] == ["Extra"]
+    assert not (packages / "Extra/.git").exists()
+    assert (packages / "Extra/Extra/A.lean").read_bytes() == KEPT["Extra/A.lean"]

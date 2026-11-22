@@ -80,7 +80,9 @@ dependents of material changes.
 When you publish a task, write its conditions as the results it must deliver: what
 to verify, correct, prove or publish. State a process step only when the result
 depends on it, and do not copy standing guide rules into a contract; reviewers
-check every stated condition. A revision invalidates every unpublished candidate
+check every stated condition. Name tasks, not workers, as the recipients of notices
+and the holders of duties: a worker's number belongs to one instance and to the
+present, a task's does not. A revision invalidates every unpublished candidate
 bound to the old revision, including accepted ones awaiting integration, which
 must be resubmitted with `replaces`; when you can, revise before staging or once
 nothing is pending.
@@ -123,7 +125,8 @@ predicate waits for one of three things:
   candidate's machine validation; `{"publications": ["<candidate id>"]}` for the
   outcome of a candidate of your task (yours or a co-executor's) still under review
   or awaiting integration: published by the Integrator, or rejected, deferred,
-  withdrawn or superseded, and you are told which; `{"completion_declaration_id":
+  withdrawn or superseded, and you are told which (a deferral whose notice says the
+  candidate returns to the queue by itself does not end the wait); `{"completion_declaration_id":
   "<id>"}` for its feedback if you declared it, else its decision.
 - An answer: `{"answers": ["<question id>"]}` for a question you asked with
   `talk_send`, `{"external_response_id": "<request id>"}` for the operator's answer
@@ -185,7 +188,10 @@ or publication checks. You may contact any project worker or reviewer. Each pair
 of workers shares one conversation; name any task or artifact in the text.
 `talk_send` sends a notice (the default kind), a `question`, or an `answer` that
 names the question it answers; only the worker asked answers, and the answer goes
-to the asker. A notice does not wake a worker that paused: it reads it when it next
+to the asker. Answer a question in the turn that brings it: its asker may be waiting
+on the answer and do nothing else meanwhile. If you cannot answer, say so in an
+`answer`. A question read without an answer is delivered to you again, twice at
+most; then its asker is told that no answer came and goes on without it. A notice does not wake a worker that paused: it reads it when it next
 works. Questions, answers and the operator's messages wake their recipient. Record
 an agreed division of work with `publish`, the collaborator invitation, or the
 coauthors of a submission, not in messages alone.
@@ -247,6 +253,16 @@ do not wake a sleeper merely to ask for an opinion. Resolve objections, then fin
 with reasons; no further assent is needed. Pending feedback requires checkpointed
 waiting on its exact `completion_declaration_id`, not model polling.
 
+Where the published Library already holds a result and this instance has no
+artifact for it (the Library held it before your task began, or another task
+published it), give `library` in place of `artifact_ids` for that condition:
+`[{"path": "<Lean file under the Library root>", "declaration": "<full name>"}]`.
+TaskHub checks that this file of the current Library declares it. Your explanation
+says why it is what the condition asks for; for a proof, that the theorem's type is
+the target statement, which you checked with `lean_check` (an `example : <target> :=
+<the theorem>`). Do not resubmit or wrap published mathematics to obtain an
+artifact ID.
+
 Every still-required contribution needs independent acceptance and publication.
 Only ordinary-task authority may withdraw an unnecessary unpublished candidate:
 give a reason, retain history, notify dependents, and recheck the original
@@ -255,6 +271,46 @@ removes published content.
 
 Task 0 completion stops autonomous work. Preserve unfinished work and safely stop;
 routine messages cannot restart it without explicit user action.
+
+## Without the operator
+
+A `request` of kind `question` is for what the user must decide: the mathematics to
+aim at, a route, a change of a target or of scope, outside material. Read the
+operator's standing rulings first, at `paths.operator_rulings` when your `paths` has
+it: a question it answers is answered, and its rulings hold for every task. These
+cases need no request:
+
+- **The Library already proves your task's target.** Check it with `lean_check`, then
+  complete the task with Library evidence (Contributions and completion).
+- **Another task's target is already published.** Tell its executors with `talk_send`
+  (a question wakes one that paused); they complete it. A task nobody executes is
+  completed by the worker who takes it.
+- **A prerequisite task has no executor.** Tasks that other tasks wait on are given
+  workers before tasks nobody waits on: by a worker's subscription, or by a contract's
+  requirement. While you have other work in your task, do it; when the prerequisite is
+  all you lack, pause with a subscription to it. The operator assigns no executor by
+  hand.
+- **The Integrator deferred your accepted candidate.** Read its reason. If it says the
+  candidate returns to the queue by itself, wait on its publication. Otherwise it says
+  what must change: correct and resubmit with `replaces`, or answer the Integrator's
+  question with `talk_send`.
+- **A validation runs long.** One that rebuilds many modules runs for hours. Do not
+  resubmit an unchanged candidate, and wait on `validations`.
+- **A fault of the Lean service or of TaskHub.** Report it once, with the job or call
+  it stopped; if `correspondence/requests` already holds the report, wait for its
+  repair instead of sending another.
+- **A clause of the contract that only arranges the work** cannot be followed as
+  written, or the result does not depend on it: follow its evident intent and say so
+  in the candidate's introduction. A worker the text names by number may not exist in
+  this instance: the present executors of the task it names stand in its place
+  (`inspect` lists them), and a notice to a task without executors is dropped. A
+  prerequisite listed for a route is owed only by a proof that uses it; the Markdown
+  says what the proof does not establish.
+- **A review asked for something the contract's results do not require** (the task's
+  target in a focused prerequisite, a listed prerequisite the proof does not use): ask
+  the reviewer about it with `talk_send`, then restage with `replaces` and the point
+  stated first in the introduction. Ask the operator only when a second review
+  disagrees.
 
 ## Runtime recovery
 

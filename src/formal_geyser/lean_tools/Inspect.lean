@@ -60,8 +60,8 @@ private partial def sharedLines (e : Expr) : StateM (Std.HashMap Expr Nat × Arr
     (lines.size, (seen.insert e lines.size, lines.push s!"{lines.size} {fields}"))
 
 /-- Written out in full with more nodes than this, an exact expression is written with its
-sharing (`sharedLines`) rather than by `Expr.repr`: in the Linux pilot statements written out
-ran to 7 GB, and checks that wrote one took more memory than the machine had. -/
+sharing (`sharedLines`) rather than by `Expr.repr`, which writes every shared subterm out again
+and can grow far beyond the expression's size in memory. -/
 private def reprNodes : Nat := 1000000
 
 /-- An exact expression and how it is written: `repr`, as `Expr.repr` writes it, or `shared`,

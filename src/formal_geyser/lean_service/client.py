@@ -26,6 +26,9 @@ from ..registry import ApprovalRequired, EnvironmentUnavailable, RegistryError
 
 START_SECONDS = 90.0
 POLL_SECONDS = 25.0
+# A development check whose poll times out asks again for this long since its last answer (the
+# service's CLIENT_SECONDS, after which it abandons an unpolled check), and only then gives up.
+UNANSWERED_SECONDS = 300.0
 WAIT: ContextVar[float | None] = ContextVar("lean_service_wait", default=None)
 # Official checks a review or a publication waits for run before other official checks.
 BLOCKING: ContextVar[bool] = ContextVar("lean_service_blocking", default=True)
@@ -49,10 +52,9 @@ class LeanJobPending(ValidationContinues):
 
 
 class LeanServiceSlow(ValidationContinues):
-    """The Lean service did not answer an official check in time. A check it received goes on
-    there, and asking for the same check again attaches to it or to its result (one job per
-    content); one it never received is submitted then. In the Linux pilot such timeouts left
-    ten candidates as `uncertain`, waiting for an operator although their checks had finished."""
+    """The Lean service did not answer an official check in time. A check it received goes on there,
+    and asking for the same check again attaches to it or to its result (one job per content); one
+    it never received is submitted then."""
 
     def __init__(self, spec: dict, job: dict | None = None):
         super().__init__("The Lean service did not answer in time; asking again attaches to this check",
@@ -68,6 +70,10 @@ def _timed_out(error: BaseException) -> bool:
 
 class ServiceUnavailable(EnvironmentUnavailable):
     pass
+
+
+class ControlRefused(ValueError):
+    """The service will not do what the operator asked: its own words say why."""
 
 
 @contextmanager
@@ -122,6 +128,21 @@ def start_supervisor(root: Path) -> None:
                      start_new_session=True)
 
 
+_TLS: Any = None
+
+
+def _http(root: Path, timeout: float):
+    """An HTTP client for one request to the project's service. httpx makes a TLS context for every
+    client and reads the CA bundle for it, though the service is plain HTTP on loopback. One context
+    serves every client."""
+    import httpx
+
+    global _TLS
+    if _TLS is None:
+        _TLS = httpx.create_ssl_context(trust_env=False)
+    return httpx.AsyncClient(timeout=timeout, trust_env=False, verify=_TLS, headers=bearer(root, "lean-service"))
+
+
 class HttpClient:
     """The Lean service of one project, over loopback HTTP."""
 
@@ -151,8 +172,7 @@ class HttpClient:
                 await self.ensure_running()
                 continue
             try:
-                async with httpx.AsyncClient(timeout=timeout, trust_env=False,
-                                             headers=bearer(self.root, "lean-service")) as client:
+                async with _http(self.root, timeout) as client:
                     response = await client.request(method, address + path, json=body)
             except (httpx.ConnectError, httpx.RemoteProtocolError, httpx.ReadError, httpx.ConnectTimeout):
                 if attempt == 2 or not start:
@@ -173,8 +193,7 @@ class HttpClient:
         if address is None:
             return False
         try:
-            async with httpx.AsyncClient(timeout=3.0, trust_env=False,
-                                         headers=bearer(self.root, "lean-service")) as client:
+            async with _http(self.root, 3.0) as client:
                 response = await client.get(address + "/v1/health")
             return response.status_code == 200 and response.json().get("ok") is True
         except (httpx.HTTPError, ValueError):
@@ -217,6 +236,29 @@ class HttpClient:
     async def shutdown(self) -> dict:
         return await self._request("POST", "/v1/shutdown", {}, start=False)
 
+    async def control(self, path: str, body: dict | None = None) -> dict:
+        """One of the operator's controls of the running service (its settings, one job). It
+        never starts the service; what the service refuses is raised in its own words."""
+        import httpx
+
+        address = self._address()
+        if address is None:
+            raise ServiceUnavailable("The Lean service is not running")
+        try:
+            async with _http(self.root, 150.0) as client:
+                response = await client.post(address + path, json=body or {})
+        except httpx.HTTPError as error:
+            raise ServiceUnavailable("The Lean service does not answer") from error
+        if response.status_code == 404:
+            raise KeyError(path)
+        if response.status_code >= 400:
+            try:
+                message = str(response.json().get("error"))
+            except (ValueError, AttributeError):
+                message = response.text[:500]
+            raise ControlRefused(message)
+        return response.json()
+
 
 _FACTORY: Callable[[Path], Any] | None = None
 _CLIENTS: dict[Path, HttpClient] = {}
@@ -257,9 +299,28 @@ def raise_for(result: dict) -> dict:
     return result
 
 
+_UNWAITED: set[asyncio.Future] = set()
+
+
+def _cancel_unwaited(client, job_id: str) -> None:
+    """Cancel a development check whose caller no longer waits for it, without holding the caller:
+    the service is slow when this is needed. Left alone, the check would keep its place and its
+    memory until the service abandons it."""
+    def ended(done: asyncio.Future) -> None:
+        _UNWAITED.discard(done)
+        if not done.cancelled():
+            done.exception()  # A cancellation that failed is nobody's error: the service abandons the check.
+
+    cancel = asyncio.ensure_future(client.cancel(job_id))
+    _UNWAITED.add(cancel)
+    cancel.add_done_callback(ended)
+
+
 async def run(client, spec: dict, *, wait: float | None = None) -> dict:
     """Submit and wait; the result, with the check's own error raised as it was raised there.
-    An official check whose request times out continues in the service (LeanServiceSlow)."""
+    An official check whose request times out continues in the service (LeanServiceSlow). A
+    development check whose poll times out asks again, keeping its place, until the service has
+    not answered for UNANSWERED_SECONDS; then it is cancelled there and the timeout raised."""
     official = spec["lane"] == "official"
     try:
         job = await client.submit(spec)
@@ -268,6 +329,7 @@ async def run(client, spec: dict, *, wait: float | None = None) -> dict:
             raise LeanServiceSlow(spec) from error
         raise
     deadline = None if wait is None else time.monotonic() + wait
+    answered = time.monotonic()
     resubmitted = 0
     try:
         while job["state"] != "done":
@@ -276,6 +338,7 @@ async def run(client, spec: dict, *, wait: float | None = None) -> dict:
                 raise LeanJobPending(job)
             try:
                 job = await client.wait(job["id"], POLL_SECONDS if remaining is None else min(POLL_SECONDS, remaining))
+                answered = time.monotonic()
             except KeyError:
                 # The service lost the job (its records were reset): ask again. An official check
                 # of the same content is one job; never mistake this for a finding.
@@ -286,6 +349,10 @@ async def run(client, spec: dict, *, wait: float | None = None) -> dict:
             except Exception as error:
                 if official and _timed_out(error):
                     raise LeanServiceSlow(spec, job) from error
+                if spec["lane"] == "interactive" and _timed_out(error):
+                    if time.monotonic() - answered < UNANSWERED_SECONDS:
+                        continue  # One slow answer: the check keeps its place, and is asked about again.
+                    _cancel_unwaited(client, job["id"])
                 raise
     except asyncio.CancelledError:
         if spec["lane"] == "interactive":

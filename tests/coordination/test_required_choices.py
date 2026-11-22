@@ -11,8 +11,6 @@ from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.hub import Hub
 from formal_geyser.coordination.models import (
     Actor,
-    ClaudeConfig,
-    CodexConfig,
     Command,
     DecisionConfig,
     Limits,
@@ -126,27 +124,3 @@ async def test_the_answer_deadline_and_the_dispatcher_effort_are_chosen_explicit
     with pytest.raises(HubError) as error:  # No effort is taken for granted.
         await command(hub, "runtime.set_decision_model", {"model": "gpt-6.1-sol"})
     assert error.value.code == "INVALID_INPUT"
-
-
-async def test_the_shared_reviewer_choice_becomes_the_integrators_as_well(tmp_path):
-    initialize(tmp_path, ProjectConfig(codex=CodexConfig(model="gpt-6.1-sol", effort="high"),
-                                       claude=ClaudeConfig(effort="high")))
-    hub = Hub(tmp_path)
-    try:
-        # A project from before 2026-11-07 kept one choice for reviewers and the Integrator.
-        def legacy(c):
-            c.execute("DELETE FROM role_models")
-            c.execute("INSERT INTO role_model_preferences VALUES('review','codex','gpt-6-astra','max',1)")
-            c.execute("INSERT INTO role_model_preferences VALUES('worker','claude','claude-opus-5-5',NULL,1)")
-        await hub.db.call(legacy, write=True)
-    finally:
-        await hub.close()
-    hub = Hub(tmp_path)
-    try:
-        rows = await hub.db.call(lambda c: sorted(tuple(row) for row in c.execute(
-            "SELECT role,backend,model,effort FROM role_models")))
-        assert rows == [("integrator", "codex", "gpt-6-astra", "max"), ("review", "codex", "gpt-6-astra", "max"),
-                        ("worker", "claude", "claude-opus-5-5", None)]
-        assert await hub.db.call(lambda c: c.execute("SELECT count(*) FROM role_model_preferences").fetchone()[0]) == 0
-    finally:
-        await hub.close()

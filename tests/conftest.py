@@ -268,8 +268,6 @@ def local_operator_client(request, monkeypatch):
 
 
 # models.py gives no role a model or effort: a real project chooses each when it is initialized.
-# The tests' projects take the efforts and the Dispatcher model the code chose for every project
-# before 2026-11-07, so their native turns are unchanged.
 def _chosen_defaults():
     from formal_geyser.coordination.models import (
         ClaudeConfig,

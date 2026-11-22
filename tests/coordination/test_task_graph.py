@@ -1,7 +1,6 @@
 """The Task center's relations: where tasks came from, what they need, and the list's filters."""
 from __future__ import annotations
 
-import json
 from types import SimpleNamespace
 from uuid import uuid4
 
@@ -12,7 +11,6 @@ from formal_geyser.coordination.api import create_app
 from formal_geyser.coordination.models import Actor, Command, Role
 from formal_geyser.coordination.task_graph import (
     Link,
-    backfill_task_origins,
     deadlocks,
     waiting_on_operator,
 )
@@ -101,47 +99,6 @@ async def test_a_task_hangs_under_the_task_whose_attempt_published_it(browser):
 
 
 @pytest.mark.asyncio
-async def test_origins_recorded_before_publication_kept_them_come_from_the_publish_calls(browser):
-    hub = browser.hub
-    root = await publish(hub, "Task 0 of the project")
-    run = await command(hub, "run.start")
-    author = await claim(hub, root, run)
-    child = await command(hub, "task.publish", contract("Published from Task 0"), worker(author))
-    browser.clock[0] += 10
-    later = await publish(hub, "Published by the operator")
-
-    def forget_then_backfill(c):
-        c.execute("DELETE FROM task_origins")
-        c.execute("DELETE FROM ledger_backfills")
-        # The call that published the child, and a later call that deduplicated to a task the
-        # operator had already published: only the first names an origin.
-        for call_id, task, after in (("publish", child, 0), ("deduplicated", later, 5)):
-            created = c.execute("SELECT created_at FROM tasks WHERE id=?", (task["id"],)).fetchone()[0]
-            c.execute("INSERT INTO native_call_receipts(worker_id,thread_id,call_id,attempt_id,fencing_token,"
-                      "request_hash,command_json,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                      (author["worker_id"], "thread", call_id, author["id"], author["fencing_token"], "hash",
-                       json.dumps({"name": "task.publish"}), json.dumps({"id": task["id"]}), created + after))
-        added = backfill_task_origins(c, 1)
-        origins = dict(c.execute("SELECT task_id,source_task_id FROM task_origins").fetchall())
-        return added, origins, backfill_task_origins(c, 2)
-
-    added, origins, again = await hub.db.call(forget_then_backfill, write=True)
-    assert added == 3 and again == 0
-    assert origins == {root["id"]: None, child["id"]: root["id"], later["id"]: None}
-
-    def malformed_receipt_is_skipped(c):
-        c.execute("DELETE FROM task_origins")
-        c.execute("DELETE FROM ledger_backfills")
-        c.execute("INSERT INTO native_call_receipts(worker_id,thread_id,call_id,attempt_id,fencing_token,"
-                  "request_hash,command_json,response_json,created_at) VALUES(?,?,?,?,?,?,?,?,?)",
-                  (author["worker_id"], "thread", "malformed", author["id"], author["fencing_token"], "hash",
-                   "{not json", "{not json", 0))
-        return backfill_task_origins(c, 3), dict(c.execute("SELECT task_id,source_task_id FROM task_origins").fetchall())
-
-    added, origins = await hub.db.call(malformed_receipt_is_skipped, write=True)
-    assert added == 3 and origins[child["id"]] == root["id"]
-
-
 @pytest.mark.asyncio
 async def test_the_dependency_view_shows_unmet_requirements_and_subscriptions(browser):
     hub = browser.hub

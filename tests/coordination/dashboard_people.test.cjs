@@ -6,7 +6,8 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
-const {arrangeMembers, agentDraft, agentSettingCommands, profileRows, profileBadge, profileHistoryRows, durationLabel,
+const {arrangeMembers, agentDraft, agentSettingCommands, rotationDraft, rotationSettingCommands, rotationSources,
+  profileRows, profileBadge, profileHistoryRows, durationLabel, keyRows,
   pollsToSkip, projectStatus} = require('../../src/formal_geyser/coordination/dashboard.js');
 
 const directory = path.resolve(__dirname, '../../src/formal_geyser/coordination');
@@ -67,7 +68,9 @@ const backendStatus = () => ({new_worker_backend: 'codex', new_worker_source: 'p
   waker_model: {model: 'gpt-6.1-sol', effort: 'low', source: 'config'},
   answer_deadline: {minutes: 60, source: 'config'}, missing_choices: [],
   sessions: {codex: {live: 3, limit: 60, source: 'config'}, claude: {live: 0, limit: 12, source: 'config'}},
-  rotation: {mode: 'aggressive', idle_by_backend: {codex: {minutes: 40, source: 'config'}, claude: {minutes: 40, source: 'config'}}}});
+  rotation: {mode: 'aggressive', source: 'operator', new_workers: {choice: null, mode: 'aggressive', source: 'project'},
+    idle_by_backend: {codex: {minutes: 40, source: 'config'}, claude: {minutes: 40, source: 'config'}},
+    context_by_backend: {codex: {tokens: 100000, source: 'default'}, claude: {tokens: 130000, source: 'default'}}}});
 const catalog = () => ({models: [
   {id: 'gpt-6-astra', name: 'GPT-6 Astra', efforts: [{id: 'high'}, {id: 'xhigh'}, {id: 'max'}], default_effort: 'xhigh'},
   {id: 'gpt-6.1-sol', name: 'GPT-6.1 Sol', efforts: [{id: 'low'}, {id: 'high'}], default_effort: 'high'}],
@@ -95,6 +98,9 @@ function harness(workers, {setup = false} = {}) {
       if (options.method === 'POST' && url === '/v1/setup/start') {
         state.starts.push(JSON.parse(options.body));
         result = {task_id: 't0', run_id: 'run', replayed: false, armed: true, driving: true};
+      } else if (options.method === 'POST' && url.startsWith('/v1/runtime/claude-keys/')) {
+        (state.keyPosts ||= []).push([url, JSON.parse(options.body)]);
+        result = state.keys;
       } else if (options.method === 'POST') {
         assert.equal(url, '/v1/commands');
         const body = JSON.parse(options.body);
@@ -104,6 +110,7 @@ function harness(workers, {setup = false} = {}) {
       else if (url === '/v1/runtime/backend') result = state.backend;
       else if (url === '/v1/runtime/claude-profiles') result = state.claude;
       else if (url === '/v1/runtime/codex-profiles') result = state.codex;
+      else if (url === '/v1/runtime/claude-keys') result = state.keys;
       else if (url === '/v1/retired-workers') { state.retiredReads = (state.retiredReads || 0) + 1; result = state.retired; }
       else if (state.details?.[url]) result = state.details[url];
       else if (url === '/v1/setup/models') result = catalog();
@@ -147,8 +154,8 @@ test('saving sends only what changed and refuses an invalid session limit', () =
   draft.dispatcher = {model: 'gpt-6-astra', effort: 'high'};
   draft.waker = {model: 'gpt-6-astra', effort: 'high'};
   draft.deadline = ' 45 ';
+  draft.usageRecording = 'off';
   draft.sessions = {codex: '40', claude: '12'};
-  draft.idle = {codex: '0', claude: '40'};
   assert.deepEqual(agentSettingCommands(status, draft), [
     ['runtime.select_backend', {backend: 'claude'}],
     ['runtime.set_role_model', {role: 'worker', backend: 'claude', model: 'claude-sonnet-5-5', effort: 'high', apply_to_existing: false}],
@@ -157,10 +164,18 @@ test('saving sends only what changed and refuses an invalid session limit', () =
     ['runtime.set_decision_model', {model: 'gpt-6-astra', effort: 'high'}],
     ['runtime.set_waker_model', {model: 'gpt-6-astra', effort: 'high'}],
     ['runtime.set_answer_deadline', {minutes: 45}],
-    ['runtime.set_concurrency', {backend: 'codex', sessions: 40}],
-    ['runtime.set_rotation_idle', {backend: 'codex', minutes: 0}]]);
+    ['runtime.set_usage_recording', {mode: 'off'}],
+    ['runtime.set_concurrency', {backend: 'codex', sessions: 40}]]);
+  // Rotation settings are the Rotation tab's: this panel neither holds nor sends them.
+  assert.deepEqual(Object.keys(agentDraft(status)).filter(key => /idle|rotation|context/i.test(key)), []);
+  assert.deepEqual(agentSettingCommands(status, {...agentDraft(status), ...rotationDraft(status),
+    idle: {codex: '0', claude: '5'}, context: {codex: '50000', claude: ''}, newWorkerRotation: 'conservative'}), []);
   // The Waker needs both choices, and the deadline whole minutes.
   assert.throws(() => agentSettingCommands(status, {...agentDraft(status), waker: {model: 'gpt-6-astra', effort: ''}}), /Waker/);
+  // Usage is recorded as it comes unless the status says otherwise; an unknown mode is not sent.
+  assert.equal(agentDraft(status).usageRecording, 'live');
+  assert.equal(agentDraft({...status, usage_recording: {mode: 'turn', source: 'operator'}}).usageRecording, 'turn');
+  assert.throws(() => agentSettingCommands(status, {...agentDraft(status), usageRecording: 'sometimes'}), /usage/);
   for (const deadline of ['', '0', '1.5', '43201']) {
     assert.throws(() => agentSettingCommands(status, {...agentDraft(status), deadline}), /answer deadline/);
   }
@@ -174,9 +189,6 @@ test('saving sends only what changed and refuses an invalid session limit', () =
     ['runtime.set_concurrency', {backend: 'claude', sessions: -1}]]);
   for (const value of ['-2', '-0', '2.5', 'ten', '2000']) {
     assert.throws(() => agentSettingCommands(status, {...agentDraft(status), sessions: {codex: value, claude: '12'}}));
-  }
-  for (const value of ['-1', '2.5', 'ten', '20000']) {
-    assert.throws(() => agentSettingCommands(status, {...agentDraft(status), idle: {codex: '40', claude: value}}));
   }
   // Ticked alone, it is sent only while existing workers keep earlier choices.
   const ticked = agentDraft(status);
@@ -207,6 +219,57 @@ test("the Integrator's batch rule is saved, emptied to its default, and checked"
     {delay: '13', threshold: '0'}, {delay: '13', threshold: '2.5'}]) {
     assert.throws(() => agentSettingCommands(status, {...agentDraft(status), batch}));
   }
+});
+
+test('the Rotation tab sends only the rotation settings that changed and refuses invalid ones', () => {
+  const status = backendStatus(), draft = rotationDraft(status);
+  assert.deepEqual(draft, {newWorkerRotation: '', idle: {codex: '40', claude: '40'},
+    context: {codex: '100000', claude: '130000'}});
+  assert.deepEqual(rotationSettingCommands(status, draft), []);
+  draft.newWorkerRotation = 'conservative';
+  draft.idle = {codex: '0', claude: '40'};
+  draft.context = {codex: '100000', claude: ' 145000 '};
+  assert.deepEqual(rotationSettingCommands(status, draft), [
+    ['runtime.set_new_worker_rotation', {mode: 'conservative'}],
+    ['runtime.set_rotation_idle', {backend: 'codex', minutes: 0}],
+    ['runtime.set_rotation_context', {backend: 'claude', tokens: 145000}]]);
+  // Emptied, each returns to what the project or the plan gives.
+  const chosen = {...status, rotation: {...status.rotation,
+    new_workers: {choice: 'aggressive', mode: 'aggressive', source: 'operator'},
+    idle_by_backend: {codex: {minutes: 720, source: 'operator'}, claude: {minutes: 40, source: 'config'}},
+    context_by_backend: {codex: {tokens: 90000, source: 'config'}, claude: {tokens: 160000, source: 'operator'}}}};
+  assert.deepEqual(rotationDraft(chosen), {newWorkerRotation: 'aggressive', idle: {codex: '720', claude: '40'},
+    context: {codex: '90000', claude: '160000'}});
+  assert.deepEqual(rotationSettingCommands(chosen, {newWorkerRotation: '', idle: {codex: '', claude: '40'},
+    context: {codex: '90000', claude: ''}}), [
+    ['runtime.set_new_worker_rotation', {mode: null}],
+    ['runtime.set_rotation_idle', {backend: 'codex', minutes: null}],
+    ['runtime.set_rotation_context', {backend: 'claude', tokens: null}]]);
+  assert.throws(() => rotationSettingCommands(status, {...rotationDraft(status), newWorkerRotation: 'always'}), /new workers/);
+  for (const value of ['-1', '2.5', 'ten', '20000']) {
+    assert.throws(() => rotationSettingCommands(status, {...rotationDraft(status), idle: {codex: '40', claude: value}}), /Idle rotation/);
+  }
+  for (const value of ['19999', '1000001', '-100000', '100000.5', '1e5', 'large']) {
+    assert.throws(() => rotationSettingCommands(status, {...rotationDraft(status), context: {codex: value, claude: '130000'}}),
+      /rotation point/);
+  }
+  assert.deepEqual(rotationSettingCommands(status, {...rotationDraft(status), context: {codex: '20000', claude: '1000000'}}), [
+    ['runtime.set_rotation_context', {backend: 'codex', tokens: 20000}],
+    ['runtime.set_rotation_context', {backend: 'claude', tokens: 1000000}]]);
+  // Where each value comes from: the operator, project.toml, or the built-in default.
+  assert.deepEqual(rotationSources(status), {mode: 'aggressive', modeSource: 'your choice',
+    newWorkers: 'project mode: aggressive', idle: {codex: 'project default', claude: 'project default'},
+    context: {codex: 'default', claude: 'default'}});
+  assert.deepEqual(rotationSources({rotation: {mode: 'conservative', source: 'config',
+    new_workers: {choice: null, mode: 'aggressive', source: 'plan'},
+    idle_by_backend: {codex: {minutes: 0, source: 'operator'}, claude: {minutes: 40, source: 'config'}},
+    context_by_backend: {codex: {tokens: 90000, source: 'config'}, claude: {tokens: 160000, source: 'operator'}}}}),
+  {mode: 'conservative', modeSource: 'project.toml', newWorkers: 'assignment plan: aggressive',
+    idle: {codex: 'off · your choice', claude: 'project default'}, context: {codex: 'project.toml', claude: 'your choice'}});
+  assert.equal(rotationSources(chosen).newWorkers, 'your choice');
+  // Before the settings are read there is nothing to show or to send.
+  assert.deepEqual(rotationDraft(null), {newWorkerRotation: '', idle: {codex: '', claude: ''}, context: {codex: '', claude: ''}});
+  assert.deepEqual(rotationSettingCommands(null, rotationDraft(null)), []);
 });
 
 test('the sidebar applies its order and filters to every refresh', async () => {
@@ -240,7 +303,7 @@ test('a worker switches backend at its next turn', async () => {
     {...person(0), id: 'r1', kind: 'review', reviewer_number: 1, display_name: 'Reviewer 1'}]);
   await app.load();
   app.el('worker-list').children[0].onclick(); await settle();
-  assert.equal(app.el('worker-backend-text').textContent, 'Backend: Codex · gpt-6-astra · xhigh effort');
+  assert.equal(app.el('worker-backend-text').textContent, 'Backend: Codex · this conversation: gpt-6-astra · xhigh effort');
   assert.equal(app.el('worker-backend-button').textContent, 'Switch to Claude');
   await app.el('worker-backend-button').onclick();
   assert.deepEqual(app.commands, [['worker.select_backend', {worker_id: 'w1', backend: 'claude'}]]);
@@ -254,6 +317,43 @@ test('a worker switches backend at its next turn', async () => {
   assert.equal(app.el('worker-backend-button').classList.contains('hidden'), true);
 });
 
+test('a worker gets its own model and effort for its next conversation', async () => {
+  const app = harness([person(1, {thread_id: 't', session_settings: {model: 'gpt-6-astra', effort: 'xhigh'}}),
+    person(2, {backend: 'claude', own_model: 'claude-opus-5-5', own_effort: 'max'}),
+    {...person(0), id: 'r1', kind: 'review', reviewer_number: 1, display_name: 'Reviewer 1'}]);
+  app.state.backend = {...app.state.backend, claude_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    claude_models: [{id: 'claude-fable-5-2', name: 'Claude Fable 5.2'}, {id: 'claude-opus-5-5', name: 'Claude Opus 5.5'}]};
+  await app.load();
+  app.el('worker-list').children[0].onclick(); await settle(); await settle();
+  assert.equal(app.el('worker-model-text').textContent, "Next conversation on Codex: gpt-6-astra · xhigh effort (its role's choice).");
+  assert.equal(app.el('worker-model-form').classList.contains('hidden'), true);
+  // Changing it lists Codex's models; a model without the effort takes its default.
+  app.el('worker-model-edit').onclick(); await settle(); await settle();
+  assert.deepEqual(app.el('worker-model-model').children.map(option => option.value), ['gpt-6-astra', 'gpt-6.1-sol']);
+  app.el('worker-model-model').value = 'gpt-6.1-sol'; app.el('worker-model-model').onchange();
+  assert.equal(app.el('worker-model-effort').value, 'high');
+  assert.equal(app.el('worker-model-clear').classList.contains('hidden'), true);
+  await app.el('worker-model-save').onclick(); await settle();
+  assert.deepEqual(app.commands.at(-1), ['worker.select_model', {worker_id: 'w1', model: 'gpt-6.1-sol', effort: 'high'}]);
+  // Saved, the conversation in progress keeps its own.
+  app.state.overview = {...app.state.overview, workers: [{...app.state.overview.workers[0], own_model: 'gpt-6.1-sol',
+    own_effort: 'high'}, ...app.state.overview.workers.slice(1)]};
+  await app.refresh(); await settle();
+  assert.equal(app.el('worker-model-text').textContent,
+    'Next conversation on Codex: gpt-6.1-sol · high effort (its own choice). The conversation in progress keeps its own.');
+  // On Claude, the listed Claude models; its own choice can return to the role's.
+  app.el('worker-list').children[1].onclick(); await settle(); await settle();
+  assert.equal(app.el('worker-model-text').textContent, 'Next conversation on Claude: claude-opus-5-5 · max effort (its own choice).');
+  app.el('worker-model-edit').onclick(); await settle();
+  assert.deepEqual(app.el('worker-model-model').children.map(option => option.value), ['claude-fable-5-2', 'claude-opus-5-5']);
+  assert.equal(app.el('worker-model-clear').classList.contains('hidden'), false);
+  await app.el('worker-model-clear').onclick(); await settle();
+  assert.deepEqual(app.commands.at(-1), ['worker.select_model', {worker_id: 'w2', model: null, effort: null}]);
+  // Reviewers follow their role's choice.
+  app.el('reviewer-list').children[0].onclick(); await settle();
+  assert.equal(app.el('worker-model').classList.contains('hidden'), true);
+});
+
 test('project settings save choices for new conversations and session limits', async () => {
   const app = harness([person(1)]);
   await app.load();
@@ -264,14 +364,16 @@ test('project settings save choices for new conversations and session limits', a
   assert.equal(app.el('agent-sessions-codex').value, '60');
   assert.equal(app.el('agent-sessions-codex-live').textContent, '3 running · project limit');
   assert.equal(app.el('agent-next-source').textContent, 'from the assignment plan');
-  assert.equal(app.el('agent-idle-codex').value, '40');
-  assert.equal(app.el('agent-idle-codex-source').textContent, 'project default');
   // A model without the chosen effort takes its default.
   app.el('agent-worker-codex-model').value = 'gpt-6.1-sol'; app.el('agent-worker-codex-model').onchange();
   assert.equal(app.el('agent-worker-codex-effort').value, 'high');
   app.el('agent-sessions-claude').value = '20'; app.el('agent-sessions-claude').oninput();
   app.el('agent-next-backend').value = 'claude'; app.el('agent-next-backend').onchange();
+  // Rotation settings are the Rotation tab's: typed there without its Save, this panel's Save sends none.
+  app.el('show-rotation').onclick(); await settle(); await settle();
   app.el('agent-idle-codex').value = '720'; app.el('agent-idle-codex').oninput();
+  app.el('agent-new-worker-rotation').value = 'conservative'; app.el('agent-new-worker-rotation').onchange();
+  app.el('rotation-context-claude').value = '150000'; app.el('rotation-context-claude').oninput();
   // Unticked by default; ticked, the new choice reaches existing workers too.
   assert.equal(app.el('agent-worker-codex-existing').checked, false);
   app.el('agent-worker-codex-existing').checked = true; app.el('agent-worker-codex-existing').onchange();
@@ -279,13 +381,95 @@ test('project settings save choices for new conversations and session limits', a
   assert.deepEqual(app.commands, [
     ['runtime.select_backend', {backend: 'claude'}],
     ['runtime.set_role_model', {role: 'worker', backend: 'codex', model: 'gpt-6.1-sol', effort: 'high', apply_to_existing: true}],
-    ['runtime.set_concurrency', {backend: 'claude', sessions: 20}],
-    ['runtime.set_rotation_idle', {backend: 'codex', minutes: 720}]]);
+    ['runtime.set_concurrency', {backend: 'claude', sessions: 20}]]);
   assert.match(app.el('agent-settings-state').textContent, /^Saved\. .*only where you ticked/);
   assert.equal(app.el('agent-worker-codex-existing').checked, false);  // Unticked again after saving.
   app.el('agent-sessions-codex').value = '-3'; app.el('agent-sessions-codex').oninput();
   await app.el('agent-settings-save').onclick(); await settle();
   assert.match(app.el('agent-settings-error').textContent, /whole number/);
+  assert.equal(app.commands.length, 3);
+  // The panel has no rotation rows of its own.
+  const panel = markup.slice(markup.indexOf('id="agent-settings"'), markup.indexOf('id="claude-dialog"'));
+  assert.ok(panel.length > 1000);
+  assert.doesNotMatch(panel, /agent-idle-|agent-new-worker-rotation|rotation-context-/);
+  assert.match(panel, /in the Rotation tab/);
+});
+
+test('workers on Claude choose from the listed Claude models, as Codex rows do', async () => {
+  const app = harness([person(1)]);
+  app.state.backend = {...app.state.backend, claude_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    claude_models: [{id: 'claude-fable-5-2', name: 'Claude Fable 5.2'}, {id: 'claude-opus-5-5', name: 'Claude Opus 5.5'},
+      {id: 'claude-sonnet-5-5', name: 'Claude Sonnet 5.5'}]};
+  await app.load();
+  app.el('show-setup').onclick(); await settle(); await settle();
+  const model = app.el('agent-worker-claude-model');
+  assert.equal(model.tag, 'select');  // A list, not a text field that filters its suggestions by what it holds.
+  assert.deepEqual(model.children.map(option => option.value), ['claude-fable-5-2', 'claude-opus-5-5', 'claude-sonnet-5-5']);
+  assert.equal(model.children[0].textContent, 'Claude Fable 5.2');
+  assert.equal(model.value, 'claude-opus-5-5');
+  model.value = 'claude-fable-5-2'; model.onchange();
+  await app.el('agent-settings-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, [['runtime.set_role_model', {role: 'worker', backend: 'claude', model: 'claude-fable-5-2',
+    effort: 'xhigh', apply_to_existing: false}]]);
+  // A model the list lacks stays chosen, shown as the current one.
+  app.state.backend = {...app.state.backend, role_models: {...app.state.backend.role_models,
+    worker: {...app.state.backend.role_models.worker, claude: {model: 'claude-custom-9', effort: 'high', source: 'operator'}}}};
+  app.el('agent-settings-reload').onclick(); await settle(); await settle();
+  assert.equal(model.children[0].textContent, 'claude-custom-9 (current)');
+  assert.equal(model.value, 'claude-custom-9');
+});
+
+test('the Rotation tab shows every rotation setting with its source and saves its own changes', async () => {
+  const app = harness([person(1)]);
+  assert.match(markup, /<button id="show-rotation" disabled /);  // Offered once the project is read.
+  app.el('show-rotation').disabled = true;
+  await app.load();
+  assert.equal(app.el('show-rotation').disabled, false);
+  app.el('show-rotation').onclick(); await settle(); await settle();
+  assert.equal(app.el('rotation-dialog').open, true);
+  // The project mode is shown, not edited; new workers follow it until the operator chooses for them.
+  assert.equal(app.el('rotation-project-mode').textContent, 'aggressive');
+  assert.equal(app.el('rotation-project-mode-source').textContent, 'your choice');
+  assert.equal(app.el('agent-new-worker-rotation').value, '');
+  assert.equal(app.el('agent-new-worker-rotation-source').textContent, 'project mode: aggressive');
+  assert.deepEqual(['codex', 'claude'].map(backend => [app.el('agent-idle-' + backend).value,
+    app.el('agent-idle-' + backend + '-source').textContent, app.el('rotation-context-' + backend).value,
+    app.el('rotation-context-' + backend + '-source').textContent]),
+  [['40', 'project default', '100000', 'default'], ['40', 'project default', '130000', 'default']]);
+  await app.el('rotation-save').onclick(); await settle();
+  assert.equal(app.el('rotation-state').textContent, 'Nothing has changed.');
+  // An invalid rotation point is said, and nothing is sent.
+  app.el('agent-new-worker-rotation').value = 'conservative'; app.el('agent-new-worker-rotation').onchange();
+  app.el('agent-idle-codex').value = '720'; app.el('agent-idle-codex').oninput();
+  app.el('rotation-context-claude').value = '5000'; app.el('rotation-context-claude').oninput();
+  await app.el('rotation-save').onclick(); await settle();
+  assert.match(app.el('rotation-error').textContent, /rotation point must be a whole number of tokens from 20000 to 1000000/);
+  assert.deepEqual(app.commands, []);
+  app.el('rotation-context-claude').value = '145000'; app.el('rotation-context-claude').oninput();
+  assert.equal(app.el('rotation-error').textContent, '');
+  // What the service answers after the save is what the tab then shows.
+  const rotation = app.state.backend.rotation;
+  app.state.backend = {...app.state.backend, rotation: {...rotation,
+    new_workers: {choice: 'conservative', mode: 'conservative', source: 'operator'},
+    idle_by_backend: {...rotation.idle_by_backend, codex: {minutes: 720, source: 'operator'}},
+    context_by_backend: {codex: {tokens: 100000, source: 'config'}, claude: {tokens: 145000, source: 'operator'}}}};
+  await app.el('rotation-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, [
+    ['runtime.set_new_worker_rotation', {mode: 'conservative'}],
+    ['runtime.set_rotation_idle', {backend: 'codex', minutes: 720}],
+    ['runtime.set_rotation_context', {backend: 'claude', tokens: 145000}]]);
+  assert.match(app.el('rotation-state').textContent, /^Saved\. .*from each conversation's next turn/);
+  assert.deepEqual([app.el('agent-new-worker-rotation-source').textContent, app.el('agent-idle-codex-source').textContent,
+    app.el('rotation-context-codex-source').textContent, app.el('rotation-context-claude-source').textContent],
+  ['your choice', 'your choice', 'project.toml', 'your choice']);
+  assert.equal(app.el('rotation-context-claude').value, '145000');
+  // An emptied rotation point returns to the default; Reload discards what was typed.
+  app.el('rotation-context-claude').value = ''; app.el('rotation-context-claude').oninput();
+  await app.el('rotation-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands.at(-1), ['runtime.set_rotation_context', {backend: 'claude', tokens: null}]);
+  app.el('rotation-context-codex').value = '999'; app.el('rotation-context-codex').oninput();
+  app.el('rotation-reload').onclick(); await settle(); await settle();
+  assert.equal(app.el('rotation-context-codex').value, '100000');
   assert.equal(app.commands.length, 4);
 });
 
@@ -365,6 +549,28 @@ test('the Claude tab says which profile is in use, until when the others are lim
   assert.deepEqual(profileBadge({selected: 'second', held_until: null}), {text: 'Claude: second', held: false});
   assert.match(profileBadge({selected: 'third', held_until: NOW}).text, /^Claude: every profile at its limit until /);
   assert.equal(profileBadge(null), null);
+});
+
+test('a Console API key profile says so, whether it has a key, its limit, and what it spent', () => {
+  const view = claudeView();
+  view.profiles[2] = {...view.profiles[2], api_key: true};  // No key written yet.
+  view.profiles[1] = {...view.profiles[1], api_key: true, usage: [], spent_usd: 12.345, spent_since: NOW - HOUR};
+  view.profiles[0] = {...view.profiles[0], api_key: true, limit_type: 'unknown', usage: []};
+  const rows = profileRows(view, NOW);
+  assert.equal(rows[2].status, 'Console API key · No API key: run taskctl backend claude-key third');
+  assert.equal(rows[2].attention, true);
+  assert.equal(rows[1].status, 'Console API key · In use');
+  assert.match(rows[1].usage[0], /^Spent \$12\.35 of Console credit since .* \(as Claude Code prices it\)$/);
+  assert.match(rows[0].status, /^Console API key · Key refused or out of credit; tried again from .* \(in 2 h 15 min\) or when a new key is written$/);
+});
+
+test('an OpenAI profile says so and what it spent at the configured prices', () => {
+  const view = claudeView();
+  view.profiles[1] = {...view.profiles[1], api_key: true, key_provider: 'openai', usage: [], spent_usd: 3.5,
+    spent_since: NOW - HOUR};
+  const rows = profileRows(view, NOW);
+  assert.equal(rows[1].status, 'OpenAI API key · In use');
+  assert.match(rows[1].usage[0], /^Spent \$3\.50 of OpenAI credit since .* \(at the configured prices\)$/);
 });
 
 test('the Claude tab lists recent limits and switches, newest first', () => {
@@ -491,7 +697,7 @@ test('the Codex tab works as the Claude tab, with Codex commands and its own usa
 });
 
 test('retired people are read apart once, named everywhere, and listed only under their state', async () => {
-  // In the Linux pilot 3,424 of 4,109 workers were retired, half of a 7 MB overview each poll.
+  // Retired workers are left out of the overview and read apart.
   const app = harness([person(1), person(2)]);
   app.state.overview = {...app.state.overview, retired_count: 2,
     requests: [{id: 'q', kind: 'question', state: 'pending', workers: ['w9'], created_at: 1}]};
@@ -520,4 +726,59 @@ test('retired people are read apart once, named everywhere, and listed only unde
 
 test('after a slow overview the dashboard asks less often, at most 20 s apart', () => {
   assert.deepEqual([0, 500, 1000, 3000, 7000, 60000].map(pollsToSkip), [0, 0, 1, 4, 9, 9]);
+});
+
+test('the Claude tab lists each key profile\'s keys by label and mask, and key changes in its history', () => {
+  const NOW = Date.UTC(2026, 10, 19, 12, 0);
+  const groups = keyRows({profiles: {
+    console: {provider: 'anthropic', active: {mask: 'sk-ant-…9999', kept: false}, keys: [
+      {id: 'a', label: 'First', mask: 'sk-ant-…cdef', saved_at: NOW - 3600000, used_at: NOW - 60000, in_use: false,
+        limited_at: NOW - 30000, limited_reason: 'Credit balance is too low'}]},
+    pro: {provider: 'openai', active: {mask: 'sk-proj…1111', kept: true}, keys: [
+      {id: 'b', label: 'Pro500', mask: 'sk-proj…1111', saved_at: NOW, in_use: true}]},
+    spare: {provider: 'openai', active: null, keys: []}}});
+  assert.deepEqual(groups.map(group => group.title), ['console · Claude Console API keys', 'pro · OpenAI API keys',
+    'spare · OpenAI API keys']);
+  assert.equal(groups[0].active, 'In use: sk-ant-…9999, a key not kept here (written before keys were kept)');
+  assert.equal(groups[1].active, '');
+  assert.equal(groups[2].active, 'No key in use: keep one below, or run taskctl backend claude-key spare');
+  assert.equal(groups[0].keys[0].name, 'First · sk-ant-…cdef');
+  assert.match(groups[0].keys[0].state, /^Kept .* · last used .* · refused or out of credit .*: Credit balance is too low$/);
+  assert.equal(groups[1].keys[0].state, 'In use');
+  assert.equal(groups[1].keys[0].inUse, true);
+  assert.deepEqual(keyRows(null), []);
+  const history = profileHistoryRows({history: [{at: NOW, kind: 'key', profile: 'pro', reason: 'in use: Pro500 (sk-proj…1111)'}]});
+  assert.equal(history[0].text, 'pro: key in use: Pro500 (sk-proj…1111)');
+});
+
+test('the Claude tab keeps a typed key across refreshes, sends it once, and switches keys', async () => {
+  const app = harness([person(1)]);
+  await app.load();
+  app.state.overview = {...app.state.overview, claude_profile: {selected: 'main', held_until: null, count: 4}};
+  app.state.claude = claudeView();
+  app.state.keys = {profiles: {console: {provider: 'anthropic', active: null, keys: [
+    {id: 'a', label: 'First', mask: 'sk-ant-…cdef', saved_at: NOW, in_use: false}]}}};
+  await app.refresh(); await settle();
+  app.el('claude-profile').onclick(); await settle(); await settle();
+  const section = () => app.el('claude-keys').children[0];
+  assert.equal(section().children[0].textContent, 'console · Claude Console API keys');
+  assert.match(section().children[1].textContent, /^No key in use/);
+  const form = section().children.find(item => item.tag === 'form');
+  const [label, secret] = form.children;
+  assert.equal(secret.type, 'password');
+  label.value = 'Second'; secret.value = ' sk-ant-api03-typed-key-0000000000 ';
+  // A refresh renders the tab again: the form, and what was typed in it, stay.
+  app.el('show-claude').onclick(); await settle(); await settle();
+  assert.equal(section().children.find(item => item.tag === 'form'), form);
+  assert.equal(secret.value, ' sk-ant-api03-typed-key-0000000000 ');
+  await form.onsubmit({preventDefault() {}}); await settle(); await settle();
+  assert.deepEqual(app.state.keyPosts[0], ['/v1/runtime/claude-keys/save',
+    {profile: 'console', label: 'Second', key: 'sk-ant-api03-typed-key-0000000000', use: true}]);
+  assert.equal(secret.value, '');  // Cleared once kept.
+  assert.match(app.el('claude-state').textContent, /kept for console and in use/);
+  const list = section().children.find(item => item.className === 'key-list');
+  const use = list.children.find(item => item.tag === 'button' && item.textContent === 'Use');
+  await use.onclick(); await settle(); await settle();
+  assert.deepEqual(app.state.keyPosts[1], ['/v1/runtime/claude-keys/use', {profile: 'console', id: 'a'}]);
+  assert.deepEqual(app.commands, []);  // Keys never go through recorded commands.
 });

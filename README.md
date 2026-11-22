@@ -8,16 +8,15 @@ admission, waits, independent review, publication into a Git-managed Library,
 and recovery. Workers do their actual work in ordinary files with native tools.
 There is no embedded mathematical workload.
 
-- **[DESIGN.md](DESIGN.md)** is the authoritative description of behavior.
-- `docs/` holds topic guides, including [Lake validation](docs/lake-validation.md),
-  [the Lean service](docs/lean-service.md) and [public knowledge](docs/public-knowledge.md).
+- `docs/` holds topic guides on [initialization](docs/initialization.md), [project
+  setup](docs/project-setup.md), [mathematical artifacts](docs/mathematical-artifacts.md) and
+  [the coordination database](docs/database-storage.md).
 
 ## Where it runs
 
 On a dedicated Linux virtual machine: a WSL 2 distribution on Windows, a Lima VM on
 macOS. It needs systemd (each process tree runs in a cgroup of its own), and for Claude
-workers bubblewrap and socat. See [the Linux host](docs/linux-host.md) for setting one up,
-including the WSL settings that keep sandboxed commands away from Windows.
+workers bubblewrap and socat.
 
 ## Install
 
@@ -64,7 +63,7 @@ Sign in with the ChatGPT subscription before running workers (on arm64, the pack
 
 ```bash
 CODEX_HOME=~/.local/share/formal-geyser/codex \
-  .tools/codex-0.160.0/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex login
+  .tools/codex-0.167.2/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex login
 ```
 
 ## Run and supervise
@@ -125,7 +124,7 @@ that environment, because Lean elaboration can run arbitrary code.
 
 Every Lean and Lake process runs in the project's Lean service, one long-running process
 that schedules the machine's cores and memory and runs Lean in the Codex sandbox. Clients
-start it when needed; see [the Lean service](docs/lean-service.md):
+start it when needed:
 
 ```bash
 uv run formalizectl --project ~/project lean-service status
@@ -146,8 +145,7 @@ commands and options that bypass the kernel or run code while the source compile
 (listed in [mathematical artifacts](docs/mathematical-artifacts.md)). Official machine
 validation builds the candidate with Lake, replays every declaration of the built project
 modules through the kernel, and checks the submitted declaration's allowed assumptions; it
-does not audit every module's axioms. See [Lake validation](docs/lake-validation.md), and
-[DESIGN.md](DESIGN.md) for batch integration.
+does not audit every module's axioms.
 
 ## Development
 
@@ -179,12 +177,9 @@ to also test read-only use of its shared Mathlib cache.
 
 | Topic | Guide |
 | --- | --- |
-| Setup | [the Linux host](docs/linux-host.md), [initialization](docs/initialization.md), [project setup](docs/project-setup.md) |
-| Lean | [the Lean service](docs/lean-service.md), [Lake validation](docs/lake-validation.md), [mathematical artifacts](docs/mathematical-artifacts.md) |
-| Knowledge and tasks | [public knowledge](docs/public-knowledge.md), [shared DAGs](docs/shared-dags.md) |
+| Setup | [initialization](docs/initialization.md), [project setup](docs/project-setup.md) |
+| Lean | [mathematical artifacts](docs/mathematical-artifacts.md) |
 | Storage | [coordination database and reports](docs/database-storage.md) |
-| Backends | [Claude backend](docs/claude-backend.md) |
-| Development | [test runs](docs/testing.md) |
 
 ## License
 

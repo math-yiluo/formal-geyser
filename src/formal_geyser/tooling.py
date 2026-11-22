@@ -18,7 +18,7 @@ from uuid import uuid4
 
 from .coordination.content import ContentConflict, _handle, _normal_path, _plain, _read
 from .coordination.models import ValidationReport
-from .paths import lean_name
+from .paths import lean_module_name, lean_name
 from .process import ProcessResult, ProcessRunner, process_environment
 from .registry import (
     ApprovalRequired,
@@ -58,8 +58,12 @@ def registered_modules(blobs, manifest_sha: str) -> frozenset[str]:
 
 
 def parse_diagnostics(result: ProcessResult) -> dict:
+    """The messages in a Lean or Lake process's output, in time linear in the output. A message's
+    later lines are collected and joined once: appended to it one at a time, each line would copy
+    the whole message again."""
     messages: list[dict] = []
     other = []
+    later: dict[int, list[str]] = {}  # The lines that continue each message, by its place in `messages`.
     for stream, text in (("stdout", result.stdout), ("stderr", result.stderr)):
         for line in text.splitlines():
             if not line.strip():
@@ -75,13 +79,15 @@ def parse_diagnostics(result: ProcessResult) -> dict:
                                      "pos": {"line": int(row), "column": int(column)},
                                      "data": message})
                 elif messages and line and not re.match(r"^(?:error|warning|info|trace):", line):
-                    messages[-1]["data"] += "\n" + line
+                    later.setdefault(len(messages) - 1, []).append(line)
                 other.append({"stream": stream, "text": line})
                 continue
             if isinstance(item, dict) and item.get("severity") in {"error", "warning", "information", "info"}:
                 messages.append(item)
             else:
                 other.append({"stream": stream, "text": line})
+    for index, lines in later.items():
+        messages[index]["data"] += "\n" + "\n".join(lines)
     return {"messages": messages, "other_output": other,
             "errors": sum(item["severity"] == "error" for item in messages),
             "warnings": sum(item["severity"] == "warning" for item in messages)}
@@ -196,6 +202,21 @@ def _reports_finding(report: dict) -> bool:
             and not _resource_exhaustion(finding["finding"]))
 
 
+def utf8_argument(value: str) -> str:
+    """`value`, as a process argument the inspector reads back unchanged. Lean decodes its
+    arguments as UTF-8; Python encodes them in the file system encoding, which is UTF-8 in a
+    UTF-8 or C locale. In another locale a name such as `inductionOn₂` would reach Lean as other
+    bytes, or not at all: that is the service's environment, not the candidate."""
+    try:
+        same = os.fsencode(value) == value.encode("utf-8")
+    except UnicodeError:
+        same = False
+    if not same:
+        raise EnvironmentUnavailable("The Lean service passes names to Lean as UTF-8 arguments; "
+                                     "run it in a UTF-8 locale")
+    return value
+
+
 def registered_executable(location: str, expected_sha256: str) -> Path:
     executable = Path(location)
     if not executable.is_absolute() or not executable.is_file():
@@ -231,9 +252,9 @@ async def validate_library_isolated(blobs, location: str, manifest_sha256: str, 
                                     reuse_unchanged: bool = False) -> Path:
     """registry.validate_library, run in a child process.
 
-    Hashing a multi-gigabyte library on this process's threads held the GIL
+    Hashing a multi-gigabyte library on this process's threads would hold the GIL
     against the coordination database thread and event loop, so every request
-    stalled while validations ran. The check itself is unchanged. Concurrent
+    would stall while validations run. The check itself is the same. Concurrent
     requests for the same library share one running check instead of each
     reading it again.
     """
@@ -460,10 +481,9 @@ class LeanTooling:
         """Check the submitted declaration, its exact target and allowed assumptions."""
         if self.environment.local_execution != "trusted-code-only":
             raise RegistryError("Local Lean inspection is disabled for this environment")
-        lean_name(module)
-        lean_name(declaration)
-        if statement:
-            lean_name(statement)
+        lean_module_name(module)
+        for name in (declaration, *([statement] if statement else [])):
+            utf8_argument(lean_name(name))
         executable = self.executable()
         library_paths = await self.library_paths()
         helper = Path(str(files("formal_geyser").joinpath("lean_tools/Inspect.lean")))

@@ -1,12 +1,11 @@
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from formal_geyser.coordination.models import TaskContract, ValidationReport
 
 from .lean_service import client as lean_service
-from .mathematical_artifacts import snapshot_module_order, validate_snapshot_sources
+from .mathematical_artifacts import snapshot_module_order, source_work, validate_snapshot_sources
 from .paths import content_hash, module_path
 from .registry import (
     ObjectRegistry,
@@ -72,10 +71,10 @@ class BuildVerifier:
         if environment.local_execution != "trusted-code-only":
             return ValidationReport(verdict="unavailable", policy=BUILD_POLICY,
                                     details={**details, "reason": "Local Lean execution is disabled"})
-        entries = await asyncio.to_thread(validate_snapshot_sources, hub.blobs, snapshot,
+        entries = await source_work(validate_snapshot_sources, hub.blobs, snapshot,
                                           max_files=environment.limits.snapshot_file_limit,
-                                          max_bytes=environment.limits.snapshot_bytes)
-        all_modules = await asyncio.to_thread(snapshot_module_order, hub.blobs, entries)
+                                          max_bytes=environment.limits.snapshot_byte_limit)
+        all_modules = await source_work(snapshot_module_order, hub.blobs, entries)
         paths = {item["path"] for item in entries}
         for module in payload.modules:
             if module_path(module) not in paths:

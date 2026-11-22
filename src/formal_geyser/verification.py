@@ -1,12 +1,16 @@
 from __future__ import annotations
 
-import asyncio
 from pathlib import Path
 
 from formal_geyser.coordination.models import TaskContract, ValidationReport
 
 from .lean_service import client as lean_service
-from .mathematical_artifacts import snapshot_module_order, source_closure, validate_snapshot_sources
+from .mathematical_artifacts import (
+    snapshot_module_order,
+    source_closure,
+    source_work,
+    validate_snapshot_sources,
+)
 from .paths import content_hash, module_path
 from .registry import (
     ObjectRegistry,
@@ -26,12 +30,16 @@ DEVELOPMENT_POLICY = "lean.development@1"
 
 
 async def candidate_base_files(hub, artifact_id: str) -> dict[str, str]:
-    """The Library tree the candidate was developed against."""
+    """The Library tree the candidate was developed against. Its manifest holds the whole Library:
+    it is read off the event loop."""
     binding = await hub.db.call(lambda c: hub._candidate_repository(c, artifact_id))
     if binding is None:
         raise RegistryError("A proof candidate needs its recorded Library base")
-    snapshot = await asyncio.to_thread(hub._repository().snapshot, binding["base_commit"], hub.blobs)
-    return {item["path"]: item["sha256"] for item in read_snapshot(hub.blobs, snapshot)}
+
+    def files() -> dict[str, str]:
+        snapshot = hub._repository().snapshot(binding["base_commit"], hub.blobs)
+        return {item["path"]: item["sha256"] for item in read_snapshot(hub.blobs, snapshot)}
+    return await source_work(files)
 
 
 class ProofVerifier:
@@ -73,8 +81,9 @@ class ProofVerifier:
             await registry.validate_for_publication(candidate)
             environment, _ = await registry.get(payload.environment_artifact, "environment", approved=True)
         limits = environment.limits
-        entries = await asyncio.to_thread(validate_snapshot_sources, hub.blobs, candidate_snapshot, bundle=candidate.bundle,
-                                          max_files=limits.snapshot_file_limit, max_bytes=limits.snapshot_bytes)
+        entries = await source_work(validate_snapshot_sources, hub.blobs, candidate_snapshot, bundle=candidate.bundle,
+                                          max_files=limits.snapshot_file_limit,
+                                          max_bytes=limits.snapshot_byte_limit)
         files = {item["path"]: item["sha256"] for item in entries}
         if module_path(candidate.entry_module) not in files:
             raise RegistryError("Candidate entry module is absent from the submitted snapshot")
@@ -93,7 +102,7 @@ class ProofVerifier:
         if environment.local_execution != "trusted-code-only":
             return ValidationReport(verdict="unavailable", policy=policy, details={**details,
                 "reason": "Local Lean execution is disabled"})
-        modules = await asyncio.to_thread(snapshot_module_order, hub.blobs, entries)
+        modules = await source_work(snapshot_module_order, hub.blobs, entries)
         # The service builds the frozen snapshot itself and checks that compiling and
         # inspecting it left its sources unchanged.
         result = await lean_service.check(
@@ -113,7 +122,8 @@ class ProofVerifier:
         # The statement, everything it imports, and their Markdown keep their
         # base bytes, so a proof cannot weaken the proposition it claims to prove.
         base_entries = [{"path": path, "sha256": sha} for path, sha in base.items()]
-        for item in source_closure(hub.blobs, base_entries, [statement_path]):
+        closure = await source_work(source_closure, hub.blobs, base_entries, [statement_path])
+        for item in closure:
             if files.get(item["path"]) != item["sha256"]:
                 raise RegistryError("A proof candidate changed its target statement or its imports: " + item["path"])
         details.update(proof_accepted=policy == PROOF_POLICY, checked_modules=modules,

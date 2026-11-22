@@ -1,5 +1,5 @@
-"""Peer messages since 2026-11-07: notices, questions and answers, and waits for an answer, which end
-at the project's answer deadline if none comes."""
+"""Peer messages: notices, questions and answers, and waits for an answer, which end at the
+project's answer deadline if none comes."""
 from __future__ import annotations
 
 from uuid import uuid4

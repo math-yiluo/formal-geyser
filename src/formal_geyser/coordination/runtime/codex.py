@@ -205,10 +205,8 @@ class CodexHarness:
     enabled_features: tuple[str, ...] = ("skip_host_skill_discovery",)
     # Codex compaction keeps the conversation's user inputs verbatim and summarizes the rest.
     compaction_keeps_inputs = True
-    # How long close() finishes the messages already received once the native process has
-    # exited and its output ended (nothing more can arrive). In the Linux pilot a turn's terminal
-    # waited behind usage records the congested coordination database took 12-58 s to accept;
-    # dropped after 10 s, 29 interrupted turns a day were recorded with an unknown outcome.
+    # How long close() finishes the messages already received once the native process has exited and
+    # its output ended (nothing more can arrive).
     received_drain_seconds = 120.0
 
     def __init__(self, config: CodexConfig, *, command: Sequence[str] | None = None,
@@ -285,9 +283,9 @@ class CodexHarness:
 
     @staticmethod
     def tool_execution_config(config: CodexConfig) -> dict[str, Any]:
-        # Astra selects code_mode_only in its model catalog, overriding the old
-        # feature flags. The audited namespace override keeps our existing flat
-        # dynamic tools direct, so long handlers do not require model polling.
+        # Astra selects code_mode_only in its model catalog, overriding the
+        # feature flags. The audited namespace override keeps the flat dynamic
+        # tools direct, so long handlers do not require model polling.
         return {
             "features.code_mode.direct_only_tool_namespaces": ["functions"],
             "features.code_mode.default_exec_yield_time_ms": 60000,
@@ -898,8 +896,8 @@ class CodexHarness:
                 payload = record.get("payload")
                 if not isinstance(payload, dict) or payload.get("id") != thread_id:
                     raise CatalogError("Stored session metadata does not match the requested thread ID")
-                # Old sessions may have no dynamic tools. That is an empty
-                # catalog, never evidence that today's tools were installed.
+                # A session may have no dynamic tools. That is an empty catalog,
+                # never evidence that the current tools were installed.
                 catalog = payload.get("dynamic_tools")
                 return normalize_catalog([] if catalog is None else catalog)
         raise CatalogError("No session metadata was found within the bounded session-file read")
@@ -1022,7 +1020,7 @@ class CodexHarness:
 
 
 class DecisionHarness(CodexHarness):
-    """A decision's conversation: no native tool but the command runner Codex 0.160 cannot
+    """A decision's conversation: no native tool but the command runner Codex 0.167 cannot
     turn off, in a read-only sandbox over an empty directory."""
 
     disabled_features = (*CodexHarness.disabled_features, "shell_tool", "browser_use", "browser_use_external")

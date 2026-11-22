@@ -186,7 +186,7 @@ async def test_unavailable_prerequisite_does_not_block_saved_independent_work(ca
                                           "verdict": "accepted", "details": {}, "qualifications": []})
     blocked = await command(hub, "task.publish", {"contract": {
         "title": "Dependency-bound work", "objective": "Use the accepted input.", "priority": 0,
-        "requirements": [{"key": "input", "artifact_id": dependency["id"], "policy": "general.manual@1"}]}})
+        "requirements": [{"key": "input", "artifact_id": dependency["id"]}]}})
     saved = await claim(hub, blocked, run)
     await recruitment(hub, saved, False)
     independent = await publish(hub, "Independent saved work")
@@ -194,6 +194,9 @@ async def test_unavailable_prerequisite_does_not_block_saved_independent_work(ca
     await recruitment(hub, other, False)
 
     await command(hub, "artifact.withdraw", {"artifact_id": dependency["id"], "reason": "The input is obsolete."})
+    [ticket] = [item for item in await hub.list_continuations() if item["task_id"] == blocked["id"]]
+    # The ticket names no requirement of its own: the contract's are read from the contract.
+    assert ticket["state"] == "reconsider" and ticket["predicate"] == {"mode": "all"}
     reconsidered = await hub.next_assignment(run["id"])
     assert reconsidered["worker_id"] == saved["worker_id"]
     assert reconsidered["task_id"] == blocked["id"]

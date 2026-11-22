@@ -91,7 +91,6 @@ def _status(hub, c) -> dict[str, Any]:
     elif task is None and counts["tasks"]:
         reason = "Tasks exist without a recorded Task 0. Repair the project root before starting."
     elif task is not None and (task["state"] in {"done", "retired", "recovery_required", "draining"}
-                              or task["collaboration"]["mode"] != "collaborative"
                               or task["contract"]["kind"] == "review"):
         reason = "The existing Task 0 is not available for first-run setup. Its history is preserved."
     run = c.execute("SELECT id,state FROM runs ORDER BY created_at DESC,rowid DESC LIMIT 1").fetchone()
@@ -147,9 +146,7 @@ def validate_selection(catalog: dict, request: SetupStart) -> None:
 
 
 def _contract(hub, request: SetupStart) -> TaskContract:
-    # The goal's first line, whole when it fits. Until 2026-11-08 this was "Task 0: " and its
-    # first 120 characters, cut mid-word (the pilot's read "... following Henniar"); the task's
-    # name, Task 0, now comes from its number and is shown beside its title.
+    # The goal's first line, whole when it fits.
     title = shorten(next(line.strip() for line in request.goal.splitlines() if line.strip()), ROOT_TITLE_CHARACTERS)
     result = TaskContract(title=title, objective=request.goal, domain=hub.config.domain,
                           acceptance_policy="lean.peer@1" if hub.config.domain == "lean" else "general.peer@1")

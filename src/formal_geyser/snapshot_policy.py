@@ -46,4 +46,5 @@ async def submission_limits(hub, task: dict, payload: dict) -> SnapshotBounds:
         # is the shared bounded envelope, never a smaller substitute environment.
         return {"max_files": MAX_SNAPSHOT_FILES, "max_bytes": MAX_SNAPSHOT_BYTES}
     environment, _ = await ObjectRegistry(hub).get(environment_id, "environment")
-    return {"max_files": environment.limits.snapshot_file_limit, "max_bytes": environment.limits.snapshot_bytes}
+    return {"max_files": environment.limits.snapshot_file_limit,
+            "max_bytes": environment.limits.snapshot_byte_limit}

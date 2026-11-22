@@ -4,14 +4,13 @@ Codex keeps each conversation in `codex.home/sessions/YYYY/MM/DD/rollout-<time>-
 Claude Code in `claude.home/projects/<folder>/<session>.jsonl`. TaskHub resumes a conversation only
 while a worker, a live turn, a parked interruption, a live rotation or a running decision is bound
 to it; once released (a rotation, a new task, a new batch, retirement, a backend switch) it never
-opens it again, and its own transcript keeps what the conversation said. In the Linux pilot these
-files held 96 GB (Codex 82.6, Claude 13.4), about 2,400 Codex files a day. A file of a conversation
-no one is bound to, unchanged for ARCHIVE_AFTER_SECONDS, is compressed in place
-(`<name>.jsonl.gz`): kept for the operator, a fifth or less of its size.
+opens it again, and its own transcript keeps what the conversation said. A file of a conversation no
+one is bound to, unchanged for ARCHIVE_AFTER_SECONDS, is compressed in place (`<name>.jsonl.gz`):
+kept for the operator in a fraction of its size.
 
-Codex also logs to `codex.home/logs_2.sqlite` for its own diagnostics, about 3 days of rows: 11.5 GB
-there, growing. Rows older than CODEX_LOG_DAYS are deleted in bounded steps, and the pages given
-back (the database frees pages as it goes).
+Codex also logs to `codex.home/logs_2.sqlite` for its own diagnostics, and the file keeps growing.
+Rows older than CODEX_LOG_DAYS are deleted in bounded steps, and the pages given back (the database
+frees pages as it goes).
 """
 from __future__ import annotations
 
@@ -22,6 +21,8 @@ import sqlite3
 import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Iterator
+
+from . import pools
 
 ARCHIVE_AFTER_SECONDS = 3600
 ARCHIVE_BYTES_PER_PASS = 4 * 1024**3  # Uncompressed bytes compressed in one pass.
@@ -47,7 +48,7 @@ def bound_conversations(c) -> set[str]:
         try:
             found.update(row[0] for row in c.execute(sql) if row[0])
         except sqlite3.OperationalError:
-            continue  # A table an older or smaller project lacks.
+            continue  # A table this project's schema lacks.
     return found
 
 
@@ -145,13 +146,12 @@ class ConversationArchive:
 
     async def archive_native_conversations(self) -> dict[str, Any]:
         """One pass: compress released conversations' files and trim Codex's debug log."""
-        import asyncio
 
         codex, claude = self._native_homes()
         if not codex and not claude:
             return {"files": 0, "bytes": 0, "compressed_bytes": 0}
         bound = await self.db.read(bound_conversations)
-        report: dict[str, Any] = await asyncio.to_thread(archive, codex, claude, bound)
+        report: dict[str, Any] = await pools.run(pools.MAINTENANCE, archive, codex, claude, bound)
         if codex:
-            report["codex_log"] = await asyncio.to_thread(trim_codex_log, codex[0] / "logs_2.sqlite")
+            report["codex_log"] = await pools.run(pools.MAINTENANCE, trim_codex_log, codex[0] / "logs_2.sqlite")
         return report

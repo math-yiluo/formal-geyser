@@ -8,10 +8,20 @@ link to it. Claude uses the first usable profile in the operator's order of pref
 one in use reaches its 5-hour or weekly limit, Claude moves to the next one, and while every
 profile is at its limit, new Claude sessions wait and start again by themselves at the earliest
 reset.
+
+The profiles named in ``claude.api_key_profiles`` bill a Claude Console API key instead: each
+one's key is the file ``claude.home/api-keys/<name>``, which the operator writes (``taskctl backend
+claude-key``) and Claude Code reads itself (claude_bridge), and which no sandboxed command can read.
+Those named in ``claude.openai_profiles`` run Claude Code on an OpenAI model (``claude.openai``)
+through a gateway of the session's own (runtime.openai_gateway), billed to the OpenAI API key in
+``claude.home/openai-keys/<name>``, written the same way. Both kinds rotate like the others and are
+left for a usable profile ahead of them in the order as soon as there is one.
 """
 from __future__ import annotations
 
+import asyncio
 import datetime as dt
+import logging
 import re
 from pathlib import Path
 from typing import Any
@@ -29,9 +39,15 @@ from .account_profiles import (  # noqa: F401  (the names this module has always
     ProfileKind,
     ProfileLayoutError,
 )
+from .errors import HubError
 from .models import ClaudeConfig
 
+logger = logging.getLogger(__name__)
 CLAUDE_PROFILES_SCHEMA = accounts.profiles_schema("claude")
+# The directories, in claude.home, of the Console API key profiles' key files and of the OpenAI
+# profiles' key files.
+API_KEYS = "api-keys"
+OPENAI_KEYS = "openai-keys"
 # What a conversation keeps in Claude Code's configuration directory: transcripts (projects),
 # TaskHub's session records (task-based), and per-session shell and task state.
 SHARED_DIRECTORIES = ("projects", "task-based", "session-env", "sessions", "shell-snapshots", "todos",
@@ -91,9 +107,32 @@ def parse_limit(detail: str, now_ms: int) -> tuple[int, str]:
     return max(until if until is not None else now_ms + UNKNOWN_RESET_MS, now_ms + 60_000), kind
 
 
+def api_key_file(config: ClaudeConfig, name: str) -> Path | None:
+    """The file that holds a key profile's key: a Console API key profile's Claude Console key, or
+    an OpenAI profile's OpenAI API key; None for a profile that signs in."""
+    if not config.home:
+        return None
+    if name in config.api_key_profiles:
+        return Path(str(config.home)).expanduser() / API_KEYS / name
+    if name in config.openai_profiles:
+        return Path(str(config.home)).expanduser() / OPENAI_KEYS / name
+    return None
+
+
+def key_provider(config: ClaudeConfig, name: str) -> str | None:
+    """Whose key a profile bills: "openai" for an OpenAI profile, whose sessions run Claude Code on
+    OpenAI (runtime.openai_gateway), "anthropic" for a Console API key profile, None for a
+    profile that signs in."""
+    if name in config.openai_profiles:
+        return "openai"
+    return "anthropic" if name in config.api_key_profiles else None
+
+
 CLAUDE = ProfileKind(backend="claude", label="Claude", sign_in=".credentials.json", shared=SHARED_DIRECTORIES,
                      implicit=True, parse=_claude_reset,
-                     sign_in_command="CLAUDE_CONFIG_DIR={home} claude, then /login")
+                     sign_in_command="CLAUDE_CONFIG_DIR={home} claude, then /login",
+                     credential=api_key_file, credential_command="taskctl backend claude-key {name}",
+                     provider=key_provider)
 accounts.PROFILE_KINDS["claude"] = CLAUDE
 
 
@@ -129,8 +168,78 @@ class ClaudeProfiles(AccountProfiles):
         return await self.session_profile(CLAUDE)
 
     async def claude_limit_reached(self, profile: str, detail: str, *, subject_id=None, worker_id=None) -> None:
-        """Record that a profile reached a usage limit; if it is the selected one, move on."""
+        """Record that a profile reached a usage limit; if it is the selected one, move on. On a key
+        profile the kept key it used is marked refused or out of credit, and its next usable kept
+        key is put in use instead (claude_keys.after_limit): the profile is set aside only when it
+        has none, and a report that belongs to the key before the one in use changes nothing."""
+        config = self._profile_config(CLAUDE)
+        if api_key_file(config, profile) is not None:
+            from .claude_keys import after_limit
+            try:
+                outcome = await asyncio.to_thread(after_limit, config, profile, detail, now=self.clock())
+            except OSError as error:
+                logger.warning("The keys of Claude profile %s could not be read: %s", profile, error)
+                outcome = {}
+            if outcome.get("stale"):
+                return
+            switched = outcome.get("switched")
+            if switched:
+                old, new = switched["from"], switched["to"]
+                described = (f"in use by itself: {new['label']} ({new['mask']}), after {old['label']} "
+                             f"({old['mask']}) was refused or out of credit")
+
+                def record(c):
+                    self._record_profile_history(c, CLAUDE, "key", profile, reason=described)
+                    self._event(c, "claude.profile_key", "claude-profiles", {
+                        "profile": profile, "action": "switch", "label": new["label"], "mask": new["mask"],
+                        "previous": old["label"], "previous_mask": old["mask"], "detail": detail[:300]})
+                await self.db.write(record)
+                await self.refresh_claude_profiles()
+                return
         await self.profile_limit_reached(CLAUDE, profile, detail, worker_id=worker_id)
+
+    # The keys kept for the key profiles (claude_keys): the Claude tab's Keys, and taskctl backend claude-key.
+
+    async def claude_keys(self) -> dict[str, Any]:
+        """Each key profile's kept keys as they are shown (never the keys themselves)."""
+        from .claude_keys import list_keys
+        return {"profiles": await asyncio.to_thread(list_keys, self._profile_config(CLAUDE))}
+
+    async def claude_key_command(self, action: str, p: dict[str, Any]) -> dict[str, Any]:
+        """Keep a key for a key profile (`save`: profile, label, key, and use to use it at once),
+        use a kept one (`use`: profile, id), or forget one (`remove`: profile, id). The operator's
+        endpoint only (api), never a recorded command: the key is in no record, event or answer;
+        the profile's history names its label and mask. A key put in use ends a limit its profile
+        reached with another, from the profile's next reading, which follows at once."""
+        from .claude_keys import remove_key, save_key, use_key
+
+        config, now, profile = self._profile_config(CLAUDE), self.clock(), p.get("profile")
+        try:
+            if action == "save":
+                use = p.get("use", True)
+                if not isinstance(use, bool):
+                    raise ValueError("Expected use: true or false")
+                key = await asyncio.to_thread(save_key, config, profile, p.get("key"), p.get("label"), use=use, now=now)
+                verb = "kept and in use" if use else "kept"
+            elif action == "use":
+                key = await asyncio.to_thread(use_key, config, profile, p.get("id"), now=now)
+                verb = "in use"
+            elif action == "remove":
+                key = await asyncio.to_thread(remove_key, config, profile, p.get("id"))
+                verb = "forgotten" + (" (the profile has no key now)" if key["in_use"] else "")
+            else:
+                raise HubError("NOT_FOUND", "Expected save, use or remove", 404)
+        except ValueError as error:
+            raise HubError("INVALID_INPUT", str(error), 422) from error
+        described = f"{verb}: {key['label']} ({key['mask']})"
+
+        def record(c):
+            self._record_profile_history(c, CLAUDE, "key", profile, reason=described)
+            self._event(c, "claude.profile_key", "claude-profiles", {
+                "profile": profile, "action": action, "label": key["label"], "mask": key["mask"]})
+        await self.db.write(record)
+        await self.refresh_claude_profiles()
+        return await self.claude_keys()
 
     async def claude_usage_observed(self, profile: str, info: dict[str, Any]) -> None:
         """What Claude Code reported of a profile's usage window when its state changed (within the
@@ -144,6 +253,12 @@ class ClaudeProfiles(AccountProfiles):
         resets_at = int(resets) * 1000 if isinstance(resets, int) and resets > 0 else None
         await self.profile_usage_observed(CLAUDE, profile, [
             {"window": window, "status": status, "utilization": utilization, "resets_at": resets_at}])
+
+    async def claude_spend_observed(self, profile: str, info: dict[str, Any]) -> None:
+        """Dollars an API key profile's activation spent, as Claude Code priced its requests."""
+        usd = info.get("costUsd")
+        if isinstance(usd, (int, float)) and not isinstance(usd, bool):
+            await self.profile_spend_observed(CLAUDE, profile, float(usd))
 
     def _claude_profiles_hold(self, c) -> dict[str, Any] | None:
         return self._profiles_hold(c, CLAUDE)

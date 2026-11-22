@@ -134,7 +134,7 @@ async def test_groups_are_runs_of_the_import_order_so_none_reaches_a_member_thro
     assert report["ok"] and "split_groups" not in report and len(tooling.calls) == 4
     assert sorted(tooling.calls) == [pending[index * 200:(index + 1) * 200] for index in range(4)]
     assert sorted(module for part in recorded for module in part) == pending
-    # Round-robin groups, as on 11-08, reach members through the other groups.
+    # Round-robin groups reach members through the other groups.
     assert not (await Helper(imports).kernel_replay(Path("build"), pending[1::4], []))["ok"]
 
 

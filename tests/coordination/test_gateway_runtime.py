@@ -55,7 +55,7 @@ async def test_completion_inspection_is_one_authorized_current_view(project):
 
 
 async def test_a_task_file_without_a_domain_is_in_the_projects(tmp_path):
-    # TaskContract's own default domain is general, which failed 81 Lean publications in a day.
+    # TaskContract's own default domain is general, which would fail a Lean publication.
     initialize(tmp_path, ProjectConfig(domain="lean"))
     hub = synthetic_execution(Hub(tmp_path))
     try:
@@ -106,7 +106,7 @@ async def test_completion_inspection_says_who_may_request_it(project):
 
 async def test_a_missing_id_error_names_the_id_meant(project, monkeypatch):
     hub, task, attempt, runner = project
-    # Workers wrote 8-character prefixes, or invented the rest of an ID.
+    # A worker may write an 8-character prefix, or invent the rest of an ID.
     for written in (task["id"][:8], task["id"][:8] + "-0000-0000-0000-000000000000"):
         for completion in (False, True):
             with pytest.raises(HubError) as missing:

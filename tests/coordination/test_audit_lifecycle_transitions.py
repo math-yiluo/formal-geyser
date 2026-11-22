@@ -359,7 +359,7 @@ async def test_new_loss_after_terminal_repair_creates_new_obligation(case):
     first_payload = {"artifact_id": first, "reason": "First invalidation"}
     await command(hub, "artifact.withdraw", first_payload)
     original = await hub.task(task["id"])
-    requirement = {"task_id": task["id"], "task_revision": 1, "policy": "general.peer@1"}
+    requirement = {"task_id": task["id"], "task_revision": 1}
     assert not await hub.db.call(lambda c: hub._requirement(c, requirement))
     assert await hub.db.call(lambda c: hub._requirement_artifacts(c, [requirement])) == []
     repair_id = original["current_evidence"]["invalidations"][0]["repair_task_id"]
@@ -396,8 +396,8 @@ async def test_repair_preserves_maximum_original_conditions_without_admission_de
     prerequisite = await accepted(hub, author, run)
     task = await publish(hub, "Maximum original acceptance conditions",
                          constraints=["Original constraint " + str(index) for index in range(100)],
-                         requirements=[{"key": "original-" + str(index), "artifact_id": prerequisite,
-                                        "policy": "general.peer@1"} for index in range(128)])
+                         requirements=[{"key": "original-" + str(index), "artifact_id": prerequisite}
+                                       for index in range(128)])
     attempt = await claim(hub, task, run)
     result = await accepted(hub, attempt, run)
     original_conditions = await hub.db.call(lambda c: hub._conditions(c, hub._task(c, task["id"])))
@@ -420,11 +420,11 @@ async def test_original_requirement_loss_invalidates_later_completed_revision(ca
     original_input = await accepted(hub, author, run)
     current_input = await accepted(hub, author, run)
     task = await publish(hub, "Maintain original and current acceptance dependencies", requirements=[{
-        "key": "original-input", "artifact_id": original_input, "policy": "general.peer@1"}])
+        "key": "original-input", "artifact_id": original_input}])
     revised = await command(hub, "task.revise", {"task_id": task["id"], "revision": 1,
         "reason": "Change execution dependency while retaining original acceptance",
         "contract": {**task["contract"], "requirements": [{"key": "current-input",
-                     "artifact_id": current_input, "policy": "general.peer@1"}]}})
+                     "artifact_id": current_input}]}})
     attempt = await claim(hub, revised, run)
     result = await accepted(hub, attempt, run)
     await finish_ordinary(hub, task["id"], worker(attempt), artifact_ids=[result])
@@ -437,12 +437,17 @@ async def test_original_requirement_loss_invalidates_later_completed_revision(ca
 
 
 @pytest.mark.asyncio
-async def test_completion_requirements_propagate_without_artifact_dependency_edges(case):
+@pytest.mark.parametrize("retitled", [False, True])
+async def test_completion_requirements_propagate_without_artifact_dependency_edges(case, retitled):
     hub, _, run, _ = case
 
-    async def completed(title, requirements):
-        task = await publish(hub, title, requirements=requirements)
-        attempt = await claim(hub, task, run)
+    async def completed(title, requirements, retitle=False):
+        task = current = await publish(hub, title, requirements=requirements)
+        if retitle:  # It then closes at its second revision, and what requires it names the first.
+            current = await command(hub, "task.revise", {
+                "task_id": task["id"], "revision": 1, "reason": "A clearer title.",
+                "contract": {**task["contract"], "title": title + ", retitled"}})
+        attempt = await claim(hub, current, run)
         artifact_id = await accepted(hub, attempt, run)
         await finish_ordinary(hub, task["id"], worker(attempt), artifact_ids=[artifact_id])
         await quiet(hub, attempt)
@@ -450,9 +455,12 @@ async def test_completion_requirements_propagate_without_artifact_dependency_edg
 
     first, first_artifact = await completed("Completed source", [])
     second, second_artifact = await completed("Completion depends on source", [{
-        "key": "source-task", "task_id": first["id"], "task_revision": 1, "policy": "general.peer@1"}])
+        "key": "source-task", "task_id": first["id"], "task_revision": 1}], retitle=retitled)
     third, third_artifact = await completed("Completion depends on second task", [{
-        "key": "second-task", "task_id": second["id"], "task_revision": 1, "policy": "general.peer@1"}])
+        "key": "second-task", "task_id": second["id"], "task_revision": 1}])
+    unfinished = await publish(hub, "Unfinished work on the third task", requirements=[{
+        "key": "third-task", "task_id": third["id"], "task_revision": 1}])
+    await claim(hub, unfinished, run)
     # Isolate retained task-level dependency metadata from the artifact graph.
     # These generic storage fixtures assert no mathematical validity.
     await hub.db.call(lambda c: c.execute("UPDATE artifacts SET input_refs_json='[]' WHERE id IN (?,?)",
@@ -468,7 +476,11 @@ async def test_completion_requirements_propagate_without_artifact_dependency_edg
         repair = await hub.task(invalidation["repair_task_id"])
         assert repair["state"] == "ready" and repair["contract"]["requirements"] == []
         assert not await hub.db.call(lambda c: hub._requirement(c, {
-            "task_id": original["id"], "task_revision": 1, "policy": "general.peer@1"}))
+            "task_id": original["id"], "task_revision": 1}))
+    # The unfinished task names the third, whose completion fell with the first's: it is told.
+    assert await hub.db.call(lambda c: [tuple(row) for row in c.execute(
+        "SELECT state,wake_reason FROM continuations WHERE task_id=?", (unfinished["id"],))]) == [
+            ("reconsider", "artifact_withdrawn")]
 
 
 @pytest.mark.asyncio

@@ -78,7 +78,8 @@ def operation_tools() -> list[dict[str, Any]]:
                        "the verdict; publications lists candidate ids of your own task (yours or a co-executor's) "
                        "still on their way to the Library and holds once each one is published by the Integrator, "
                        "or rejected (in review or validation), deferred by the Integrator, withdrawn or superseded: "
-                       "you are told which; completion_declaration_id awaits its feedback if you declared it, else its "
+                       "you are told which; completion_declaration_id awaits its pending feedback if you declared it "
+                       "(with none pending, decide it with completion_finalize instead), else its "
                        "decision; answers lists the ids of questions you asked with talk_send, and external_response_id "
                        "is the id returned by request; a wait for an answer also ends at the project's answer deadline. "
                        "mode (all, the default, or any) combines all but subscriptions, each of which ends the wait by "
@@ -214,8 +215,6 @@ def operation_tools() -> list[dict[str, Any]]:
                   {**task_revision, "contract_path": contract_path,
                    "reason": {"type": "string", "minLength": 1}},
                   ["task_id", "revision", "reason", "contract_path"]),
-        _function("taskhub_subscribe", "Subscribe to bounded updates for a task or exact revision.",
-                  task_revision, ["task_id"]),
         _function("taskhub_sync", "Receive the notifications and directed messages not yet delivered, with your "
                   "task's current revision and state. It does not repeat the task text: read paths.task for that.",
                   {}, []),

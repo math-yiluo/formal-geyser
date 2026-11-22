@@ -15,6 +15,3 @@ build/
 
 # Local live workload state and external dependency checkouts
 live-runs/
-
-# Native checker scratch workspaces created by opt-in real checker tests
-/lc-*/

@@ -1,4 +1,4 @@
-"""Whether a rotated conversation kept the old one's working memory (TOKEN-PLAN §9.7)."""
+"""Whether a rotated conversation kept the old one's working memory."""
 from __future__ import annotations
 
 import json

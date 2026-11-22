@@ -3,15 +3,23 @@
 The harness starts this module in a cgroup of its own; the Claude Code CLI started here
 runs in it too. No credential is read or forwarded: the CLI uses the subscription sign-in stored
 under CLAUDE_CONFIG_DIR, every API-billing source is removed from its environment, and no
-prompt is sent until the CLI reports a subscription account.
+prompt is sent until the CLI reports a subscription account. An API key profile's activation
+(`apiKeyFile`) instead has the CLI read the profile's Claude Console key from its file itself,
+through `apiKeyHelper`, and sends nothing until the CLI reports that key as its credential. An
+OpenAI profile's activation (`openai`) starts a gateway for the session (openai_gateway) that runs
+the CLI's requests on OpenAI with the profile's key; the CLI reaches it with a token of the
+session's own, read the same way.
 """
 from __future__ import annotations
 
 import asyncio
 import hashlib
 import json
+import math
 import os
 import re
+import shlex
+import shutil
 import sys
 import threading
 import time
@@ -35,7 +43,13 @@ DENIED_TOOLS = ["Agent", "Task", "AskUserQuestion", "Skill", "SlashCommand"]
 RESULT_CHARS = 200000
 API_BILLING_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
 API_BILLING_KEYS = frozenset({"AWS_BEARER_TOKEN_BEDROCK", "CLAUDECODE"})
+# Claude Code starts each Bash command's shell with stdin from a socket it never writes or
+# closes, and adds its own `< /dev/null` only to commands without a heredoc or a `<`. It runs
+# this script in that shell before every command, so the command and all it starts read
+# /dev/null instead: a `grep` or `cat` left without a file ends at once instead of never.
+BASH_ENV_FILE = Path(__file__).with_name("claude_bash_env.sh")
 CLI_ENVIRONMENT = {
+    "CLAUDE_ENV_FILE": str(BASH_ENV_FILE),
     "CLAUDE_CODE_PROJECT_DIR_NAME": PROJECT_DIR_NAME,
     "BASH_DEFAULT_TIMEOUT_MS": NO_LIMIT_MS,
     "BASH_MAX_TIMEOUT_MS": NO_LIMIT_MS,
@@ -56,6 +70,15 @@ CLI_ENVIRONMENT = {
 # Final assistant errors that stop dispatch to Claude workers (see faults.ACCOUNT_HOLDS).
 ACCOUNT_ERRORS = {"authentication_failed": "claudeSignInRequired", "billing_error": "claudeUsageLimit",
                   "rate_limit": "claudeUsageLimit"}
+# On an API key profile: a refused key, or one whose organization has no credit left, sets the
+# profile aside; a rate limit (the organization's request rate, which Claude Code already waited
+# out and retried) ends only its turn.
+API_KEY_ERRORS = {"authentication_failed": "claudeApiKeyUnusable", "billing_error": "claudeApiKeyUnusable"}
+# What Claude Code reports as its credential's source when apiKeyHelper supplied the key.
+API_KEY_SOURCE = "apiKeyHelper"
+# How often Claude Code reads an API key profile's key file again (and at once after a 401 or
+# 403), so a new key reaches running conversations within a minute.
+API_KEY_REFRESH_MS = "60000"
 
 
 class BridgeError(RuntimeError):
@@ -130,8 +153,47 @@ def usage_totals(usage: dict[str, Any] | None) -> dict[str, int]:
             "cachedInputTokens": read, "cacheCreationInputTokens": created, "outputTokens": output}
 
 
+def cost_reading(result: Any) -> float | None:
+    """The dollars a result reports for the session, as Claude Code prices its requests: the
+    larger of its total and the sum of its per-model costs (both the session's ledger, like the
+    token counts); None without either."""
+    def amount(value: Any) -> float | None:
+        return float(value) if (isinstance(value, (int, float)) and not isinstance(value, bool)
+                                and math.isfinite(value) and value >= 0) else None
+    readings = [reading for reading in [amount(getattr(result, "total_cost_usd", None))] if reading is not None]
+    models = getattr(result, "model_usage", None)
+    if isinstance(models, dict):
+        costs = [amount(counts.get("costUSD")) for counts in models.values() if isinstance(counts, dict)]
+        if any(cost is not None for cost in costs):
+            readings.append(sum(cost for cost in costs if cost is not None))
+    return max(readings) if readings else None
+
+
 def _add(left: dict[str, int], right: dict[str, int]) -> dict[str, int]:
     return {key: left.get(key, 0) + right.get(key, 0) for key in set(left) | set(right)}
+
+
+def ledger_growth(reading: dict[str, int], baseline: dict[str, int] | None,
+                  pending: dict[str, int] | None = None) -> dict[str, int] | None:
+    """This activation's share of a result's usage.
+
+    A result reports Claude Code's cost ledger, and a resumed session restores the ledger it saved
+    (when it finds it), so the reading can hold every earlier activation of the session.
+    `baseline` is the last result's reading, which the session record keeps, and `pending` what
+    turns ended without a result have counted since. The ledger restored holds the baseline and,
+    if Claude Code saved it before such a turn ended, the pending tokens too: the reading less the
+    larger floor it covers is this activation's. A reading below the baseline in any count means
+    the ledger started afresh, so all of it is this activation's. With no baseline (a record that
+    keeps no reading) the reading cannot be split and counts for nothing beyond the turn's
+    messages.
+    """
+    if baseline is None:
+        return None
+    for floor in (_add(baseline, pending or {}), baseline):
+        keys = set(reading) | set(floor)
+        if all(reading.get(key, 0) >= floor.get(key, 0) for key in keys):
+            return {key: reading.get(key, 0) - floor.get(key, 0) for key in keys}
+    return dict(reading)
 
 
 def _rule(tool: str, path: Path, *, tree: bool = False) -> str:
@@ -140,9 +202,11 @@ def _rule(tool: str, path: Path, *, tree: bool = False) -> str:
 
 
 def settings_for(*, workspace: Path, home: Path, allowed_domains: list[str],
-                 protected: Sequence[str] = ()) -> dict[str, Any]:
+                 protected: Sequence[str] = (), api_key: Path | None = None) -> dict[str, Any]:
     """Permission rules and the OS sandbox for one session; nothing is loaded from files.
-    Nothing reads the sign-in or the `protected` paths (native_permissions.protected_reads)."""
+    Nothing reads the sign-in, the `protected` paths (native_permissions.protected_reads) or an
+    API key's directory. With `api_key`, Claude Code itself runs `cat` on that file for the key
+    whenever it needs one (outside the sandbox, which only its commands run in)."""
     allow = [*READ_TOOLS, "TodoWrite", f"mcp__{SERVER}__taskhub_actions", f"mcp__{SERVER}__taskhub_call",
              "Bash", _rule("Edit", workspace, tree=True)]
     network: dict[str, Any] = {"deniedDomains": list(LOCAL_HOSTS)}
@@ -153,8 +217,11 @@ def settings_for(*, workspace: Path, home: Path, allowed_domains: list[str],
     named = [domain for domain in allowed_domains if domain != "*"]
     if named:
         network["allowedDomains"] = named
-    denied = [Path(path) for path in dict.fromkeys([str(home / ".credentials.json"), *protected])]
+    keys = [str(api_key.parent)] if api_key is not None else []
+    denied = [Path(path) for path in dict.fromkeys([str(home / ".credentials.json"), *protected, *keys])]
+    helper = {"apiKeyHelper": "cat " + shlex.quote(str(api_key))} if api_key is not None else {}
     return {
+        **helper,
         "permissions": {
             "allow": allow,
             "deny": [*(_rule("Read", path, tree=path.is_dir()) for path in denied), *DENIED_TOOLS],
@@ -172,11 +239,11 @@ def settings_for(*, workspace: Path, home: Path, allowed_domains: list[str],
 def shown_schema(spec: dict[str, Any]) -> dict[str, Any]:
     """The input schema Claude Code is shown for a TaskHub tool, and checks input against.
 
-    Claude Code refuses input that fails this schema before the bridge sees it. Claude often
-    writes an operation's fields beside `operation`, or `arguments` as a JSON string (88 refused
-    calls in a day of the pilot), so taskhub_call is shown a lenient copy and gateway_call
-    restores the exact shape. The session record keeps the exact definitions, which the
-    runner's catalog check compares with its own; only what Claude Code is shown differs.
+    Claude Code refuses input that fails this schema before the bridge sees it. Claude often writes
+    an operation's fields beside `operation`, or `arguments` as a JSON string, so taskhub_call is
+    shown a lenient copy and gateway_call restores the exact shape. The session record keeps the
+    exact definitions, which the runner's catalog check compares with its own; only what Claude Code
+    is shown differs.
     """
     schema = deepcopy(spec.get("inputSchema") or {"type": "object", "properties": {}})
     if spec.get("name") != "taskhub_call":
@@ -323,9 +390,13 @@ class Peer:
 
 
 class Turn:
-    def __init__(self, turn_id: str, base: dict[str, int]):
+    def __init__(self, turn_id: str, base: dict[str, int], ledger: dict[str, int] | None = None,
+                 pending: dict[str, int] | None = None):
         self.id = turn_id
         self.base = dict(base)
+        # The session's last cost-ledger reading and what was counted since (ledger_growth).
+        self.ledger = dict(ledger) if ledger is not None else None
+        self.pending = dict(pending or {})
         self.messages: dict[str, dict[str, int]] = {}
         self.reported = 0
         self.interrupt_reason: str | None = None
@@ -338,6 +409,12 @@ class Bridge:
         self.sdk = sdk
         self.peer: Peer | None = None
         self.home = Path(os.environ.get("CLAUDE_CONFIG_DIR", "")).expanduser()
+        # An API key profile's key file, or on an OpenAI profile the gateway token's file; None on a
+        # subscription profile.
+        self.api_key: Path | None = None
+        # On an OpenAI profile, the session's gateway (openai_gateway) and its token's directory.
+        self.gateway: Any = None
+        self.gateway_directory: Path | None = None
         self.client: Any = None
         self.session: dict[str, Any] | None = None
         self.record: dict[str, Any] | None = None
@@ -391,6 +468,10 @@ class Bridge:
         actual = await self._cli_version(params.get("cliPath"))
         if expected and actual != expected:
             raise BridgeError(f"Claude Code {actual or 'of unknown version'} does not match the audited {expected}")
+        api_key = params.get("apiKeyFile")
+        if api_key is not None and (not isinstance(api_key, str) or not Path(api_key).is_absolute()):
+            raise BridgeError("apiKeyFile must name an API key file by its absolute path")
+        self.api_key = Path(api_key) if api_key is not None else None
         workspace = Path(params["cwd"]).resolve()
         self.workspace, self.params = workspace, params
         now = int(time.time() * 1000)
@@ -399,7 +480,7 @@ class Bridge:
             session_id = str(uuid4())
             record = {"format": 1, "session_id": session_id, "created_at": now, "cwd": str(workspace),
                       "source": None, "tools": list(params.get("tools") or []), "turns": [],
-                      "usage": usage_totals(None)}
+                      "usage": usage_totals(None), "ledger": usage_totals(None), "cost_usd": 0.0}
             launch = {"session_id": session_id}
             history: dict[str, Any] = {"id": session_id, "turns": []}
         else:
@@ -412,15 +493,57 @@ class Bridge:
         self.session = {"id": session_id, "launch": launch}
         self.record = record
         try:
+            if params.get("openai") is not None:
+                await self._start_gateway(params["openai"], session_id)
             await self._connect(launch)
         except BaseException:
             # Nothing was sent; stop Claude Code now rather than at the harness's close.
             self._closing.set()
             if self._lifecycle is not None:
                 await asyncio.gather(self._lifecycle, return_exceptions=True)
+            await self._stop_gateway()
             raise
         write_session(self.home, record)
-        return {"thread": history, "model": params.get("model") or "claude-default"}
+        return {"thread": history, "model": self._model() or "claude-default"}
+
+    def _model(self) -> str | None:
+        """The model Claude Code is started with: on an OpenAI profile, the gateway's."""
+        return self.gateway.settings.model if self.gateway is not None else self.params.get("model")
+
+    async def _start_gateway(self, openai: Any, session_id: str) -> None:
+        """The session's OpenAI gateway, and the token Claude Code reaches it with: a file in a
+        directory of the session's own that no sandboxed command may read (settings_for), which
+        Claude Code reads through apiKeyHelper as it would a Console key."""
+        from .openai_gateway import GatewaySettings, OpenAIGateway
+
+        if self.api_key is not None:
+            raise BridgeError("An activation bills either a Console API key or an OpenAI key, not both")
+        if not isinstance(openai, dict):
+            raise BridgeError("openai must describe the profile's OpenAI gateway")
+        try:
+            settings = GatewaySettings.from_params(
+                openai, session_id=session_id, effort=self.params.get("effort"),
+                store_path=session_path(self.home, session_id).with_name(session_id + ".openai.jsonl"))
+        except (TypeError, ValueError) as exc:
+            raise BridgeError(str(exc)) from exc
+        directory = Path("/tmp") / ("tbg-" + session_id.replace("-", "")[:12])
+        shutil.rmtree(directory, ignore_errors=True)
+        directory.mkdir(mode=0o700, parents=True)
+        gateway = OpenAIGateway(settings)
+        token = directory / "token"
+        descriptor = os.open(token, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
+        with os.fdopen(descriptor, "w", encoding="utf-8") as handle:
+            handle.write(gateway.token + "\n")
+        self.gateway, self.gateway_directory, self.api_key = gateway, directory, token
+        await gateway.start()
+
+    async def _stop_gateway(self) -> None:
+        gateway, directory = self.gateway, self.gateway_directory
+        self.gateway = self.gateway_directory = None
+        if gateway is not None:
+            await gateway.close()
+        if directory is not None:
+            shutil.rmtree(directory, ignore_errors=True)
 
     def _options(self, launch: dict[str, Any]) -> Any:
         params, workspace = self.params, self.workspace
@@ -432,9 +555,14 @@ class Bridge:
         temporary.mkdir(mode=0o700, parents=True, exist_ok=True)
         environment = {**CLI_ENVIRONMENT, "CLAUDE_CONFIG_DIR": str(self.home),
                        "CLAUDE_CODE_TMPDIR": str(temporary)}
-        protected = [path for path in params.get("denyRead") or [] if isinstance(path, str) and Path(path).is_absolute()]
+        if self.api_key is not None:
+            environment["CLAUDE_CODE_API_KEY_HELPER_TTL_MS"] = API_KEY_REFRESH_MS
+        if self.gateway is not None:
+            environment.update(self.gateway.environment())
+        protected =[path for path in params.get("denyRead") or [] if isinstance(path, str) and Path(path).is_absolute()]
         settings = settings_for(workspace=workspace, home=self.home,
-                                allowed_domains=list(params.get("allowedDomains") or []), protected=protected)
+                                allowed_domains=list(params.get("allowedDomains") or []), protected=protected,
+                                api_key=self.api_key)
         options: dict[str, Any] = {
             "cwd": str(workspace), "tools": list(tools),
             "allowed_tools": [name for name in tools if name not in WRITE_TOOLS]
@@ -450,8 +578,8 @@ class Bridge:
             "stderr": self.stderr.append,
             **launch,
         }
-        if params.get("model"):
-            options["model"] = params["model"]
+        if self._model():
+            options["model"] = self._model()
         if params.get("effort"):
             options["effort"] = params["effort"]
         if params.get("cliPath"):
@@ -459,7 +587,8 @@ class Bridge:
         return self.sdk.ClaudeAgentOptions(**options)
 
     async def _connect(self, launch: dict[str, Any]) -> None:
-        """Start Claude Code and confirm a subscription account before anything is sent."""
+        """Start Claude Code and confirm a subscription account, or on an API key profile the
+        profile's key, before anything is sent."""
         self.client = self.sdk.ClaudeSDKClient(self._options(launch))
         self._connected = asyncio.get_running_loop().create_future()
         # connect() and disconnect() share one task: the SDK's task group is bound to it.
@@ -468,6 +597,14 @@ class Bridge:
         info = await self.client.get_server_info() or {}
         account = info.get("account") if isinstance(info, dict) else None
         account = account if isinstance(account, dict) else {}
+        if self.api_key is not None:
+            # No key in the file (or none Claude Code could read) leaves no source at all.
+            if account.get("apiKeySource") != API_KEY_SOURCE:
+                source = "token for the session's OpenAI gateway" if self.gateway is not None else \
+                    "Console API key from this profile's key file"
+                raise BridgeError(f"Claude Code has no {source} "
+                                  f"(its credential: {account.get('apiKeySource') or 'none'})", "claudeApiKeyUnusable")
+            return
         if account.get("apiKeySource") not in {None, "none"} or not account.get("subscriptionType"):
             raise BridgeError("Claude Code is not signed in with a subscription account; API billing is disabled",
                               "claudeSubscriptionRequired" if account.get("apiKeySource") not in {None, "none"}
@@ -576,7 +713,8 @@ class Bridge:
         parts = params.get("input") or []
         text = "".join(part.get("text", "") for part in parts if isinstance(part, dict) and part.get("type") == "text")
         assert self.record is not None
-        turn = Turn(str(uuid4()), self.record.get("usage") or usage_totals(None))
+        turn = Turn(str(uuid4()), self.record.get("usage") or usage_totals(None), self.record.get("ledger"),
+                    self.record.get("ledger_pending"))
         # Recorded before the prompt exists, so the session record always names the running turn.
         self.record["turns"].append({"id": turn.id, "prompt_sha256": prompt_digest(text), "status": "inProgress",
                                      "started_at": int(time.time() * 1000)})
@@ -624,6 +762,9 @@ class Bridge:
         assert self.record is not None
         # Durable before it is reported: a later activation never reports a lower total.
         self.record["usage"] = total
+        if turn.ledger is not None:
+            # Kept in case this turn ends without a result; a result's reading replaces it.
+            self.record["ledger_pending"] = _add(turn.pending, spent)
         write_session(self.home, self.record)
         await self._notify("thread/tokenUsage/updated", {"turnId": turn.id,
                                                          "tokenUsage": {"total": total, "last": last}})
@@ -669,9 +810,13 @@ class Bridge:
     async def _system(self, turn: Turn, message: Any) -> None:
         data = message.data if isinstance(message.data, dict) else {}
         if message.subtype == "init":
-            if data.get("apiKeySource") not in {None, "none"}:
+            if self.api_key is not None and data.get("apiKeySource") != API_KEY_SOURCE:
+                await self._turn_error(turn, "claudeApiKeyUnusable",
+                                       "Claude Code is not using this profile's Console API key")
+                await self._interrupt({}, "billing")
+            elif self.api_key is None and data.get("apiKeySource") not in {None, "none"}:
                 await self._turn_error(turn, "claudeSubscriptionRequired",
-                                       "Claude Code selected an API key; API billing is disabled")
+                                       "Claude Code selected an API key; API billing is disabled on this profile")
                 await self._interrupt({}, "billing")
             expected = self.params.get("cliVersion")
             actual = data.get("claude_code_version")
@@ -687,8 +832,11 @@ class Bridge:
             return  # Subagents are disabled; never attribute their text to this turn.
         if getattr(message, "error", None):
             text = "".join(getattr(block, "text", "") for block in message.content if hasattr(block, "text"))
-            await self._turn_error(turn, ACCOUNT_ERRORS.get(message.error),
-                                   text or f"Claude Code reported {message.error}")
+            errors = API_KEY_ERRORS if self.api_key is not None else ACCOUNT_ERRORS
+            if self.gateway is not None and self.gateway.last_error and errors.get(message.error):
+                # OpenAI's own words, not Claude Code's rendering of the gateway's answer.
+                text = "OpenAI: " + self.gateway.last_error
+            await self._turn_error(turn, errors.get(message.error), text or f"Claude Code reported {message.error}")
         if message.usage:
             key = message.message_id or message.uuid or str(len(turn.messages))
             counts = usage_totals(message.usage)
@@ -732,6 +880,10 @@ class Bridge:
         await self._notify("account/rateLimit", {
             "status": info.status, "rateLimitType": getattr(info, "rate_limit_type", None),
             "utilization": getattr(info, "utilization", None), "resetsAt": info.resets_at})
+        if self.api_key is not None:
+            # A Console key has no plan windows: Claude Code waits out a 429 and retries it, and
+            # one it gives up on ends only that turn (API_KEY_ERRORS).
+            return
         overage = info.rate_limit_type == "overage" or raw.get("errorCode") == "credits_required"
         if info.status == "rejected" or overage:
             resets = info.resets_at or info.overage_resets_at
@@ -745,14 +897,21 @@ class Bridge:
                 await self._interrupt({}, "usage_limit")
 
     async def _result(self, turn: Turn, result: Any) -> tuple[str, dict[str, Any] | None]:
-        final = usage_totals(result.usage)
+        # Both counts are Claude Code's cost ledger, which may include earlier activations.
+        reading = usage_totals(result.usage)
         if isinstance(result.model_usage, dict) and result.model_usage:
             modeled = usage_totals(None)
             for counts in result.model_usage.values():
                 modeled = _add(modeled, usage_totals(counts))
-            if modeled["totalTokens"] > final["totalTokens"]:
-                final = modeled
-        await self._usage(turn, final)
+            if modeled["totalTokens"] > reading["totalTokens"]:
+                reading = modeled
+        await self._usage(turn, ledger_growth(reading, turn.ledger, turn.pending))
+        assert self.record is not None
+        if reading["totalTokens"] > 0:  # A result without counts leaves the kept reading.
+            self.record["ledger"] = reading
+            self.record.pop("ledger_pending", None)
+            write_session(self.home, self.record)
+        await self._cost(turn, result)
         if result.subtype == "success" and not result.is_error:
             return "completed", None
         detail = "; ".join(result.errors or []) or result.result or result.subtype
@@ -760,6 +919,32 @@ class Bridge:
         if result.api_error_status:
             error["status"] = result.api_error_status
         return "failed", error
+
+    async def _cost(self, turn: Turn, result: Any) -> None:
+        """Report, on an API key profile, the dollars this activation spent. A result's cost is the
+        session's ledger, restored on resume like its token counts: the growth over the reading the
+        record keeps is this activation's, and a reading below it means the ledger started afresh.
+        Every profile keeps the reading, so a conversation moved onto a key is charged only from
+        then on; a record that keeps no reading charges nothing until it has one. On an OpenAI
+        profile Claude Code cannot price the model: the gateway's count of what OpenAI's responses
+        cost at the configured prices since the last report is the turn's."""
+        reading = cost_reading(result)
+        assert self.record is not None
+        previous = self.record.get("cost_usd")
+        if reading is not None:
+            self.record["cost_usd"] = reading
+            write_session(self.home, self.record)
+        if self.gateway is not None:
+            spent = self.gateway.take_spent()
+            if spent > 0:
+                await self._notify("account/cost", {"turnId": turn.id, "costUsd": spent})
+            return
+        if (reading is None or self.api_key is None or isinstance(previous, bool)
+                or not isinstance(previous, (int, float))):
+            return
+        spent = reading - previous if reading >= previous else reading
+        if spent > 0:
+            await self._notify("account/cost", {"turnId": turn.id, "costUsd": spent})
 
     async def close(self) -> None:
         turn = self.turn
@@ -769,6 +954,7 @@ class Bridge:
         self._closing.set()
         if self._lifecycle is not None:
             await asyncio.gather(self._lifecycle, return_exceptions=True)
+        await self._stop_gateway()
 
 
 def load_sdk() -> Any:

@@ -8,7 +8,7 @@ from uuid import uuid4
 import httpx
 import pytest
 
-from formal_geyser.bootstrap_pins import LEAN_VERSION, pinned_versions
+from formal_geyser.bootstrap_pins import BASELINES, LEAN_VERSION, pinned_versions
 from formal_geyser.bootstrap_runtime import NOT_READY
 from formal_geyser.coordination.api import create_app
 from formal_geyser.coordination.errors import HubError
@@ -69,7 +69,8 @@ async def task_and_run(case):
     return task, run
 
 
-@pytest.mark.parametrize("failure", ["missing", "preparing", "failed", "pins", "cache_receipt", "olean", "compiler", "approval", "environment_roots"])
+@pytest.mark.parametrize("failure", ["missing", "preparing", "failed", "pins", "other_baseline", "cache_receipt",
+                                     "olean", "compiler", "approval", "environment_roots"])
 async def test_start_requires_current_ready_cache_and_matching_approval(ready, failure):
     case = ready
     if failure == "missing":
@@ -78,6 +79,9 @@ async def test_start_requires_current_ready_cache_and_matching_approval(ready, f
         atomic_json(case.path, {**case.state, "state": failure})
     elif failure == "pins":
         atomic_json(case.path, {**case.state, "pins": {**pinned_versions(), "mathlib_commit": "0" * 40}})
+    elif failure == "other_baseline":
+        # A supported baseline, but not the one this instance's cache and compiler were prepared for.
+        atomic_json(case.path, {**case.state, "pins": BASELINES[1].pins()})
     elif failure == "cache_receipt":
         Path(case.cache["receipt_path"]).unlink()
     elif failure == "olean":
@@ -269,3 +273,16 @@ async def test_prepared_files_are_rechecked_when_markers_change_and_each_minute(
     with pytest.raises(HubError) as rejected:
         await case.hub.next_assignment(run["id"])
     assert rejected.value.code == NOT_READY
+
+
+async def test_workers_are_told_the_pinned_packages_of_the_environment(ready):
+    from formal_geyser.bootstrap_runtime import native_environment
+
+    plain = native_environment(ready.state)
+    assert "packages" not in plain and "pinned packages" not in plain["instruction"]
+    entry = {"name": "Extra", "commit": "e" * 40, "roots": ["Extra.A"], "source_root": "/cache/packages/Extra",
+             "library_root": "/cache/package-builds/Extra/.lake/build/lib/lean", "source_sha256": "a" * 64}
+    told = native_environment({**ready.state, "cache": {**ready.cache, "packages": [entry]}})
+    assert told["packages"] == [{"name": "Extra", "commit": "e" * 40, "roots": ["Extra.A"],
+                                 "source_root": "/cache/packages/Extra"}]
+    assert told["instruction"].startswith(plain["instruction"]) and "pinned packages" in told["instruction"]

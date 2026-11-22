@@ -87,7 +87,7 @@ async def review(hub, attempt, verdict="approve", **changes):
 async def wait_for(hub, attempt, artifact_id):
     return await legacy_wait(hub, {
         "checkpoint": {"summary": "Candidate staged; awaiting independent publication.", "next_action": "Use peer feedback before continuing.", "input_refs": []},
-        "predicate": {"requirements": [{"key": "candidate", "artifact_id": artifact_id, "policy": "general.peer@1"}]},
+        "predicate": {"publications": [artifact_id]},
     }, worker_actor(attempt))
 
 
@@ -252,7 +252,7 @@ async def test_declarer_waits_for_the_feedback_and_the_feedback_giver_for_the_de
     await command(hub, "task.complete.feedback", {"declaration_id": declaration["id"], "conditions": [],
         "checkpoint": {"summary": "No unmet condition found.", "next_action": "Wait for the decision."}}, worker_actor(b))
     assert await continuation_state(hub, declarer["continuation_id"]) == "eligible"
-    # Worker 1098 in the Linux pilot: its own feedback must not end its wait.
+    # The feedback giver's own feedback does not end its wait.
     giver = await wait_on_declaration(hub, b, declaration["id"])
     await quiet(hub, b)
     assert await continuation_state(hub, giver["continuation_id"]) == "waiting"
@@ -260,6 +260,32 @@ async def test_declarer_waits_for_the_feedback_and_the_feedback_giver_for_the_de
     await command(hub, "task.complete.finalize", {"declaration_id": declaration["id"], "decision": "continue",
         "reason": "One condition deserves another look."}, worker_actor(resumed))
     assert await continuation_state(hub, giver["continuation_id"]) == "eligible"
+
+
+async def test_a_wait_on_a_declaration_that_would_hold_at_once_is_refused(hub):
+    # A sole executor's declaration has no feedback to wait for: such a wait would hold at once.
+    task, run = await publish(hub), await start(hub)
+    a = await claim(hub, task, run)
+    candidate = await stage(hub, a)
+    await machine(hub, candidate)
+    await review(hub, await select_review(hub, candidate["review_task_id"], run["id"]))
+    conditions = await hub.db.call(lambda c: hub._conditions(c, hub._task(c, task["id"])))
+    declaration = await command(hub, "task.complete.declare", {"task_id": task["id"], "revision": task["revision"], "evidence": {
+        key: {"artifact_ids": [candidate["artifact_id"]], "explanation": "The exact accepted result satisfies: " + value}
+        for key, value in conditions.items()}}, worker_actor(a))
+    assert declaration["feedback_worker_id"] is None
+    with pytest.raises(HubError) as error:
+        await wait_on_declaration(hub, a, declaration["id"])
+    assert error.value.code == "COMPLETION_DECIDE" and "completion_finalize" in error.value.message
+    other = await claim(hub, await publish(hub, "Another task"), run)
+    with pytest.raises(HubError) as error:
+        await wait_on_declaration(hub, other, declaration["id"])
+    assert error.value.code == "COMPLETION_NOT_OWN"
+    await command(hub, "task.complete.finalize", {"declaration_id": declaration["id"], "decision": "continue",
+        "reason": "One condition deserves another look."}, worker_actor(a))
+    with pytest.raises(HubError) as error:
+        await wait_on_declaration(hub, a, declaration["id"])
+    assert error.value.code == "COMPLETION_SETTLED"
 
 
 async def test_both_current_executors_maintain_task_with_version_cas(hub):
@@ -309,7 +335,7 @@ async def test_negative_feedback_resumes_original_author_and_retires_reviewer(hu
     task, run = await publish(hub), await start(hub)
     a = await claim(hub, task, run)
     candidate_a = await stage(hub, a)
-    wait_a = await wait_for(hub, a, candidate_a["artifact_id"])
+    wait_a = await legacy_wait(hub, {"reason": "Await the review."}, worker_actor(a))
     await quiet(hub, a)
     b = await select_review(hub, candidate_a["review_task_id"], run["id"])
     await review(hub, b, "request_changes")
@@ -317,11 +343,9 @@ async def test_negative_feedback_resumes_original_author_and_retires_reviewer(hu
     resumed = await hub.next_assignment(run["id"])
     assert resumed["worker_id"] == a["worker_id"]
     assert resumed["resume_reason"] == "peer_review_received"
-    packet = await hub.context(a["worker_id"])
-    assert packet["resume_requirements"][0]["satisfied"] is False
     assert (await hub.artifact(candidate_a["artifact_id"]))["status"] == "rejected"
     assert next(item for item in await hub.list_continuations() if item["id"] == wait_a["continuation_id"])["state"] == "resumed"
-    await wait_for(hub, resumed, candidate_a["artifact_id"])
+    await legacy_wait(hub, {"reason": "Await the next review."}, worker_actor(resumed))
     await quiet(hub, resumed)
     with pytest.raises(HubError) as retired:
         await claim(hub, await hub.task(task["id"]), run, b["worker_id"])
@@ -397,10 +421,9 @@ async def test_affiliated_review_gets_a_new_reviewer_and_preserves_the_peer_conv
     with pytest.raises(HubError) as error:
         await command(hub, "task.join", {"task_id": unrelated["id"], "revision": 1}, worker_actor(peer))
     assert error.value.code == "FORBIDDEN"  # TaskHub assigns tasks; a worker cannot join one.
-    await command(hub, "task.subscribe", {"task_id": unrelated["id"]}, worker_actor(peer))
-    same_team_packet = await hub.context(peer["worker_id"])
-    assert same_team_packet["context_epoch"] == host_packet["context_epoch"]
-    assert same_team_packet["task"]["id"] == task["id"]
+    with pytest.raises(HubError) as error:  # No such operation: a wait on a task is a pause's subscription.
+        await command(hub, "task.subscribe", {"task_id": unrelated["id"]}, worker_actor(peer))
+    assert error.value.code == "UNKNOWN_COMMAND"
     await legacy_wait(hub, {"reason": "Preserve original work while considering an independent task."}, worker_actor(peer))
     await quiet(hub, peer)
     # A worker paused mid-task is not idle: the independent task gets a new worker at once.

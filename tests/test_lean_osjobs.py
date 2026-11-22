@@ -156,8 +156,7 @@ async def test_time_spent_suspended_does_not_count_against_the_timeout(tmp_path)
 
 
 async def test_a_groups_processes_are_the_first_the_kernel_ends_and_stay_within_its_memory_bounds(tmp_path):
-    # On the pilot on 2026-11-09 the memory ran out with every process scored alike, and the
-    # kernel ended TaskHub, the largest, and every worker with it.
+    # When memory runs out, the kernel ends a job's processes before TaskHub and its workers.
     group = JobGroup(memory_max=512 * 2**20, swap_max=256 * 2**20)
     try:
         assert (group.path / "memory.max").read_text().strip() == str(512 * 2**20)

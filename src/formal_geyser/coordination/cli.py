@@ -11,6 +11,7 @@ import subprocess
 import sys
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Annotated, Any
 from uuid import uuid4
@@ -20,7 +21,7 @@ import tomli_w
 import typer
 import uvicorn
 
-from .. import allocator, cgroups
+from .. import allocator, cgroups, offload
 from .api import ProjectOwner, create_app
 from .config import initialize, load_config
 from .errors import HubError
@@ -235,13 +236,23 @@ def init(
     codex_executable: Annotated[str | None, typer.Option(
         "--codex-executable", help="Existing supported native Codex binary for a new Lean instance; no installation.")
     ] = None,
+    lean_lock: Annotated[Path | None, typer.Option(
+        "--lean-lock", help="A lean-environment.lock.json naming the Lean/Mathlib baseline and any pinned packages "
+                            "of a new Lean instance; by default the one in --from-library, else the default baseline.")
+    ] = None,
 ):
     """Create an instance; Lean instances also prepare their pinned shared dependencies."""
     def create():
         root = (directory or ctx.obj.root).resolve()
         load_plugin(domain)
-        if from_library is not None and domain != "lean":
-            raise ValueError("--from-library requires --domain lean")
+        if (from_library is not None or lean_lock is not None) and domain != "lean":
+            raise ValueError("--from-library and --lean-lock require --domain lean")
+        if domain == "lean":
+            # Before anything is created: an unusable lock leaves no half-made instance behind.
+            from formal_geyser.bootstrap import seed_lock
+
+            seed_lock(from_library.expanduser().resolve() if from_library is not None else None,
+                      lean_lock.expanduser().resolve() if lean_lock is not None else None)
         codex_config = CodexConfig(home=str(codex_home) if codex_home is not None else None)
         if domain == "lean":
             from formal_geyser.bootstrap_codex import select_bootstrap_codex
@@ -259,7 +270,7 @@ def init(
             from formal_geyser.bootstrap import prepare_project
 
             async def prepare(hub):
-                return await prepare_project(hub, from_library=from_library,
+                return await prepare_project(hub, from_library=from_library, lean_lock=lean_lock,
                     progress=lambda message: typer.echo(message, err=True))
             try:
                 result["initialization"] = asyncio.run(_local(Settings(root), prepare))
@@ -288,10 +299,39 @@ def export_core_command(
     _emit(_perform(lambda: export_core(ctx.obj.root, destination)))
 
 
+@app.command("vendor-package")
+def vendor_package_command(
+    checkout: Annotated[Path, typer.Argument(help="A local checkout of the other library, at the commit to keep.")],
+    library: Annotated[Path, typer.Argument(help="The directory of the Library's sources, as --from-library names it.")],
+    name: Annotated[str, typer.Option(help="The package's name, which names its directory under external/.")],
+    repository: Annotated[str, typer.Option(help="Where the checkout comes from: https://github.com/OWNER/NAME.")],
+    root: Annotated[list[str], typer.Option(help="A module the Library may import; repeat the option for more.")],
+    source_directory: Annotated[str, typer.Option(help="Where the package's modules start in its repository.")] = "",
+    lean_options: Annotated[str | None, typer.Option(
+        help="The Lean options the package is compiled with, as a JSON object; by default those of its "
+             "lakefile.toml.")] = None,
+):
+    """Copy the import closure of the root modules from a local checkout into LIBRARY/external/NAME,
+    unchanged, and print the package's entry for the Library's lean-environment.lock.json. Fetches
+    nothing; the instance initialized from LIBRARY then needs no repository but Mathlib's."""
+    from ..bootstrap import vendor_package
+
+    def copy():
+        options = json.loads(lean_options) if lean_options is not None else None
+        return vendor_package(checkout, library, name=name, repository=repository, roots=list(root),
+                              source_directory=source_directory, options=options).document()
+    _emit(_perform(copy))
+
+
 @app.command("import-core")
 def import_core_command(
     ctx: typer.Context,
     bundle: Annotated[Path, typer.Argument(help="A directory export-core wrote.")],
+    migrated: Annotated[bool, typer.Option(
+        "--migrated", help="The instance was initialized from a Library the operator made of the bundle's "
+                           "(another Lean/Mathlib baseline, or any other revision): it is taken as it is, "
+                           "and nothing is compared with the bundle's.")
+    ] = False,
 ):
     """Seed this fresh instance with another's core, with the service stopped. Initialize it first
     from the bundle's library/ (init --domain lean --from-library BUNDLE/library); no run starts."""
@@ -300,7 +340,7 @@ def import_core_command(
             raise ValueError("Import locally while the service is stopped; --url is not supported")
         from .core_transfer import import_core
 
-        return asyncio.run(_local(ctx.obj, lambda hub: import_core(hub, bundle)))
+        return asyncio.run(_local(ctx.obj, lambda hub: import_core(hub, bundle, migrated=migrated)))
     _emit(_perform(run))
 
 
@@ -309,9 +349,9 @@ def keep_worker_numbers_command(
     ctx: typer.Context,
     bundle: Annotated[Path, typer.Argument(help="The bundle this instance was seeded from.")],
 ):
-    """For an instance seeded before carried tasks kept their numbers, with the service stopped:
-    each carried task that had a worker keeps its number X for its first executor, Worker X, and
-    the workers are renumbered to match."""
+    """For a seeded instance whose carried tasks did not keep their numbers, with the service
+    stopped: each carried task that had a worker keeps its number X for its first executor,
+    Worker X, and the workers are renumbered to match."""
     def run():
         if ctx.obj.url:
             raise ValueError("Renumber locally while the service is stopped; --url is not supported")
@@ -327,6 +367,9 @@ def prepare_instance(
     from_library: Annotated[Path | None, typer.Option(
         "--from-library", help="Initial source directory, only before the baseline is frozen.")
     ] = None,
+    lean_lock: Annotated[Path | None, typer.Option(
+        "--lean-lock", help="The Lean environment lock, only before the initial Library is frozen.")
+    ] = None,
 ):
     """Finish or verify pinned Lean initialization while the local service is stopped."""
     def prepare():
@@ -335,7 +378,7 @@ def prepare_instance(
         from formal_geyser.bootstrap import prepare_project
 
         async def run(hub):
-            return await prepare_project(hub, from_library=from_library,
+            return await prepare_project(hub, from_library=from_library, lean_lock=lean_lock,
                 progress=lambda message: typer.echo(message, err=True))
         return asyncio.run(_local(ctx.obj, run))
     _emit(_perform(prepare))
@@ -550,15 +593,13 @@ def serve(
         bind_host = "127.0.0.1" if host == "localhost" else host
         if not is_loopback(bind_host):
             raise ValueError("The operator service must bind a loopback IP address")
-        load_config(ctx.obj.root)
+        loaded = load_config(ctx.obj.root)
         cgroups.root()  # Workers' process trees need it: a system without one fails at once.
         raise_open_files_limit()  # Every worker's process holds pipes.
-        # The coordination thread runs many short SQLite statements, each releasing the
-        # interpreter lock; taking it back can wait a whole switch interval while another
-        # thread runs Python (the agents' tool work). At the default 5 ms, a 0.3 s admission
-        # pass took 5 to 20 s on a busy service. Measured on the pilot's VM, a 200-statement
-        # callback beside three busy threads took 2.2 s at 0.5 ms and 0.84 s at 0.2 ms, while
-        # those threads did about a fifth less work.
+        # The coordination thread runs many short SQLite statements, each releasing the interpreter
+        # lock; taking it back can wait a whole switch interval while another thread runs Python
+        # (the agents' tool work). At the default 5 ms, a short admission pass can take many times
+        # as long on a busy service; a shorter interval lets it take the lock back sooner.
         sys.setswitchinterval(float(os.environ.get("TASKHUB_SWITCH_INTERVAL", SWITCH_INTERVAL)))
         config = uvicorn.Config(
             create_app(ctx.obj.root, resume_runs=resume, stall_watchdog=True, environment_holds=True,
@@ -571,7 +612,12 @@ def serve(
             access_log=False,
         )
         server = uvicorn.Server(config)
-        asyncio.run(server.serve())
+        # Workspace snapshots run in these processes, outside TaskHub's interpreter lock.
+        offload.configure(loaded.coordination.bookkeeping_processes)
+        try:
+            asyncio.run(server.serve())
+        finally:
+            offload.shutdown()
 
     _perform(start)
 
@@ -644,17 +690,6 @@ def workers_pause_after_turn(ctx: typer.Context, worker_id: str,
 def workers_resume(ctx: typer.Context, worker_id: str, run_id: Annotated[str | None, typer.Option()] = None):
     """Resume one worker or reviewer; in a paused run it continues only its own current work."""
     _emit(_perform(lambda: _command(ctx, "worker.resume", {"worker_id": worker_id, "run_id": run_id}, drive=True)))
-
-
-@workers_app.command("import-history")
-def workers_import_history(
-    ctx: typer.Context,
-    worker_id: str,
-    task: Annotated[list[str], typer.Option("--task", help="A task title, most recent first; repeat for each.")],
-):
-    """Record the tasks a worker carried over from another project executed there, so that
-    assignment decisions see them as its previous tasks."""
-    _emit(_perform(lambda: _command(ctx, "worker.import_history", {"worker_id": worker_id, "tasks": task})))
 
 
 @workers_app.command("rotation")
@@ -931,9 +966,34 @@ def backend_rotation_summary(ctx: typer.Context):
 
 @backend_app.command("rotation-memory")
 def backend_rotation_memory(ctx: typer.Context):
-    """Whether new conversations after rotations kept the old ones' working memory: per rotation
-    and by mode, compared with Test 2's figures after compaction."""
+    """Whether new conversations after rotations kept the old ones' working memory."""
     _emit(_perform(lambda: _query(ctx, "rotation_memory_report", "/v1/runtime/rotation/memory")))
+
+
+@backend_app.command("new-worker-rotation")
+def backend_new_worker_rotation(
+    ctx: typer.Context,
+    mode: Annotated[str, typer.Argument(help="conservative, aggressive, or project to leave new workers to the "
+                                             "assignment plan and the project mode")],
+):
+    """Choose the rotation mode every worker created from now on gets as its own, for all its turns."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_new_worker_rotation", {
+        "mode": None if mode == "project" else mode})))
+
+
+@backend_app.command("rotation-context")
+def backend_rotation_context(
+    ctx: typer.Context,
+    backend: Annotated[str, typer.Argument(help="codex or claude")],
+    tokens: Annotated[str, typer.Argument(help="Context size in tokens (20000 to 1000000), or project to "
+                                               "return to project.toml's size or the default")],
+):
+    """Choose the context size at which an aggressive worker's conversation on this backend is asked
+    to rotate, from each conversation's next activation on."""
+    if tokens != "project" and not (tokens.isascii() and tokens.isdigit()):
+        raise typer.BadParameter("Expected a whole number of tokens, or project", param_hint="TOKENS")
+    _emit(_perform(lambda: _command(ctx, "runtime.set_rotation_context", {
+        "backend": backend, "tokens": None if tokens == "project" else int(tokens)})))
 
 
 @backend_app.command("rotation")
@@ -946,11 +1006,21 @@ def backend_rotation(
     _emit(_perform(lambda: _command(ctx, "runtime.set_rotation_mode", {"mode": mode})))
 
 
+@backend_app.command("usage-recording")
+def backend_usage_recording(
+    ctx: typer.Context,
+    mode: Annotated[str, typer.Argument(help="live (each usage sample as it comes), turn (a turn's samples "
+                                             "when it ends), off (none), or project for project.toml's")],
+):
+    """Choose how much of the agents' token usage TaskHub records, from their next samples on."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_usage_recording", {"mode": None if mode == "project" else mode})))
+
+
 @backend_app.command("waker-model")
 def backend_waker_model(
     ctx: typer.Context,
     model: Annotated[str, typer.Argument(help="Codex model for wake decisions")],
-    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh or max")],
+    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh, max or ultra")],
 ):
     """Use this model for the wake decisions started from now on."""
     _emit(_perform(lambda: _command(ctx, "runtime.set_waker_model", {"model": model, "effort": effort})))
@@ -960,10 +1030,53 @@ def backend_waker_model(
 def backend_decision_model(
     ctx: typer.Context,
     model: Annotated[str, typer.Argument(help="Codex model for assignment and recruitment decisions")],
-    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh or max")],
+    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh, max or ultra")],
 ):
     """Use this cheap model for the assignment and recruitment decisions started from now on."""
     _emit(_perform(lambda: _command(ctx, "runtime.set_decision_model", {"model": model, "effort": effort})))
+
+
+@backend_app.command("claude-key")
+def backend_claude_key(
+    ctx: typer.Context,
+    profile: Annotated[str, typer.Argument(
+        help="A Claude profile named in claude.api_key_profiles or claude.openai_profiles")],
+    remove: Annotated[bool, typer.Option("--remove", help="Delete the profile's key instead")] = False,
+    label: Annotated[str | None, typer.Option(
+        "--label", help="The name the Claude tab shows for the key (default: when it was stored)")] = None,
+):
+    """Store the key a Claude key profile bills, read from standard input (typed without echo at a
+    terminal), and use it; or delete the key it uses: a Claude Console API key for a profile in
+    claude.api_key_profiles, an OpenAI API key for one in claude.openai_profiles. The key is also
+    kept among the profile's keys, which the Claude tab lists and switches between (claude_keys).
+    Claude Code reads a Console key file again within a minute and the OpenAI gateway reads its
+    key file for every request, so running conversations change keys too; nothing restarts, and
+    the key is never printed or sent to TaskHub. A limit the old key reached ends with the new
+    one. Run it as the service's user."""
+    import getpass
+
+    from .claude_keys import save_key
+    from .claude_profiles import api_key_file, key_provider
+
+    def store() -> dict[str, Any]:
+        config = load_config(ctx.obj.root).claude
+        path = api_key_file(config, profile)
+        if path is None:
+            raise ValueError(f"{profile!r} is not named in claude.api_key_profiles or claude.openai_profiles "
+                             "(or claude.home is unset)")
+        path.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        path.parent.chmod(0o700)
+        if remove:
+            path.unlink(missing_ok=True)
+            return {"profile": profile, "key_file": str(path), "stored": False}
+        kind = "OpenAI API key" if key_provider(config, profile) == "openai" else "Claude Console API key"
+        text = getpass.getpass(kind + ": ") if sys.stdin.isatty() else sys.stdin.read()
+        now = int(time.time() * 1000)
+        name = label or "Stored " + datetime.now(timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        # Written whole in one step (mkstemp makes it 0600): Claude Code never reads half a key.
+        kept = save_key(config, profile, text, name, use=True, now=now)
+        return {"profile": profile, "key_file": str(path), "stored": True, "label": kept["label"]}
+    _emit(_perform(store))
 
 
 @run_app.command("list")

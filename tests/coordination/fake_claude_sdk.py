@@ -11,11 +11,11 @@ from dataclasses import dataclass, field
 from typing import Any
 from uuid import uuid4
 
-__version__ = "0.2.163"
+__version__ = "0.2.181"
 
 
 class _cli_version:  # noqa: N801 - stands in for the claude_agent_sdk._cli_version module
-    __cli_version__ = "2.1.286"
+    __cli_version__ = "2.1.323"
 
 
 @dataclass
@@ -142,11 +142,17 @@ class ClaudeAgentOptions:
 
 
 SUBSCRIPTION = {"subscriptionType": "max", "apiKeySource": "none", "tokenSource": "claude.ai"}
-STATE: dict[str, Any] = {"scenario": "complete", "account": dict(SUBSCRIPTION), "clients": []}
+# What Claude Code reports with a Console key from apiKeyHelper: no subscription.
+KEYED = {"apiKeySource": "apiKeyHelper"}
+# "restored": what the "ledger" scenario's cost ledger held before its turn (None: a result without counts).
+# "cost": the dollars the "priced" scenario's result reports for the session (total, per model).
+STATE: dict[str, Any] = {"scenario": "complete", "account": dict(SUBSCRIPTION), "clients": [], "restored": {},
+                         "cost": (0.75, {"claude-test": 0.5, "claude-haiku": 0.25})}
 
 
 def select(name: str, account: dict[str, Any] | None = None) -> None:
-    STATE.update(scenario=name, account=dict(SUBSCRIPTION) if account is None else account, clients=[])
+    STATE.update(scenario=name, account=dict(SUBSCRIPTION) if account is None else account, clients=[],
+                 restored={}, cost=(0.75, {"claude-test": 0.5, "claude-haiku": 0.25}))
 
 
 class ClaudeSDKClient:
@@ -211,7 +217,7 @@ def _usage(input_tokens: int, output_tokens: int, cached: int = 0) -> dict[str, 
 
 
 def _init(**data: Any) -> SystemMessage:
-    return SystemMessage("init", {"apiKeySource": "none", "claude_code_version": "2.1.286",
+    return SystemMessage("init", {"apiKeySource": "none", "claude_code_version": "2.1.323",
                                   "model": "claude-test", **data})
 
 
@@ -254,5 +260,88 @@ async def api_key(client: ClaudeSDKClient, prompt: dict[str, Any]):
     yield ResultMessage(subtype="error_during_execution", is_error=True)
 
 
+def _keyed_init() -> SystemMessage:
+    """The init message with the credential source the selected account reports."""
+    return _init(apiKeySource=STATE["account"].get("apiKeySource", "none"))
+
+
+async def priced(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """One request, and a result that reports the session's cost (STATE["cost"])."""
+    yield _keyed_init()
+    yield AssistantMessage([TextBlock("Done.")], usage=_usage(100, 10), message_id="msg_" + uuid4().hex,
+                           uuid=str(uuid4()))
+    total, models = STATE["cost"]
+    yield ResultMessage(usage=_usage(100, 10), total_cost_usd=total, result="done", uuid=str(uuid4()),
+                        model_usage={name: {"inputTokens": 50, "outputTokens": 5, "costUSD": cost}
+                                     for name, cost in models.items()})
+
+
+async def credit(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """The Console organization has no credit left: how Claude Code 2.1.323 reports it."""
+    yield _keyed_init()
+    yield AssistantMessage([TextBlock("Credit balance is too low")], error="billing_error", uuid=str(uuid4()))
+    yield ResultMessage(subtype="success", is_error=True, result="Credit balance is too low", api_error_status=400)
+
+
+async def throttled(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """Requests above the organization's rate, which Claude Code retried until it gave up."""
+    yield _keyed_init()
+    yield RateLimitEvent(RateLimitInfo("rejected", rate_limit_type="five_hour", resets_at=1790000000))
+    yield AssistantMessage([TextBlock("Rate limited; try again later")], error="rate_limit", uuid=str(uuid4()))
+    yield ResultMessage(subtype="success", is_error=True, result="Rate limited", api_error_status=429)
+
+
+async def gateway(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """On an OpenAI profile: one request to the session's gateway, as Claude Code makes it (the
+    base URL from its environment, the token from its apiKeyHelper), whose answer it shows; the
+    result prices the request as Claude Code would (wrongly, for a model it does not know)."""
+    import json
+    import shlex
+    from pathlib import Path
+
+    import httpx
+
+    yield _keyed_init()
+    token = Path(shlex.split(json.loads(client.options.settings)["apiKeyHelper"])[1]).read_text().strip()
+    async with httpx.AsyncClient(base_url=client.options.env["ANTHROPIC_BASE_URL"]) as http:
+        response = await http.post("/v1/messages?beta=true", headers={"x-api-key": token}, json={
+            "model": client.options.model, "max_tokens": 1000, "stream": False,
+            "messages": [{"role": "user", "content": prompt["message"]["content"]}]})
+    STATE["gateway"] = response
+    answer = response.json()
+    if response.status_code != 200:
+        yield AssistantMessage([TextBlock(answer["error"]["message"])], error="billing_error"
+                               if "credit balance" in answer["error"]["message"].lower() else "unknown",
+                               uuid=str(uuid4()))
+        yield ResultMessage(subtype="success", is_error=True, result=answer["error"]["message"])
+        return
+    counts = answer["usage"]
+    yield AssistantMessage([TextBlock(block["text"]) for block in answer["content"] if block["type"] == "text"],
+                           usage=counts, message_id=answer["id"], uuid=str(uuid4()))
+    yield ResultMessage(usage=counts, total_cost_usd=0.0013, result="done", uuid=str(uuid4()))
+
+
+def _plus(*counts: dict[str, int]) -> dict[str, int]:
+    return {key: sum(count.get(key, 0) for count in counts) for count in counts for key in count}
+
+
+async def ledger(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """One request (160 tokens). The result reports the cost ledger, as Claude Code does: what it
+    restored (STATE["restored"]), the request, and 5 output tokens no message showed."""
+    yield _init()
+    own = _usage(100, 10, 50)
+    yield AssistantMessage([TextBlock("Done.")], usage=own, message_id="msg_" + uuid4().hex, uuid=str(uuid4()))
+    restored = STATE["restored"]
+    if restored is None:
+        yield ResultMessage(result="done", uuid=str(uuid4()))
+        return
+    reading = _plus(restored, own, _usage(0, 5))
+    modeled = {"inputTokens": reading["input_tokens"], "outputTokens": reading["output_tokens"],
+               "cacheReadInputTokens": reading["cache_read_input_tokens"],
+               "cacheCreationInputTokens": reading["cache_creation_input_tokens"]}
+    yield ResultMessage(usage=reading, model_usage={"claude-test": modeled}, result="done", uuid=str(uuid4()))
+
+
 SCENARIOS = {"complete": complete, "drain": drain, "overage": overage, "warning": warning, "api_key": api_key,
-             "no_start": complete}
+             "ledger": ledger, "no_start": complete, "priced": priced, "credit": credit, "throttled": throttled,
+             "gateway": gateway}

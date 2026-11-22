@@ -75,7 +75,7 @@ async def machine(case, verdict_name):
 
 
 async def waiting_consumer(case):
-    """A worker of another task that waits for the provider's candidate to be accepted. Other
+    """A worker of another task that waits for the provider's candidate to be validated. Other
     assignments made meanwhile are kept in `case.assigned`."""
     consumer_task = await command(case.hub, "task.publish", {"contract": {
         "title": "Consumer", "objective": "Use the provider document.", "acceptance_policy": POLICY}})
@@ -90,8 +90,7 @@ async def waiting_consumer(case):
         raise AssertionError("The consumer task was not assigned")
     await legacy_wait(case.hub, {
         "checkpoint": {"summary": "Waiting for the provider.", "next_action": "Use its document."},
-        "predicate": {"requirements": [{"key": "provider", "artifact_id": case.candidate["artifact_id"],
-                                        "policy": POLICY}]}}, worker(consumer))
+        "predicate": {"validations": [case.candidate["artifact_id"]]}}, worker(consumer))
     await quiet(case.hub, consumer)
     return consumer
 

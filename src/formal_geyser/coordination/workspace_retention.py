@@ -1,13 +1,10 @@
 """Retiring long-idle workers, and reclaiming the workspaces of retired ones.
 
-A reviewer is a fresh worker for one review, retired once that review ends, and the hub never
-runs a retired worker again. In the Linux pilot their workspaces held 41 of the 51 GB of all
-workspaces after three days: each kept a full copy of the Library, and many had installed
-Python packages to read PDFs. Ordinary workers were never retired: new tasks start with new
-workers, about 11 an hour, and three days later 723 of them held 44 GB. So an ordinary worker
-with nothing of its own left (no task, no membership of an open task, no continuation, saved
-turn, message or feedback owed, and no open task it published) is retired once it has had no
-attempt for IDLE_RETIREMENT_MS.
+A reviewer is a fresh worker for one review, retired once that review ends, and the hub never runs a
+retired worker again. New tasks start with new workers, so ordinary workers accumulate too: an
+ordinary worker with nothing of its own left (no task, no membership of an open task, no
+continuation, saved turn, message or feedback owed, and no open task it published) is retired once
+it has had no attempt for IDLE_RETIREMENT_MS.
 
 A retired worker's workspace snapshot holds everything in its workspace but `.private`. Once
 the workspace is shown to be exactly that stored snapshot (read again in full: every file
@@ -25,7 +22,6 @@ base until something reads them again.
 """
 from __future__ import annotations
 
-import asyncio
 import json
 import logging
 import os
@@ -34,8 +30,8 @@ import time
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
+from . import pools
 from .library_rest import at_rest, read_record, record_path, rest_workspace, rested_snapshot
-from .storage import collected_thread_call
 
 logger = logging.getLogger(__name__)
 
@@ -51,11 +47,10 @@ KEPT_ENTRIES = frozenset({".private", ".git", ".taskhub-integration"})
 PYTHON_MARKERS = ("pyvenv.cfg", "CACHEDIR.TAG")
 # Scratch in `.private`: the shells' temporary directory and rendered PDF pages.
 SCRATCH = frozenset({"tmp"})
-# A worker without an attempt for this long has its Library copy rested (library_rest). Each
-# worker resumed after a rest has it written back (about 42k files in the Linux pilot), so a
-# worker between turns of ordinary work keeps it.
+# A worker without an attempt for this long has its Library copy rested (library_rest). Each worker
+# resumed after a rest has it written back, so a worker between turns of ordinary work keeps it.
 REST_AFTER_MS = 2 * 3_600_000
-# Workspaces rested in one pass: each is read in full first (about 270 MB in the Linux pilot).
+# Workspaces rested in one pass: each is read in full first.
 REST_BATCH = 30
 
 WORKSPACE_RETENTION_SCHEMA = """
@@ -268,10 +263,10 @@ class WorkspaceRetention:
         if retired:
             logger.info("Retired %d workers idle for %d hours or more", len(retired), IDLE_RETIREMENT_MS // 3_600_000)
         registered = await self.db.read(lambda c: {row[0] for row in c.execute("SELECT id FROM workers")})
-        if removed := await asyncio.to_thread(self._remove_unregistered, registered):
+        if removed := await pools.run(pools.MAINTENANCE, self._remove_unregistered, registered):
             logger.info("Removed %d empty workspaces left by rolled-back worker registrations", removed)
         rows = await self.db.read(lambda c: [(row[0], row[1]) for row in c.execute(RECLAIMABLE, (limit,))])
-        done = await asyncio.to_thread(self._reclaim, rows) if rows else []
+        done = await pools.run(pools.MAINTENANCE, self._reclaim, rows) if rows else []
         if done:
             now = self.clock()
             await self.db.call(lambda c: c.executemany(
@@ -295,12 +290,12 @@ class WorkspaceRetention:
         workers = self.state_dir / "workers"
         # Per worker, its last activity when its workspace was last read without being rested.
         unrested: dict[str, int] = self.__dict__.setdefault("_unrested_workspaces", {})
-        found = await asyncio.to_thread(lambda: [
+        found = await pools.run(pools.MAINTENANCE, lambda: [
             (worker_id, active) for worker_id, active in found
             if unrested.get(worker_id) != active and not at_rest(workers / worker_id / "work")][:limit])
         if not found:
             return []
-        kept = await asyncio.to_thread(self._literature_in_workspaces)
+        kept = await pools.run(pools.MAINTENANCE, self._literature_in_workspaces)
         done = []
         for worker_id, active in found:
             try:
@@ -326,7 +321,8 @@ class WorkspaceRetention:
             if row is None:
                 return 0, 0
             base_commit = row[0]
-            base_snapshot = await collected_thread_call(self._repository().snapshot, base_commit, self.blobs)
+            base_snapshot = await pools.collected(pools.MAINTENANCE, self._repository().snapshot, base_commit,
+                                                  self.blobs)
             work = self.workspace(worker_id).resolve()
-            return await collected_thread_call(rest_workspace, self.blobs, work, base_commit, base_snapshot,
-                                               kept, self.clock())
+            return await pools.collected(pools.MAINTENANCE, rest_workspace, self.blobs, work, base_commit,
+                                         base_snapshot, kept, self.clock())

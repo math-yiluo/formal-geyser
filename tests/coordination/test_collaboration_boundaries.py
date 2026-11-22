@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from formal_geyser.coordination.collaboration import completion_requirement, standing_requirements
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.models import Actor, Command, Role
 from formal_geyser.coordination.monitoring import read_database
@@ -101,8 +102,7 @@ async def test_partial_publication_does_not_satisfy_task_completion_dependency(h
     assert (await hub.artifact(candidate["id"]))["accepted"]
     assert (await hub.task(host["id"]))["state"] != "done"
     consumer = await publish(hub, "Consumer of the completed task", requirements=[{
-        "key": "complete-result", "task_id": host["id"], "task_revision": host["revision"],
-        "policy": host["contract"]["acceptance_policy"]}])
+        "key": "complete-result", "task_id": host["id"], "task_revision": host["revision"]}])
     with pytest.raises(HubError) as missing:
         await claim(hub, consumer, run)
     assert missing.value.code == "PREREQUISITES_MISSING"
@@ -110,49 +110,259 @@ async def test_partial_publication_does_not_satisfy_task_completion_dependency(h
     observed = next(task for task in snapshot["tasks"] if task["id"] == consumer["id"])
     assert not observed["requirements_satisfied"]
     partial_consumer = await publish(hub, "Consumer of the explicit partial artifact", requirements=[{
-        "key": "component", "artifact_id": candidate["id"], "policy": host["contract"]["acceptance_policy"]}])
+        "key": "component", "artifact_id": candidate["id"]}])
     assert (await claim(hub, partial_consumer, run)).attempt_id
 
 
-async def legacy_publish(hub, monkeypatch, title, **contract):
-    """Publish as the hub did until 2026-10-22, when an objective could be only a file name."""
-    with monkeypatch.context() as patched:
-        patched.setattr(type(hub), "_require_contract_text", staticmethod(lambda contract: None))
-        return await publish(hub, title, objective="objective.md", **contract)
-
-
-async def name_target(hub, task, **changes):
-    """The publisher's corrected contract, with the objective's text."""
-    contract = {**task["contract"], "objective": "Produce and review a bounded software record.", **changes}
-    return await command(hub, "task.revise", {"task_id": task["id"], "revision": task["revision"], "contract": contract,
-                                              "reason": "The corrected contract names its target."})
-
-
-async def test_a_first_revision_that_named_no_target_is_not_the_original_contract(hub, monkeypatch):
-    # Worker 318's accepted proof could not complete its task: the task's first revision, and the
-    # dependency revision that one pinned, had stored "objective.md" as their objective.
+async def test_monitoring_reads_a_requirement_on_a_task_as_the_hub_does(hub):
+    # Monitoring does not ask for a candidate recorded as completing the task, which none is: a
+    # requirement on a task is met on the dashboard once the task is done.
     await publish(hub, "Task 0")  # Completing it would stop the project.
-    host = await name_target(hub, await legacy_publish(hub, monkeypatch, "Shared producer"))
-    policy = host["contract"]["acceptance_policy"]
-    consumer = await legacy_publish(hub, monkeypatch, "Consumer", requirements=[
-        {"key": "result", "task_id": host["id"], "task_revision": 1, "policy": policy}])
-    consumer = await name_target(hub, consumer, requirements=[
-        {"key": "result", "task_id": host["id"], "task_revision": host["revision"], "policy": policy}])
-    pinned = await publish(hub, "Consumer pinned to the first revision", requirements=[
-        {"key": "result", "task_id": host["id"], "task_revision": 1, "policy": policy}])
+    host = await publish(hub, "Shared producer")
+    consumer = await publish(hub, "Consumer", requirements=[
+        {"key": "result", "task_id": host["id"], "task_revision": host["revision"]}])
     run = await start(hub)
-    for task in (host, consumer):
-        author = await claim(hub, task, run)
-        candidate = await command(hub, "artifact.stage", file_payload(
-            hub, author, kind="record", data={"result": task["contract"]["title"]}), author)
-        await machine_accept(hub, candidate)
-        await peer_accept(hub, candidate, run)
-        conditions = await hub.db.call(lambda c, task_id=task["id"]: hub._conditions(c, hub._task(c, task_id)))
-        assert conditions["objective"] == task["contract"]["objective"] and "current-objective" not in conditions
-        await finish_ordinary(hub, task["id"], author, artifact_ids=[candidate["id"]])
-        await quiet(hub, author)
-        assert (await hub.task(task["id"]))["state"] == "done"
-    assert (await claim(hub, pinned, run)).attempt_id  # Revision 1 of the producer means its revision 2.
+
+    def observed():
+        return next(task for task in read_database(hub.root, run["id"])["tasks"] if task["id"] == consumer["id"])
+    assert not observed()["requirements_satisfied"]
+    author = await claim(hub, host, run)
+    candidate = await command(hub, "artifact.stage", file_payload(
+        hub, author, kind="record", data={"result": "The shared record"}), author)
+    await machine_accept(hub, candidate)
+    await peer_accept(hub, candidate, run)
+    assert not observed()["requirements_satisfied"]  # Accepted, but its task is not completed.
+    await finish_ordinary(hub, host["id"], author, artifact_ids=[candidate["id"]])
+    await quiet(hub, author)
+    assert (await hub.task(host["id"]))["state"] == "done"
+    assert observed()["requirements_satisfied"] and not observed()["blocked_reasons"]
+    assert (await claim(hub, consumer, run)).attempt_id
+
+
+async def closed_on_anothers_result(hub, run):
+    """A producer closed on its own accepted record, and a summary task closed on that same record:
+    the record, the producer and the summary."""
+    producer, summary = await publish(hub, "Producer"), await publish(hub, "Summary of the producer")
+    author = await claim(hub, producer, run)
+    candidate = await command(hub, "artifact.stage", file_payload(
+        hub, author, kind="record", data={"result": "The shared record"}), author)
+    await machine_accept(hub, candidate)
+    await peer_accept(hub, candidate, run)
+    await finish_ordinary(hub, producer["id"], author, artifact_ids=[candidate["id"]])
+    await quiet(hub, author)
+    closer = await claim(hub, summary, run)
+    await finish_ordinary(hub, summary["id"], closer, artifact_ids=[candidate["id"]])
+    await quiet(hub, closer)
+    assert (await hub.task(summary["id"]))["state"] == "done"
+    return candidate, producer, summary
+
+
+def needs(task):
+    return {"key": "result", "task_id": task["id"], "task_revision": task["revision"]}
+
+
+async def test_a_task_completed_with_another_tasks_result_meets_the_requirements_that_name_it(hub):
+    # A completion that cites no result of its own task is itself what meets a requirement on that
+    # task, while the results it cites stand (completion_requirement).
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    pending = await publish(hub, "Summary still open")
+    early = await publish(hub, "Early consumer", requirements=[needs(pending)])
+
+    def observed(task):
+        return next(row for row in read_database(hub.root, run["id"])["tasks"] if row["id"] == task["id"])
+
+    def met(requirement):
+        return hub.db.call(lambda c: hub._requirement(c, requirement))
+    assert not await met(needs(pending)) and not observed(early)["requirements_satisfied"]
+    candidate, producer, summary = await closed_on_anothers_result(hub, run)
+    # The producer's completion cites its own result: its artifact is what meets a requirement on it.
+    assert await hub.db.call(lambda c: hub._results_meeting(c, needs(producer))) == [candidate["id"]]
+    consumer = await publish(hub, "Consumer", requirements=[needs(summary)])
+    assert await met(needs(summary)) and observed(consumer)["requirements_satisfied"]
+    cited = await hub.db.call(lambda c: completion_requirement(c, needs(summary)))
+    assert cited["artifact_ids"] == [candidate["id"]] and cited["library"] == []
+    # The attempt binds what the completion cites, and so does what it stages.
+    follower = await claim(hub, consumer, run)
+    [shown] = (await hub.context(follower.worker_id))["requirements"]
+    assert shown["satisfied"] and shown["artifact_ids"] == [candidate["id"]] and shown["completion"] == cited
+    built = await command(hub, "artifact.stage", file_payload(
+        hub, follower, kind="record", data={"result": "Built on the summary"}), follower)
+    assert candidate["id"] in (await hub.artifact(built["id"]))["input_refs"]
+    # A cited result withdrawn: the completion no longer stands, for this requirement either; what
+    # was built on it is withdrawn with it, and the consumer's executor reconsiders.
+    await command(hub, "artifact.withdraw", {"artifact_id": candidate["id"], "reason": "The record was wrong."})
+    assert not await met(needs(summary)) and not observed(consumer)["requirements_satisfied"]
+    assert (await hub.artifact(built["id"]))["status"] == "withdrawn"
+    waits = await hub.db.call(lambda c: [tuple(row) for row in c.execute(
+        "SELECT state,wake_reason FROM continuations WHERE task_id=? AND preferred_worker=?",
+        (consumer["id"], follower.worker_id))])
+    assert waits == [("reconsider", "artifact_withdrawn")]
+
+
+async def test_a_requirement_on_a_first_revision_is_met_by_the_later_completion_of_its_task(hub):
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    definitions = await publish(hub, "Definitions", constraints=["Leave every published file unchanged."])
+    consumer = await publish(hub, "Consumer of the definitions", requirements=[needs(definitions)])
+
+    def observed():
+        return next(row for row in read_database(hub.root, run["id"])["tasks"] if row["id"] == consumer["id"])
+
+    def met():
+        return hub.db.call(lambda c: hub._requirement(c, needs(definitions)))
+    author = await claim(hub, definitions, run)
+    candidate = await command(hub, "artifact.stage", file_payload(
+        hub, author, kind="record", data={"result": "The definitions"}), author)
+    await machine_accept(hub, candidate)
+    await peer_accept(hub, candidate, run)
+    revised = await command(hub, "task.revise", {
+        "task_id": definitions["id"], "revision": 1, "reason": "A review found that one published file must be corrected.",
+        "contract": {**definitions["contract"], "constraints": ["Leave every published file unchanged, with one exception."]}})
+    assert revised["revision"] == 2 and (await hub.artifact(candidate["id"]))["status"] == "accepted"
+    await quiet(hub, author)  # The revision ended its attempt; it goes on at the second revision.
+    again = await command(hub, "task.claim", {"task_id": definitions["id"], "revision": 2,
+                                              "worker_id": author.worker_id, "run_id": run["id"]})
+    closer = Actor(role=Role.WORKER, worker_id=author.worker_id, attempt_id=again["id"],
+                   fencing_token=again["fencing_token"])
+    assert not await met()
+    await finish_ordinary(hub, definitions["id"], closer, artifact_ids=[candidate["id"]])
+    await quiet(hub, closer)
+    assert (await hub.task(definitions["id"]))["state"] == "done"
+    # No result of the current revision exists; the completion answers for the first revision.
+    assert await hub.db.call(lambda c: hub._results_meeting(c, needs(definitions))) == []
+    assert await met() and observed()["requirements_satisfied"]
+    follower = await claim(hub, consumer, run)
+    [shown] = (await hub.context(follower.worker_id))["requirements"]
+    assert shown["satisfied"] and shown["artifact_ids"] == [candidate["id"]]
+    # The consumer closes as well: the requirement of its first contract is among its conditions.
+    built = await command(hub, "artifact.stage", file_payload(
+        hub, follower, kind="record", data={"result": "Built on the definitions"}), follower)
+    await machine_accept(hub, built)
+    await peer_accept(hub, built, run)
+    await finish_ordinary(hub, consumer["id"], follower, artifact_ids=[built["id"]])
+    await quiet(hub, follower)
+    assert (await hub.task(consumer["id"]))["state"] == "done"
+
+
+async def test_a_first_requirement_repointed_to_a_later_revision_is_met_through_the_current_one(hub):
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    definitions = await publish(hub, "Definitions")
+    repointed = await publish(hub, "Consumer re-pointed under the same key", requirements=[needs(definitions)])
+    renamed = await publish(hub, "Consumer re-pointed under another key", requirements=[needs(definitions)])
+    author = await claim(hub, definitions, run)
+    await command(hub, "task.revise", {
+        "task_id": definitions["id"], "revision": 1, "reason": "The definitions are needed for a narrower case.",
+        "contract": {**definitions["contract"], "objective": "Produce and review a bounded record, narrower."}})
+    await quiet(hub, author)
+    again = await command(hub, "task.claim", {"task_id": definitions["id"], "revision": 2,
+                                              "worker_id": author.worker_id, "run_id": run["id"]})
+    closer = Actor(role=Role.WORKER, worker_id=author.worker_id, attempt_id=again["id"],
+                   fencing_token=again["fencing_token"])
+    candidate = await command(hub, "artifact.stage", file_payload(
+        hub, closer, kind="record", data={"result": "The narrower definitions"}), closer)
+    await machine_accept(hub, candidate)
+    await peer_accept(hub, candidate, run)
+    await finish_ordinary(hub, definitions["id"], closer, artifact_ids=[candidate["id"]])
+    await quiet(hub, closer)
+    current = await hub.task(definitions["id"])
+    assert current["state"] == "done" and current["revision"] == 2
+    # The objective was replaced: nothing meets the requirement on the first revision.
+    assert not await hub.db.call(lambda c: hub._requirement(c, needs(definitions)))
+    assert await hub.db.call(lambda c: hub._requirement(c, needs(current)))
+
+    async def revise_and_finish(task, key):
+        await command(hub, "task.revise", {
+            "task_id": task["id"], "revision": 1, "reason": "Depend on the narrower definitions.",
+            "contract": {**task["contract"], "requirements": [{**needs(current), "key": key}]}})
+        worker = await claim(hub, await hub.task(task["id"]), run)
+        built = await command(hub, "artifact.stage", file_payload(
+            hub, worker, kind="record", data={"result": "Built on the narrower definitions"}), worker)
+        await machine_accept(hub, built)
+        await peer_accept(hub, built, run)
+        await finish_ordinary(hub, task["id"], worker, artifact_ids=[built["id"]])
+        await quiet(hub, worker)
+
+    # Re-pointed under the same key: the current requirement stands for the first one.
+    await revise_and_finish(repointed, "result")
+    assert (await hub.task(repointed["id"]))["state"] == "done"
+    # Under another key the first requirement is a requirement of its own, and stays unmet.
+    with pytest.raises(HubError) as refused:
+        await revise_and_finish(renamed, "narrower-result")
+    assert refused.value.code == "PREREQUISITES_MISSING"
+
+
+def test_standing_requirements_drop_only_first_requirements_repointed_to_a_later_revision():
+    first = [{"key": "a", "task_id": "t", "task_revision": 1}, {"key": "b", "task_id": "u", "task_revision": 2},
+             {"key": "c", "artifact_id": "x"}, {"key": "d", "task_id": "v", "task_revision": 3}]
+    current = [{"key": "a", "task_id": "t", "task_revision": 3}, {"key": "b", "task_id": "u", "task_revision": 2},
+               {"key": "c", "artifact_id": "y"}, {"key": "d", "task_id": "w", "task_revision": 4}]
+    # Only `a` is re-pointed: `b` names the same revision, `c` an artifact, `d` another task.
+    assert standing_requirements(first, current) == first[1:] + current
+
+
+async def test_an_invalidated_completion_meets_no_requirement_through_a_result_of_an_earlier_revision(hub):
+    # An invalidation is recorded at the revision the task closed at; its accepted result may be
+    # of an earlier one, which must not go on meeting requirements on the task.
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    cited, _, _ = await closed_on_anothers_result(hub, run)
+    host = await publish(hub, "Host")
+    author = await claim(hub, host, run)
+    own = await command(hub, "artifact.stage", file_payload(
+        hub, author, kind="record", data={"result": "The host's own record"}), author)
+    await machine_accept(hub, own)
+    await peer_accept(hub, own, run)
+    retitled = await command(hub, "task.revise", {
+        "task_id": host["id"], "revision": 1, "reason": "A clearer title.",
+        "contract": {**host["contract"], "title": "Host, retitled"}})
+    await quiet(hub, author)
+    again = await command(hub, "task.claim", {"task_id": host["id"], "revision": retitled["revision"],
+                                              "worker_id": author.worker_id, "run_id": run["id"]})
+    closer = Actor(role=Role.WORKER, worker_id=author.worker_id, attempt_id=again["id"],
+                   fencing_token=again["fencing_token"])
+    await finish_ordinary(hub, host["id"], closer, artifact_ids=[own["id"], cited["id"]])
+    await quiet(hub, closer)
+    consumer = await publish(hub, "Consumer of the host", requirements=[needs(host)])
+
+    def met():
+        return hub.db.call(lambda c: [hub._requirement(c, {**needs(host), "task_revision": revision}) for revision in (1, 2)])
+
+    def observed():
+        return next(row for row in read_database(hub.root, run["id"])["tasks"] if row["id"] == consumer["id"])
+    assert await met() == [True, True] and observed()["requirements_satisfied"]
+    await command(hub, "artifact.withdraw", {"artifact_id": cited["id"], "reason": "The record was wrong."})
+    assert (await hub.artifact(own["id"]))["status"] == "accepted"
+    assert await met() == [False, False]
+    assert [reason["code"] for reason in observed()["blocked_reasons"]] == ["provider_evidence_invalidated"]
+
+
+async def test_an_interrupted_attempt_resumes_on_the_results_a_completion_cites(hub):
+    # Parking and resuming check that the attempt bound what the completion cites; an attempt that
+    # had bound something else is not moved onto it.
+    from tests.coordination.test_interruptions import interrupted
+
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    first = await start(hub)
+    candidate, _, summary = await closed_on_anothers_result(hub, first)
+    await command(hub, "run.pause", {"run_id": first["id"]})
+    old_run, task, worker, origin, payload = await interrupted(hub, contract={
+        "title": "Interrupted consumer", "objective": "Produce and review a bounded software record.",
+        "requirements": [needs(summary)]})
+    assert origin["input_refs_json"] == '["' + candidate["id"] + '"]'
+    parked = await command(hub, "runtime.park_interrupted", payload, RUNNER)
+    [ticket] = read_database(hub.root, old_run["id"])["interruptions"]["tickets"]
+    assert "original_requirement_evidence_changed" not in ticket["blocked_reasons"]
+
+    def unbound(c):
+        return hub._interruption_inputs(c, {**origin, "input_refs_json": "[]"}, hub._task(c, task["id"]))
+    with pytest.raises(HubError) as refused:
+        await hub.db.call(unbound)
+    assert refused.value.code == "PREREQUISITES_MISSING"
+    attempt = await command(hub, "interruption.resume", {
+        "interruption_id": parked["interruption_id"], "run_id": (await start(hub))["id"]}, RUNNER)
+    assert attempt["worker_id"] == worker["id"] and attempt["id"] != origin["id"]
 
 
 async def test_staging_retry_does_not_duplicate_review_and_review_must_bind_inputs(hub):

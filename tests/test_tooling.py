@@ -109,11 +109,6 @@ def test_cli_help_and_schema():
     assert runner.invoke(app, ["schema", "unknown"]).exit_code != 0
 
 
-@pytest.mark.parametrize("name", ["Inspect.lean", "Inspect.md", "KernelReplay.lean", "KernelReplay.md"])
-def test_packaged_lean_utility_matches_review_source(name):
-    package = Path(__file__).resolve().parents[1]
-    assert (package / "lean-tools" / name).read_bytes() == (package / "src/formal_geyser/lean_tools" / name).read_bytes()
-
 def test_cli_import_and_registry_use_real_core_without_model_calls(tmp_path):
     import json
 
@@ -151,7 +146,7 @@ async def test_inspection_fingerprints_exact_expressions_of_any_size(proof_case,
     hub, _, _ = proof_case
     environment = EnvironmentRecord.model_validate(hub.artifacts["environment-1"]["data"]).model_copy(
         update={"local_execution": "trusted-code-only", "limits": ExecutionLimits(output_bytes=1024)})
-    # Past the 64 MiB that bounded a result file, as an instance-heavy statement's expressions were.
+    # Past 64 MiB, as an instance-heavy statement's expressions may be.
     block, blocks = b"long expression " * 65536, 65
     expected = hashlib.sha256()
     for _ in range(blocks):

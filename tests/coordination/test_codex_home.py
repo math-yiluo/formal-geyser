@@ -82,7 +82,7 @@ for line in sys.stdin:
     message=json.loads(line)
     method=message.get('method')
     if method=='initialize':
-        value={'userAgent':'Codex Desktop/0.160.0'}
+        value={'userAgent':'Codex Desktop/0.167.2'}
     elif method in ('thread/start','thread/resume'):
         home=Path(os.environ['CODEX_HOME'])
         with log.open('a',encoding='utf-8') as output:
@@ -111,7 +111,7 @@ async def test_real_child_uses_same_home_for_start_resume_and_all_workspaces(tmp
     log = tmp_path / "seen.jsonl"
     for index, thread in enumerate((None, "native-thread", None)):
         workspace = tmp_path / f"worker-{index}"
-        config = CodexConfig(home=str(home), version="0.160.0")
+        config = CodexConfig(home=str(home), version="0.167.2")
         harness = CodexHarness(config, command=[sys.executable, "-u", str(script), str(log)])
         try:
             await harness.open(workspace=workspace, thread_id=thread, tools=[], instructions="Runtime rules.")

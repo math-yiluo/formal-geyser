@@ -23,6 +23,7 @@ from uuid import uuid4
 
 import portalocker
 
+from ..bootstrap_pins import EXTERNAL_DIRECTORY
 from .repository import (
     _MAX_OUTPUT,
     HeadMoved,
@@ -424,11 +425,19 @@ class GitSyncTransport:
                 self._owned()
                 return await self._fetch(branch)
 
-    def files(self, commit: str) -> dict[str, bytes]:
-        """Read every regular source file; reject unsafe entries instead of omitting them."""
+    def files(self, commit: str, directory: str | None = None) -> dict[str, bytes]:
+        """Read every regular source file, or those of one directory at the top by their paths
+        inside it; reject unsafe entries instead of omitting them."""
         with self._cache._locked():
             self._owned()
             tree = self._cache._commit_tree(self.path, self._cache._oid(commit))
+            if directory is not None:
+                found = [record.split("\t", 1)[0].split(" ") for record in self._cache._git(
+                    ["ls-tree", "-z", tree], git_dir=self.path).decode("utf-8").split("\0")
+                    if record.split("\t", 1)[-1] == directory]
+                if not found or found[0][1] != "tree":
+                    return {}
+                tree = self._cache._oid(found[0][2])
             entries, bodies = self._cache._entries(self.path, tree)
             return {name: bodies[sha] for name, (_, sha) in entries.items()}
 
@@ -461,9 +470,19 @@ class GitSyncTransport:
             raise RemoteHeadMoved("Remote branch changed immediately after publication")
         return {"head": commit, "changed": True}
 
+    def _absent(self, commits: list[str]) -> list[str]:
+        """Those of the commits that the cache does not hold."""
+        if not commits:
+            return []
+        known = self._cache._git(["cat-file", "--batch-check"], git_dir=self.path, body="".join(
+            f"{commit}\n" for commit in commits).encode("ascii")).decode("ascii").splitlines()
+        return [commit for commit, line in zip(commits, known, strict=True) if line.split(" ")[1:2] != ["commit"]]
+
     def _copy_reviewed_source(self, repository: RepositoryStore, commit: str) -> tuple[
-            dict[str, tuple[str, str]], dict[str, bytes]]:
-        """Retain original review commits and source modes in the independent cache."""
+            dict[str, tuple[str, str]], dict[str, bytes], dict[str, str]]:
+        """Retain original review commits and source modes in the independent cache, and with
+        them the vendored packages that the review repository keeps: the tree of each, by name.
+        A package's commit never changes, so its objects are copied once."""
         with repository._locked():
             repository._owned()
             try:
@@ -474,10 +493,32 @@ class GitSyncTransport:
             repository._entries(repository.path, repository._commit_tree(repository.path, commit))
             pack = repository._git(["pack-objects", "--stdout", "--revs", "--no-reuse-delta"],
                                    git_dir=repository.path, body=f"{commit}\n".encode("ascii"))
-        if len(pack) > _MAX_OUTPUT:
+            packages = repository._package_commits()
+            missing = self._absent(list(packages.values()))
+            beside = repository._git(["pack-objects", "--stdout", "--revs"], git_dir=repository.path, body="".join(
+                f"{item}\n" for item in missing).encode("ascii")) if missing else b""
+        if len(pack) > _MAX_OUTPUT or len(beside) > _MAX_OUTPUT:
             raise GitSyncError("Reviewed Git object transfer exceeds the output limit")
         self._cache._git(["index-pack", "--stdin", "--fix-thin"], git_dir=self.path, body=pack)
-        return self._cache._entries(self.path, self._cache._commit_tree(self.path, commit))
+        if missing:
+            self._cache._git(["index-pack", "--stdin", "--fix-thin"], git_dir=self.path, body=beside)
+        entries, bodies = self._cache._entries(self.path, self._cache._commit_tree(self.path, commit))
+        return entries, bodies, {name: self._cache._commit_tree(self.path, item)
+                                 for name, item in sorted(packages.items())}
+
+    def _with_packages(self, tree: str, packages: dict[str, str]) -> str:
+        """The tree with one more directory at its top, external/, which holds the tree of each
+        vendored package under the package's name; the tree itself where there is none."""
+        if not packages:
+            return tree
+
+        def made(records: list[str]) -> str:
+            return self._cache._oid(self._cache._git(["mktree", "-z"], git_dir=self.path, body="".join(
+                record + "\0" for record in records).encode("utf-8")).decode("ascii").strip())
+        top = self._cache._git(["ls-tree", "-z", tree], git_dir=self.path).decode("utf-8")
+        beside = made([f"040000 tree {sub}\t{name}" for name, sub in packages.items()])
+        return made([*(record for record in top.split("\0") if record),
+                     f"040000 tree {beside}\t{EXTERNAL_DIRECTORY}"])
 
     async def publish_project(self, repository: RepositoryStore, source_commit: str, branch: str,
                               state_files: dict[str, bytes], expected_head: str | None,
@@ -487,6 +528,8 @@ class GitSyncTransport:
         Only this remote presentation commit contains the generated state. Its
         parents retain the remote history and the exact accepted source commit;
         the local review repository and its evidence bindings never change.
+        The vendored packages, which the review repository keeps on branches of their
+        own, are published in the same tree, each as external/<name>/.
         """
         branch, source_commit = validate_branch(branch), self._cache._oid(source_commit)
         if expected_head is not None:
@@ -502,7 +545,7 @@ class GitSyncTransport:
         async with self._locked():
             with self._cache._mutex:
                 self._owned()
-                source_entries, bodies = self._copy_reviewed_source(repository, source_commit)
+                source_entries, bodies, packages = self._copy_reviewed_source(repository, source_commit)
                 if len(source_entries) > MAX_SNAPSHOT_FILES:
                     raise GitSyncError("Reviewed source exceeds the supported source file limit")
                 if any(name.split("/", 1)[0].upper().casefold() == STATE_DIRECTORY for name in source_entries):
@@ -515,7 +558,11 @@ class GitSyncTransport:
                 entries = {**source_entries, **{
                     f"{STATE_DIRECTORY}/{name}": ("100644", self._cache._hash_bytes(state_files[name], self.path))
                     for name in names}}
-                tree = self._cache._tree(entries, self.path)
+                if packages and any(name.split("/", 1)[0].upper().casefold() == EXTERNAL_DIRECTORY
+                                    for name in source_entries):
+                    raise GitSyncError(f"Reviewed source uses {EXTERNAL_DIRECTORY}/, where the vendored packages "
+                                       "are published; relocate that source before syncing")
+                tree = self._with_packages(self._cache._tree(entries, self.path), packages)
                 current = await self._fetch(branch)
                 parents = [expected_head] if expected_head is not None else []
                 # Do not add redundant merge parents to state-only updates.

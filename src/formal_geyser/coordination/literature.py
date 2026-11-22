@@ -14,9 +14,8 @@ from .content import settled
 from .errors import HubError
 from .storage import canonical, digest
 
-# File digests, reused while a file's size, modification time and ID are unchanged. Enough for
-# every registered source: in the Linux pilot one source (a Lean project) held 60,579 files, so a
-# cache of 4,096 was cleared at each reading of it and its 1.2 GB hashed again.
+# File digests, reused while a file's size, modification time and ID are unchanged. Enough for every
+# registered source.
 _DIGESTS: dict[str, tuple[tuple[int, int, int], str]] = {}
 _DIGESTS_LOCK = threading.Lock()
 DIGESTS_KEPT = 262_144

@@ -1,9 +1,10 @@
 """Only a reported finding rejects; a failed environment or crashed tool is unavailable.
 
-Under memory pressure Lean could not read intact library files, and those runs were
-recorded as rejections of correct candidates.
+Under memory pressure Lean may fail to read intact library files; such a run does not reject a
+correct candidate.
 """
 import json
+import time
 
 import pytest
 
@@ -93,3 +94,19 @@ def test_compile_resource_limits_are_source_findings_but_inspector_limits_are_no
     assert failed_check_verdict(helper(1, json.dumps({"finding": message}))) == "unavailable"
     # A separate real error remains a finding even if another operation exhausted resources.
     assert failed_check_verdict(compiled(1, diagnostic, ELABORATION)) == "rejected"
+
+
+def test_a_long_message_is_parsed_in_time_linear_in_the_output():
+    # A build may print one message of many megabytes; appending each of its lines by copying the
+    # whole message would hold the Lean service's event loop for minutes.
+    later = [f"  hypothesis {index}: " + "x" * 180 for index in range(100_000)]
+    stdout = "\n".join(["error: Langlands/M.lean:3:2: unsolved goals", *later,
+                        "warning: Langlands/M.lean:9:0: unused variable", "  note"])
+    started = time.monotonic()
+    parsed = parse_diagnostics(ProcessResult(("lake", "build"), 1, stdout, "", 0.1))
+    assert time.monotonic() - started < 30  # Minutes when each line copies the message.
+    assert [(item["severity"], item["pos"]) for item in parsed["messages"]] == [
+        ("error", {"line": 3, "column": 2}), ("warning", {"line": 9, "column": 0})]
+    assert parsed["messages"][0]["data"] == "\n".join(["unsolved goals", *later])
+    assert parsed["messages"][1]["data"] == "unused variable\n  note"
+    assert (parsed["errors"], parsed["warnings"], len(parsed["other_output"])) == (1, 1, len(later) + 3)

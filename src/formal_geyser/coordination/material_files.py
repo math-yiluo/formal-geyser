@@ -63,10 +63,9 @@ class MaterialFiles:
 
 
 class DeferredMaterial(MaterialFiles):
-    """Material references made where no file may be written (inside a coordination
-    transaction, or on the event loop), for files written afterwards by `flush`, off both. A
-    reference is content-addressed, so it is the one write() returns. In the pilot a review's
-    entry wrote its files inside its transaction, holding the coordination thread for seconds."""
+    """Material references made where no file may be written (inside a coordination transaction, or
+    on the event loop), for files written afterwards by `flush`, off both. A reference is
+    content-addressed, so it is the one write() returns."""
 
     def __init__(self, workspace: Path):
         super().__init__(workspace)

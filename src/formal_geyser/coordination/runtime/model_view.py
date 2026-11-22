@@ -248,7 +248,7 @@ def project_packet(packet: dict, *, workspace: Path | None = None) -> dict:
             paths[key] = native[key]
     directories = native.get("directories", {})
     for key in ("library", "wiki", "knowledge_readme", "public_notes", "literature", "literature_index", "central_literature", "drafts", "graphs",
-                "operation_guide", "submission_guide"):
+                "operation_guide", "submission_guide", "operator_rulings"):
         if directories.get(key):
             paths[key] = directories[key]
     if native.get("library", {}).get("root"):
@@ -273,7 +273,7 @@ def project_packet(packet: dict, *, workspace: Path | None = None) -> dict:
         result["workspace_refresh"] = deepcopy(native["repository_refresh"])
     if task.get("payload") and not task_path:
         result["task"]["details"] = _details(task["payload"], workspace)
-    for field in ("checkpoint", "inputs", "requirements", "resume_requirements"):
+    for field in ("checkpoint", "inputs", "requirements"):
         if packet.get(field):
             entries = packet[field]
             if field == "inputs":

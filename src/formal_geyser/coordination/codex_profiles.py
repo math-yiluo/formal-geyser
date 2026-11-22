@@ -9,7 +9,7 @@ is in use. A profile keeps only its own sign-in (``auth.json``), its list of tru
 on the profile in use.
 
 Without configured profiles Codex uses its home alone, and a usage limit holds Codex until the
-operator switches the account and resumes, as before.
+operator switches the account and resumes.
 """
 from __future__ import annotations
 
@@ -22,15 +22,21 @@ from pathlib import Path
 from typing import Any, Awaitable, Callable
 
 from . import account_profiles as accounts
-from .account_profiles import AccountProfiles, ProfileCheck, ProfileKind
+from .account_profiles import (
+    MODEL_LIMIT,
+    MODEL_REFUSAL_MS,
+    AccountProfiles,
+    ProfileCheck,
+    ProfileKind,
+)
 from .models import CodexConfig
 
 CODEX_PROFILES_SCHEMA = accounts.profiles_schema("codex")
 # What a thread keeps in its Codex home besides the databases: its session file, the shell
 # snapshots of its commands, and the lock that keeps one writer per thread.
 SHARED_DIRECTORIES = ("sessions", "archived_sessions", "shell_snapshots", "thread-writer-locks")
-# "You've hit your usage limit. ... try again at Nov 1st, 2026 11:09 PM." or, on the same day,
-# "... try again at 11:09 PM.": Codex names the moment in this machine's local time, to the minute.
+# "You've hit your usage limit. ... try again at Jan 2nd, 2030 9:05 PM." or, on the same day,
+# "... try again at 9:05 PM.": Codex names the moment in this machine's local time, to the minute.
 _RETRY = re.compile(r"try again at (?:(?P<month>[A-Z][a-z]{2}) (?P<day>\d{1,2})(?:st|nd|rd|th)?, (?P<year>\d{4}) )?"
                     r"(?P<hour>\d{1,2}):(?P<minute>\d{2})\s*(?P<half>AM|PM)", re.I)
 _MONTHS = {name: number for number, name in enumerate(
@@ -194,9 +200,7 @@ class CodexProfiles(AccountProfiles):
     codex_limits_reader: Callable[[str], Awaitable[Any]] | None = None
 
     def _profile_check(self, kind: ProfileKind) -> Any:
-        """Before Codex conversations move to a profile, its account's usage is read: in the Linux
-        pilot 40 reviewers moved together to an account at its weekly limit, and each failed on it,
-        then on the next one."""
+        """Before Codex conversations move to a profile, its account's usage is read."""
         if kind is not CODEX:
             return super()._profile_check(kind)
         config = self.config.codex
@@ -220,6 +224,13 @@ class CodexProfiles(AccountProfiles):
     async def codex_limit_reached(self, profile: str, detail: str, *, subject_id=None, worker_id=None) -> None:
         """Record that a profile reached a usage limit; if it is the selected one, move on."""
         await self.profile_limit_reached(CODEX, profile, detail, worker_id=worker_id)
+
+    async def codex_model_refused(self, profile: str, detail: str, *, subject_id=None, worker_id=None) -> None:
+        """Record that a profile's account refused the model it was asked to run, as a limit of
+        MODEL_LIMIT for MODEL_REFUSAL_MS; if it is the selected one, Codex moves on as at a usage
+        limit."""
+        await self.profile_limit_reached(CODEX, profile, detail, worker_id=worker_id,
+                                         until=self.clock() + MODEL_REFUSAL_MS, named_limit=MODEL_LIMIT)
 
     async def codex_usage_observed(self, profile: str, snapshot: Any) -> None:
         """What Codex reported of a profile's usage windows (account/rateLimits/updated)."""

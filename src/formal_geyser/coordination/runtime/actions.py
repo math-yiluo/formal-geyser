@@ -39,7 +39,7 @@ _MESSAGE_OPERATIONS = (_READ_OPERATIONS - _REVIEW_OPERATIONS) | frozenset({
 _CATEGORIES = {
     "tasks": frozenset({
         "publish", "propose_revision", "invitation_update", "invitation_withdraw", "leave_task", "invite_back",
-        "search", "inspect", "subscribe", "sync",
+        "search", "inspect", "sync",
     }),
     "progress": frozenset({"checkpoint", "resume_work", "pause", "history_search"}),
     "contributions": frozenset({"stage", "contribute", "withdraw", "wiki_submit", "fetch", "public_read"}),

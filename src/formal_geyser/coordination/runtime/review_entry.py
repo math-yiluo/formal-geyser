@@ -46,7 +46,7 @@ def _task_details(task: dict) -> dict:
         "id", "revision", "current_revision", "contract_hash", "state", "contract", "files")}
     scope = task["collaboration"]
     result["scope"] = {key: scope[key] for key in (
-        "mode", "host_task_id", "governance", "publishers", "created_by", "created_at") if key in scope}
+        "host_task_id", "publishers", "created_by", "created_at") if key in scope}
     return result
 
 
@@ -141,7 +141,6 @@ async def prepare_review_entry(hub: Any, attempt: dict) -> dict:
                   "review_request": {"task_id": review["id"], "phase": request["state"],
                                      "reviewer_id": active["worker_id"],
                                      "author_id": binding["author_id"], "coauthors": binding["coauthors"],
-                                     "completion": bool(binding["completion"]),
                                      "basis": hub._review_basis(binding)},
                    "exact_details_file": material.json(_business_details(hub, c, details))}
         # The compact entry already supplies the exact record, acceptance, and

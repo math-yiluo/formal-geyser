@@ -114,7 +114,7 @@ async def test_a_longer_wait_holds_the_next_batch_back(batch_case):
     await command(hub, "runtime.set_integrator_batch", {"delay_minutes": 30, "threshold": 5})
     await ready(hub, run, "Waiting contribution")
     now[0] += BATCH_DELAY_MS
-    assert await choose(hub, run) is None  # Thirteen minutes no longer start it.
+    assert await choose(hub, run) is None  # Thirteen minutes are not enough.
     now[0] += 30 * 60_000 - BATCH_DELAY_MS
     assert await choose(hub, run) is not None
     await command(hub, "runtime.set_integrator_batch", {"delay_minutes": None, "threshold": None})
@@ -248,7 +248,7 @@ async def test_the_integrator_has_its_own_control_apart_from_codex_reviewers(bat
     assert paused["groups"]["codex.reviewers"]["state"] == "running"
     assert await choose(hub, run) is None
     assert await hub.db.call(lambda c: c.execute(integrators).fetchone()[0]) == 0
-    # All Codex no longer includes it: pausing Codex leaves a resumed Integrator its batch.
+    # All Codex does not include it: pausing Codex leaves a resumed Integrator its batch.
     await command(hub, "group.resume", {"group": "integrator", "run_id": run["id"]})
     held = await command(hub, "group.pause_after_turn", {"group": "codex", "run_id": run["id"]})
     assert held["groups"]["integrator"]["state"] == "running"
@@ -440,7 +440,7 @@ async def test_a_batch_view_checks_its_task_files_before_the_coordination_call(b
         lambda folder, refs: trees.append(threading.current_thread().name) or original(folder, refs)))
     entries = await hub.batch_contributions(worker_actor(assignment))
     assert [entry["artifact"]["id"] for entry in entries] == [candidate]
-    # Each task revision was checked before the coordination call, which reused the checks.
+    # Each task revision is checked before the coordination call, which reuses the checks.
     assert trees and not any(name.startswith("taskhub-db") for name in trees)
 
 
@@ -496,7 +496,7 @@ async def test_a_checkout_no_batch_or_round_recorded_is_reclaimed(batch_case):
     now[0] += BATCH_DELAY_MS
     assignment = await choose(hub, run)
     repository = hub._repository()
-    # As a preparation let go before its round was recorded left it (Linux pilot, 2026-11-07).
+    # As a preparation let go before its round was recorded left it.
     orphan = hub.workspace(assignment["worker_id"]) / ".taskhub-integration" / uuid4().hex
     repository.prepare(hub.blobs, manifest(hub.blobs, {"Orphan.md": b"left behind"}), repository.head(),
                        orphan, ["Orphan.md"])

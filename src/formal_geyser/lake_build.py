@@ -32,11 +32,9 @@ RECIPE_VERSION = 2  # Bump only when build semantics or cache compatibility chan
 REPLAY_VERSION = 1  # Bump only when what a recorded kernel replay establishes changes.
 OLEAN_PARTS = (".olean", ".olean.server", ".olean.private")
 SLOT_POLL_SECONDS = 0.5  # While another process holds a slot under the limit.
-# Lake prints a line for each module it builds and every message Lean reports, so a fresh build of
-# a large Library prints far past the environment's output bound, which stops the process: the
-# first build of the Linux pilot's 21,144-module Library on the Mac Studio was stopped at 1 MiB
-# after about 2,000 modules, with no error (2026-11-08; about 520 bytes a module). A build's bound
-# grows by this much for each Lean source it may compile, so only runaway output stops it.
+# Lake prints a line for each module it builds and every message Lean reports, so a fresh build of a
+# large Library prints far past the environment's output bound, which stops the process. A build's
+# bound grows by this much for each Lean source it may compile, so only runaway output stops it.
 BUILD_OUTPUT_PER_SOURCE = 4096
 
 
@@ -92,26 +90,22 @@ def _record_replays(store: Path, keys: Sequence[str]) -> None:
 
 
 # A replay process loads the environment its modules import, then sends each module's own
-# declarations to the kernel, trusting its compiled imports, the replayed ones included: each
-# module is checked once whichever process checks it. So a long replay is split among up to
-# `threads` processes, each with at least this many modules, since each loads its environment
-# again. In the Linux pilot one edit to a widely imported module left about 5,200 modules to
-# replay, about 4 s each, in one process.
+# declarations to the kernel, trusting its compiled imports, the replayed ones included: each module
+# is checked once whichever process checks it. So a long replay is split among up to `threads`
+# processes, each with at least this many modules, since each loads its environment again.
 #
 # A group must not reach one name twice (KernelReplay.lean): no member may be reached through an
 # import outside the group, and no two modules it reaches may declare one name. A group is a run of
 # consecutive modules in import order, so whatever lies on an import path between two members is a
-# member too (on 11-08 the round-robin groups of the Mac pilot's first full replay broke this). Order
-# cannot help where the Library declares one name in two modules that never import each other, as the
-# Linux pilot's Library did for 33 declarations on 11-08, mostly instances Lean named itself. So a
-# group that reaches a name twice is replayed again as its two halves, down to single modules, which
-# replay as leanchecker replays them.
+# member too. Order cannot help where the Library declares one name in two modules that never import
+# each other. So a group that reaches a name twice is replayed again as its two halves, down to
+# single modules, which replay as leanchecker replays them.
 #
-# A process also keeps the memory its heaviest declaration took until it ends: in that first full
-# replay ten processes of about 2,100 modules each grew to 13-14 GiB within minutes and exhausted the
-# VM's 46 GiB, and the Lean service stopped the check, losing every group still running. So a group
-# has at most REPLAY_GROUP_MOST_MODULES; more groups than processes wait their turn, each process ends
-# soon after its heaviest declaration, and a stop loses only the groups then running.
+# A process also keeps the memory its heaviest declaration took until it ends, so a few processes
+# of large groups can exhaust the machine's memory, and a stopped check loses every group still
+# running. So a group has at most REPLAY_GROUP_MOST_MODULES; more groups than processes wait their
+# turn, each process ends soon after its heaviest declaration, and a stop loses only the groups then
+# running.
 REPLAY_GROUP_MODULES = 100
 REPLAY_GROUP_MOST_MODULES = 250
 
@@ -171,8 +165,7 @@ async def _replay_groups(tooling, build_directory: Path, pending: list[str], lib
 
 @contextmanager
 def timed(timings: dict[str, float], step: str) -> Iterator[None]:
-    """Add the seconds the block took to `timings[step]`. A check's result keeps its timings: in
-    the Linux pilot a development check ran 57 s (median), its Lean processes 27% of that."""
+    """Add the seconds the block took to `timings[step]`. A check's result keeps its timings."""
     started = time.monotonic()
     try:
         yield
@@ -272,9 +265,7 @@ def _part_order(item: tuple[str, str]) -> list[str]:
 
 def _sources(directory: Path) -> dict[str, bytes]:
     """The .lean files below `directory` by relative path: hidden entries are skipped, linked
-    directories are not entered and a linked source file is refused. One walk instead of
-    safe_child's path resolutions for every file, which took a third of the Lean service's
-    own CPU in the Linux pilot: a build reads its slot's sources three times."""
+    directories are not entered and a linked source file is refused."""
     root, found = str(directory), []
     for base, directories, names in os.walk(root, followlinks=False):
         directories[:] = [name for name in directories if not name.startswith(".")]
@@ -361,7 +352,7 @@ def _synchronize(root: Path, sources: dict[str, bytes], environment_key: str, li
 
 def _output_files(root: Path) -> list[tuple[str, Path]]:
     """The slot's compiled .olean and .ilean files, by relative path. It walks thousands of
-    files: run it in a thread (_disk), never on the event loop, which it held for seconds."""
+    files: run it in a thread (_disk), never on the event loop, which it would hold for seconds."""
     directory, found = str(root / ".lake" / "build" / "lib" / "lean"), []
     for base, _, names in os.walk(directory, followlinks=False):
         for name in names:
@@ -424,6 +415,37 @@ def environment_key(tooling, lake: Path) -> str:
     })
 
 
+def lake_targets(sources: dict[str, bytes], modules: Sequence[str]) -> list[str]:
+    """The modules of `modules` named to Lake, in their order: those no other one imports. Lake
+    builds a target's imports first, so it still builds every module of `modules`, and the build's
+    caller checks each one's compiled output. When a source's imports cannot be read, the modules
+    it imports stay named, and so does any module no named one reaches (an import cycle, which
+    Lake reports).
+
+    The shell that starts Lake inside the sandbox (the Lean service's argument_file_command) hands
+    it every argument in one exec, and Linux allows 2 MiB of arguments and environment there."""
+    from .mathematical_artifacts import module_imports
+
+    requested = set(modules)
+    imports: dict[str, set[str]] = {}
+    for module in modules:
+        try:
+            found = module_imports(sources[module_path(module)].decode("utf-8-sig"))
+        except (ValueError, UnicodeDecodeError):
+            found = set()
+        imports[module] = (found & requested) - {module}
+    imported = set().union(*imports.values())
+    targets = [module for module in modules if module not in imported]
+    reached: set[str] = set()
+    pending = list(targets)
+    while pending:
+        module = pending.pop()
+        if module not in reached:
+            reached.add(module)
+            pending.extend(imports[module])
+    return targets + [module for module in modules if module not in reached]
+
+
 @asynccontextmanager
 async def compilation(tooling, source: Path | dict[str, bytes], modules: Sequence[str], *,
                       kernel_replay: bool = True, threads: int = 1):
@@ -446,6 +468,8 @@ async def compilation(tooling, source: Path | dict[str, bytes], modules: Sequenc
     for module in modules:
         if module_path(module) not in sources:
             raise RegistryError(f"Missing source module: {module}")
+    with timed(timings, "targets"):
+        targets = await asyncio.to_thread(lake_targets, sources, modules)
     key = environment_key(tooling, lake)
     namespace = key[:20]  # Short build paths; receipts retain the full identity.
     if tooling.blobs is not None:
@@ -474,17 +498,19 @@ async def compilation(tooling, source: Path | dict[str, bytes], modules: Sequenc
             env.update(LEAN=str(executable), LEAN_SYSROOT=str(executable.parent.parent),
                        LAKE_CACHE_DIR=str((cache_root / "cache" / key).resolve()),
                        LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true")
-            argv = [str(lake), "build", *["+" + module + ":olean" for module in modules]]
+            argv = [str(lake), "build", *["+" + module + ":olean" for module in targets]]
             env["LEAN_NUM_THREADS"] = str(max(1, threads))
             with timed(timings, "build"):
                 result = await tooling.runner.run(argv, cwd=workspace, env=env,
                     timeout=tooling.process_timeout(),
                     output_limit=build_output_limit(tooling.environment.limits.output_bytes, sources))
-            diagnostics = parse_diagnostics(result)
+            # In a thread: the output may be tens of megabytes, and the caller's event loop serves
+            # every other check meanwhile.
+            diagnostics = await asyncio.to_thread(parse_diagnostics, result)
             has_sorry = uses_sorry(diagnostics)
             report = {"ok": result.ok and not diagnostics["errors"] and not has_sorry, "proof_accepted": False,
                       "validation_method": METHOD, "process": result.to_dict(), "diagnostics": diagnostics,
-                      "threads": max(1, threads),
+                      "threads": max(1, threads), "lake_targets": len(targets),
                       "modules": [{"module": module,
                           "source_sha256": hashlib.sha256(sources[module_path(module)]).hexdigest()}
                           for module in modules], "environment_key": key,
@@ -552,6 +578,85 @@ async def compilation(tooling, source: Path | dict[str, bytes], modules: Sequenc
                 raise RegistryError("Inspection changed a frozen proof input")
 
 
+@asynccontextmanager
+async def private_compilation(tooling, root: Path, sources: dict[str, bytes], modules: Sequence[str], *,
+                              threads: int = 1):
+    """Build `modules` in `root`, a directory its caller holds for one worker's files and that
+    holds only `sources`: a development check's modules and the project modules they import
+    (executor.closure_sources). The report is compilation's, and inspection reads the build in
+    place while the caller still holds the directory.
+
+    A build slot holds the whole project, and each of its seven passes reads all of it. Here every
+    pass reads the modules' import closure. There is no kernel replay and no receipt of the outputs:
+    nothing built here is accepted as proof, since a validation builds the candidate's snapshot in a
+    slot, and Lake restores what this directory lacks from the artifact cache the slots share."""
+    from .tooling import SORRY_REASON, parse_diagnostics, uses_sorry
+
+    if tooling.environment.local_execution != "trusted-code-only":
+        raise RegistryError("Local Lean compilation is disabled for this environment")
+    if not modules or len(set(modules)) != len(modules):
+        raise RegistryError("Supply a nonempty, unique module list")
+    if tooling.blobs is None:
+        raise RegistryError("Builds of supplied files keep their caches beside the project's blob store")
+    timings: dict[str, float] = {}
+    executable = tooling.executable()
+    lake = tooling.lake_executable()
+    with timed(timings, "library_check"):
+        libraries = await tooling.library_paths()
+    tooling.check_module_paths(list(sources), libraries)
+    for module in modules:
+        if module_path(module) not in sources:
+            raise RegistryError(f"Missing source module: {module}")
+    key = environment_key(tooling, lake)
+    cache = (Path(tooling.blobs.root).parent / "lake" / "cache" / key).resolve()
+    with timed(timings, "synchronize"):
+        await _disk(_synchronize, root, sources, key, libraries)
+    with timed(timings, "outputs"):
+        prior = await _disk(_output_times, root)
+    env = process_environment(libraries)
+    env.update(LEAN=str(executable), LEAN_SYSROOT=str(executable.parent.parent), LAKE_CACHE_DIR=str(cache),
+               LAKE_ARTIFACT_CACHE="true", LAKE_RESTORE_ARTIFACTS="true", LEAN_NUM_THREADS=str(max(1, threads)))
+    with timed(timings, "targets"):
+        targets = await asyncio.to_thread(lake_targets, sources, modules)
+    argv = [str(lake), "build", *["+" + module + ":olean" for module in targets]]
+    with timed(timings, "build"):
+        result = await tooling.runner.run(
+            argv, cwd=root, env=env, timeout=tooling.process_timeout(),
+            output_limit=build_output_limit(tooling.environment.limits.output_bytes, sources))
+    diagnostics = await asyncio.to_thread(parse_diagnostics, result)  # As in compilation: off the event loop.
+    has_sorry = uses_sorry(diagnostics)
+    report = {"ok": result.ok and not diagnostics["errors"] and not has_sorry, "proof_accepted": False,
+              "validation_method": METHOD, "process": result.to_dict(), "diagnostics": diagnostics,
+              "threads": max(1, threads), "lake_targets": len(targets),
+              "modules": [{"module": module, "source_sha256": hashlib.sha256(sources[module_path(module)]).hexdigest()}
+                          for module in modules], "environment_key": key,
+              "workspace": str(root), "cache_directory": env["LAKE_CACHE_DIR"],
+              "build_directory": str(root / ".lake/build/lib/lean"), "private": True, "timings": timings}
+    if has_sorry:
+        report["reason"] = SORRY_REASON
+    # Lean may run the sources' own code while it compiles them: it must not have changed the
+    # directory's copy, which inspection reads next.
+    with timed(timings, "unchanged"):
+        unchanged = await _disk(_same_sources, root / "source", sources)
+    if not unchanged:
+        report.update(ok=False, reason="Compilation changed a frozen source file")
+    tooling.lake_executable()
+    with timed(timings, "outputs"):
+        outputs = await _disk(_output_times, root)
+    if report["ok"] and any(module_path(m)[:-5] + ".olean" not in outputs for m in modules):
+        report.update(ok=False, reason="Lake omitted a requested compiled module", unreadable_output=True)
+    report["reused_modules"] = [m for m in modules
+                                if (p := module_path(m)[:-5] + ".olean") in prior and p in outputs
+                                and outputs[p] == prior[p]]
+    report["built_modules"] = [m for m in modules if m not in report["reused_modules"]]
+    yield report
+    with timed(timings, "release_check"):
+        changed = unchanged and (not await _disk(_same_sources, root / "source", sources)
+                                 or await _disk(_has_sources, Path(report["build_directory"])))
+    if changed:
+        raise RegistryError("Inspection changed a frozen proof input")
+
+
 _SLOT_GATES: weakref.WeakKeyDictionary[asyncio.AbstractEventLoop, dict[tuple[str, int], asyncio.Semaphore]] = (
     weakref.WeakKeyDictionary())
 
@@ -563,11 +668,10 @@ def _slot_gate(root: Path, limit: int) -> asyncio.Semaphore:
 
 @asynccontextmanager
 async def _compilation_slot(cache_root, namespace, limit: int | None = None):
-    """A free slot of the namespace. With `limit`, at most that many builds hold one: every
-    slot holds a full copy of the Library's build (about 9.6 GB in the Linux pilot, where 13
-    builds at once filled the disk), so a build past it waits, first come first served, for
-    one to free. Each slot is still locked on its own, so a slot that another process holds
-    is passed over, and a build waits for the next free one if all are held."""
+    """A free slot of the namespace. With `limit`, at most that many builds hold one: every slot
+    holds a full copy of the Library's build, so a build past it waits, first come first served, for
+    one to free. Each slot is still locked on its own, so a slot that another process holds is
+    passed over, and a build waits for the next free one if all are held."""
     root = cache_root / "workspaces" / namespace
     if not limit:
         with _workspace(root) as workspace:

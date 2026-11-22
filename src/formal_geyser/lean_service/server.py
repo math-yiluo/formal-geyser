@@ -69,6 +69,11 @@ def create_app(service: LeanService, *, on_ready=None) -> FastAPI:
     async def missing(_request: Request, error: KeyError):
         return JSONResponse({"error": "Unknown job"}, status_code=404)
 
+    @app.exception_handler(ValueError)
+    async def refused(_request: Request, error: ValueError):
+        # What the operator asked for and the service will not do, in its words (set_settings).
+        return JSONResponse({"error": str(error)}, status_code=422)
+
     @app.get("/v1/health", dependencies=[Depends(operator)])
     async def health():
         return {"ok": True, "instance": service.instance, "pid": os.getpid()}
@@ -92,6 +97,38 @@ def create_app(service: LeanService, *, on_ready=None) -> FastAPI:
     @app.get("/v1/status", dependencies=[Depends(operator)])
     async def status():
         return service.status()
+
+    # The operator's controls: the settings that hold while the service runs, and one job.
+
+    @app.get("/v1/settings", dependencies=[Depends(operator)])
+    async def settings():
+        return service.settings()
+
+    @app.post("/v1/settings", dependencies=[Depends(operator)])
+    async def set_settings(body: dict = Body(...)):
+        return await service.set_settings(body)
+
+    def flag(body: dict, name: str) -> bool:
+        value = body.get(name, True)
+        if not isinstance(value, bool):
+            raise ValueError(f"{name} is true or false")
+        return value
+
+    @app.post("/v1/jobs/{job_id}/pin", dependencies=[Depends(operator)])
+    async def pin(job_id: str, body: dict = Body(default={})):
+        return await service.pin(job_id, flag(body, "pinned"))
+
+    @app.post("/v1/jobs/{job_id}/pause", dependencies=[Depends(operator)])
+    async def pause(job_id: str, body: dict = Body(default={})):
+        return await service.pause(job_id, flag(body, "paused"))
+
+    @app.post("/v1/jobs/{job_id}/threads", dependencies=[Depends(operator)])
+    async def threads(job_id: str, body: dict = Body(default={})):
+        return await service.set_threads(job_id, body.get("threads"))
+
+    @app.post("/v1/jobs/{job_id}/requeue", dependencies=[Depends(operator)])
+    async def requeue(job_id: str):
+        return await service.requeue(job_id)
 
     @app.get("/v1/telemetry", dependencies=[Depends(operator)])
     async def telemetry(hours: float = Query(default=24.0, gt=0, le=24 * 90)):

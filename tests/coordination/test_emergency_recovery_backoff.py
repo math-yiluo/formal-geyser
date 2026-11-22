@@ -34,7 +34,7 @@ async def test_repeat_failures_back_off_and_notify_once_without_pausing(runtime,
 
 def test_frame_envelope_change_preserves_identity_but_not_account_model_or_runtime_change():
     from formal_geyser.coordination.config import codex_profiles_equal
-    profile = {"home": "profile-a", "model": "model-a", "version": "0.160.0", "max_frame_bytes": 8388608}
+    profile = {"home": "profile-a", "model": "model-a", "version": "0.167.2", "max_frame_bytes": 8388608}
     assert codex_profiles_equal(profile, {**profile, "max_frame_bytes": 67108864})
     for field in ("home", "model", "version"):
         assert not codex_profiles_equal(profile, {**profile, field: "changed"})

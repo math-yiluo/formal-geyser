@@ -26,7 +26,7 @@ from tests.coordination.lifecycle_helpers import assignment_decision, idle_worke
 CONFIG = ProjectConfig(codex=CodexConfig(model="gpt-6-astra", effort="xhigh", review_effort="max", integrator_effort="max"),
                        claude=ClaudeConfig(model="claude-opus-5-5", effort="xhigh"),
                        reviewers=RoleModelConfig(model="gpt-6-astra"), integrator=RoleModelConfig(model="gpt-6-astra"),
-                       assignment=AssignmentConfig(worker_backends=["codex"], reviewer_backend="codex"),
+                       assignment=AssignmentConfig(worker_backends=["codex"]),
                        concurrency=ConcurrencyConfig(codex=60, claude=12))
 RUNNER = Actor(role=Role.RUNNER)
 CHECKPOINT = {"summary": "Saved progress", "next_action": "Continue from the saved progress", "input_refs": []}

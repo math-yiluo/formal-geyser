@@ -5,12 +5,14 @@ workers, acquire task authority, or lend their conversations to execution.
 """
 from __future__ import annotations
 
+import hashlib
 import json
 import logging
+import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
-from .collaboration import Collaboration, contract_substance, new_id
+from .collaboration import Collaboration, contract_substance, new_id, standing_requirements
 from .commands import CommandTable
 from .errors import HubError
 from .models import BACKENDS, Actor, Checkpoint, Role, TaskContract, file_name_fields
@@ -18,8 +20,22 @@ from .session_settings import SESSION_BACKEND
 from .stall_watchdog import watched
 from .storage import canonical, digest
 from .text_bounds import shorten
+from .wait_graph import Awaited, awaited_place, awaited_tasks
 from .worker_names import kept_worker_number, next_worker_number, unkept_number, worker_identity
 from .workspace_preparation import SnapshotRequired
+
+USAGE_BATCH = 1000  # The most samples one usage.record carries.
+
+
+def usage_samples(payload: dict[str, Any]) -> list[Any]:
+    """The usage samples a usage.record carries, in order: `samples`, every sample a worker's
+    activation queued meanwhile (Activation._write_usage), or one `sample`."""
+    if "samples" not in payload:
+        return [payload["sample"]]
+    samples = payload["samples"]
+    if not isinstance(samples, list) or not 1 <= len(samples) <= USAGE_BATCH:
+        raise HubError("INVALID_USAGE", f"samples is a list of 1 to {USAGE_BATCH} usage samples", 422)
+    return samples
 
 logger = logging.getLogger(__name__)
 
@@ -29,7 +45,6 @@ ADMISSION_GLOBAL_ERRORS = frozenset({"RUN_PAUSED", "PROJECT_STOPPED", "LEAN_INIT
 ITEM_FAULTS = (HubError, OSError, ValueError, LookupError, TypeError, AttributeError)
 
 DECISION_TITLES = 10  # Previous task titles shown for each idle worker.
-IMPORTED_TITLE_CHARACTERS = 300
 DECISION_ATTEMPTS = 2  # Failed decisions for a task before a new worker takes it.
 CONTRIBUTION_PLAN_CHARACTERS = 5000
 TERMINAL = {"done", "retired"}
@@ -88,6 +103,7 @@ class Lifecycle(Collaboration):
         _controlled_workers: Any
         _effective_run_state: Any
         config: Any
+        content: Any
         _claim: Any
         _requirement: Any
         _versions_named_by: Any
@@ -131,7 +147,6 @@ class Lifecycle(Collaboration):
             "task.claim": (Role.OPERATOR, Role.RUNNER),
             "task.join": (Role.OPERATOR,),
             "task.invite_back": (Role.OPERATOR, Role.WORKER),
-            "task.subscribe": (Role.OPERATOR, Role.WORKER),
             "task.complete.feedback_unavailable": (Role.OPERATOR, Role.RUNNER),
             "task.complete.cancel": (Role.OPERATOR,),
             "review.reassign": (Role.OPERATOR, Role.RUNNER),
@@ -172,8 +187,9 @@ class Lifecycle(Collaboration):
                         (task_id,)).fetchone()
         return json.loads(row["acceptance_json"]) if row else {}
 
-    def _invalidate_completed_evidence(self, c, artifact_ids, reason, source_ref):
-        """Keep fulfilled history and create one runnable repair obligation per closure."""
+    def _invalidate_completed_evidence(self, c, artifact_ids, reason, source_ref, told=frozenset()):
+        """Keep fulfilled history and create one runnable repair obligation per closure. `told`:
+        the unfinished tasks the caller has already told of the loss."""
         lost = set(artifact_ids)
         if not lost:
             return
@@ -184,10 +200,10 @@ class Lifecycle(Collaboration):
         lost_versions = {named: artifact_id for artifact_id in lost for named in self._versions_named_by(c, artifact_id)}
         closures: dict[str, tuple[Any, dict[str, Any]]] = {}
         affected_closures: dict[str, set[str]] = {}
-        dependents: dict[tuple[str, int], set[str]] = {}
+        dependents: dict[str, set[str]] = {}  # By the task a closure requires, at whatever revision.
+        invalidated: set[str] = set()  # The tasks whose completion this call invalidates.
         for declaration in c.execute("SELECT d.* FROM task_completion_declarations d JOIN tasks t ON t.id=d.task_id "
-                                     "JOIN task_collaboration k ON k.task_id=d.task_id "
-                                     "WHERE d.state='closed' AND t.state='done' AND k.mode='collaborative'").fetchall():
+                                     "WHERE d.state='closed' AND t.state='done'").fetchall():
             # Every closure is read, for the dependencies among them: from the ledger alone.
             task = self._ledger_task(c, declaration["task_id"], declaration["task_revision"])
             evidence = json.loads(declaration["evidence_json"])
@@ -195,14 +211,16 @@ class Lifecycle(Collaboration):
             references.update(task["contract"]["inputs"])
             references.update(self._required_contributions(c, task["id"]).values())
             affected = lost.intersection(references)
-            original = self._ledger_task(c, task["id"], self._named_revision(c, task["id"], 1))["contract"]
+            original = self._ledger_task(c, task["id"], 1)["contract"]
             for requirement in original["requirements"] + task["contract"]["requirements"]:
-                requirement = self._named_requirement(c, requirement)
                 if requirement.get("artifact_id") in lost_versions:
                     affected.add(lost_versions[requirement["artifact_id"]])
                 required_version = (requirement.get("task_id"), requirement.get("task_revision"))
                 if requirement.get("task_id") is not None:
-                    dependents.setdefault((requirement["task_id"], requirement["task_revision"]), set()).add(declaration["id"])
+                    # The named task was done when this one closed, and a done task has at most
+                    # one standing closure, which the requirement rests on whichever revision it
+                    # names (requirement_where, completion_requirement).
+                    dependents.setdefault(requirement["task_id"], set()).add(declaration["id"])
                 affected.update(artifact_id for artifact_id, version in producer_versions.items() if version == required_version)
             closures[declaration["id"]] = (declaration, task)
             if affected:
@@ -211,7 +229,7 @@ class Lifecycle(Collaboration):
         while pending:
             declaration_id = pending.pop()
             declaration, task = closures[declaration_id]
-            for dependent_id in dependents.get((task["id"], task["revision"]), set()):
+            for dependent_id in dependents.get(task["id"], set()):
                 previous = affected_closures.setdefault(dependent_id, set())
                 additions = affected_closures[declaration_id] - previous
                 if additions:
@@ -257,18 +275,33 @@ class Lifecycle(Collaboration):
                         {**observation, "repair_task_id": repair_id, "task_revision": task["revision"],
                          "declaration_id": declaration["id"], "repair_origin": "system_generated"}, task["id"])
             self._notify(c, repair_id, invalidation_id, "completed_task_evidence_requires_repair")
+            invalidated.add(task["id"])
+        # A requirement on one of those tasks no longer holds (requirement_where and
+        # completion_requirement ask that no invalidation of the task is recorded), and what was
+        # bound for it may be the lost result: the unfinished tasks that name it are told and
+        # reconsider, as those that name the lost result or its own task are (_withdraw, which has
+        # told its own). Only the rows whose text names the task are read.
+        told = set(told)
+        for task_id in sorted(invalidated):
+            for row in c.execute("SELECT t.id,r.contract_json FROM tasks t JOIN task_revisions r "
+                                 "ON r.task_id=t.id AND r.revision=t.current_revision "
+                                 "WHERE t.state NOT IN ('done','retired') AND instr(r.contract_json,?)>0", (task_id,)).fetchall():
+                if row["id"] not in told and any(item.get("task_id") == task_id
+                                                 for item in json.loads(row["contract_json"])["requirements"]):
+                    told.add(row["id"])
+                    self._notify(c, row["id"], source_ref, reason)
+                    self._queue_dependency_reconsideration(c, row["id"], source_ref)
 
     def _collaboration(self, c, task_id):
         result = super()._collaboration(c, task_id)
         row = c.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
         if row:
             result["recruitment"] = dict(row)
-        if result["mode"] == "collaborative":
-            result["members"] = [worker_identity(dict(item)) for item in c.execute(
-                "SELECT m.worker_id,m.executor,m.runnable,m.work_reason,m.membership_state,m.contribution_plan,"
-                "w.worker_number,w.reviewer_number,w.kind "
-                "FROM task_members m JOIN workers w ON w.id=m.worker_id "
-                "WHERE m.task_id=? ORDER BY m.joined_at,w.worker_number,w.reviewer_number", (task_id,))]
+        result["members"] = [worker_identity(dict(item)) for item in c.execute(
+            "SELECT m.worker_id,m.executor,m.runnable,m.work_reason,m.membership_state,m.contribution_plan,"
+            "w.worker_number,w.reviewer_number,w.kind "
+            "FROM task_members m JOIN workers w ON w.id=m.worker_id "
+            "WHERE m.task_id=? ORDER BY m.joined_at,w.worker_number,w.reviewer_number", (task_id,))]
         return result
 
     def _worker_task(self, c, worker_id):
@@ -359,13 +392,6 @@ class Lifecycle(Collaboration):
                   "WHERE source_task_id=? AND kind='recruitment' AND state='prepared'",
                   (self.clock(), reason, task_id))
 
-    def _reconsider_dependents(self, c, task_id, reason):
-        for row in c.execute("SELECT * FROM continuations WHERE state IN ('waiting','eligible')").fetchall():
-            requirements = json.loads(row["predicate_json"]).get("requirements", [])
-            if any(item.get("task_id") == task_id for item in requirements):
-                c.execute("UPDATE continuations SET state='reconsider',wake_reason=? WHERE id=?", (reason, row["id"]))
-                self._notify(c, row["task_id"], task_id, reason)
-
     def _end_member_resumptions(self, c, task_id, worker_id, state):
         """Keep departed members' history without retaining executable tickets."""
         c.execute("UPDATE continuations SET state=?,wake_reason=? WHERE task_id=? AND preferred_worker=? "
@@ -392,8 +418,7 @@ class Lifecycle(Collaboration):
 
     def _queue_dependency_reconsideration(self, c, task_id, artifact_id, *, reason="artifact_withdrawn"):
         task = self._task(c, task_id)
-        if (task["collaboration"]["mode"] != "collaborative" or task["state"] in TERMINAL
-                or task["contract"]["kind"] in REVIEW_KINDS):
+        if task["state"] in TERMINAL or task["contract"]["kind"] in REVIEW_KINDS:
             return
         for member in c.execute("SELECT m.*,w.active_attempt,w.state AS worker_state FROM task_members m "
                                 "JOIN workers w ON w.id=m.worker_id WHERE m.task_id=? AND m.executor=1 "
@@ -423,7 +448,7 @@ class Lifecycle(Collaboration):
             c.execute("INSERT INTO continuations(id,task_id,task_revision,preferred_worker,predicate_json,checkpoint_json,"
                       "snapshot,state,wake_reason,origin_attempt,created_at) VALUES(?,?,?,?,?,?,?,'reconsider',?,?,?)",
                       (ticket_id, task_id, task["revision"], worker_id,
-                       canonical({"mode": "all", "requirements": task["contract"]["requirements"]}), checkpoint,
+                       canonical({"mode": "all"}), checkpoint,
                        origin["snapshot"] if origin["ended_at"] is not None else None,
                         reason, origin["id"], self.clock()))
             self._event(c, "continuation.reconsider", ticket_id,
@@ -479,7 +504,7 @@ class Lifecycle(Collaboration):
             replacement_id = new_id()
             c.execute("INSERT INTO continuations(id,task_id,task_revision,preferred_worker,predicate_json,checkpoint_json,"
                       "snapshot,state,wake_reason,origin_attempt,created_at) VALUES(?,?,?,?,?,?,?,'reconsider',?,?,?)",
-                      (replacement_id, task_id, revision, ticket["worker_id"], canonical({"mode": "all", "requirements": []}),
+                      (replacement_id, task_id, revision, ticket["worker_id"], canonical({"mode": "all"}),
                        ticket["checkpoint_json"], ticket["snapshot"], "task_revision_changed", ticket["origin_attempt"], self.clock()))
             self._event(c, "continuation.reconsider", replacement_id,
                         {"reason": "task_revision_changed", "superseded_interruption_id": ticket["id"],
@@ -544,7 +569,7 @@ class Lifecycle(Collaboration):
     def _record_first_turn(self, c, worker_id, task_id, turn_id=None):
         task, worker = self._task(c, task_id), self._get(c, "workers", worker_id)
         lifecycle = self._lifecycle(c, task_id)
-        if (task["collaboration"]["mode"] != "collaborative" or task["contract"]["kind"] in REVIEW_KINDS or lifecycle["initial_worker_id"] != worker_id
+        if (task["contract"]["kind"] in REVIEW_KINDS or lifecycle["initial_worker_id"] != worker_id
                 or lifecycle["recruitment_decision"] != "pending" or lifecycle["decision_helper_id"]):
             return None
         latest = self._latest_turn(c, worker)
@@ -575,6 +600,20 @@ class Lifecycle(Collaboration):
         return await self.db.call(lambda c: self._record_first_turn(c, worker_id, task_id, turn_id), write=True)
 
     async def due_recruitment_intents(self, run_id):
+        # The run driver asks every few seconds and there is rarely anything to do. Whether anything
+        # is due is read first on a read connection; the writer job below checks everything again.
+        def anything(c):
+            return c.execute(
+                "SELECT 1 FROM task_lifecycle l JOIN workers w ON w.id=l.initial_worker_id "
+                "WHERE l.recruitment_decision='pending' AND l.first_turn_id IS NOT NULL AND l.decision_helper_id IS NULL "
+                "AND w.active_attempt IS NULL AND w.state='idle' AND w.work_intention='working' AND w.run_id=? "
+                "UNION ALL SELECT 1 FROM helper_intents h JOIN workers w ON w.id=h.source_worker_id "
+                "WHERE h.kind='recruitment' AND (h.state='prepared' OR (h.state='running' AND h.raw_result_json IS NOT NULL)) "
+                "AND h.run_id=? AND w.active_attempt IS NULL AND w.state='idle' AND w.work_intention='working' LIMIT 1",
+                (run_id, run_id)).fetchone() is not None
+        if not await self.db.read(anything):
+            return []
+
         def read(c):
             try:
                 # Deciding on a first turn's recruitment is part of that worker's own work.
@@ -617,7 +656,10 @@ class Lifecycle(Collaboration):
         c.execute("UPDATE runs SET turns_used=turns_used+1 WHERE id=?", (helper["run_id"],))
         return self._helper(c, intent_id)
 
-    async def helper_uncertain(self, intent_id, reason, *, inference_uncertain=True):
+    async def helper_uncertain(self, intent_id, reason, *, inference_uncertain=True, failed=False):
+        """A decision that ended without a committed answer waits for recovery. `failed`: it
+        failed by itself, not stopped by run control or a shutdown; `helper.failed` keeps the
+        error, which recovery's reason replaces (Waker._rewake_cancelled counts it)."""
         def update(c):
             helper = self._helper(c, intent_id)
             if helper["state"] in {"prepared", "running", "uncertain"}:
@@ -625,6 +667,8 @@ class Lifecycle(Collaboration):
                           (reason, int(inference_uncertain), intent_id))
                 if inference_uncertain:
                     self._hold_helper_usage(c, helper, reason)
+                if failed:
+                    self._event(c, "helper.failed", intent_id, {"error": str(reason)[:2000]})
             return self._helper(c, intent_id)
         return await self.db.call(update, write=True)
 
@@ -667,7 +711,6 @@ class Lifecycle(Collaboration):
 
     _OPPORTUNITY_ROWS = ("SELECT t.id,l.suspended,l.initial_worker_id,l.opportunity_state,r.task_id AS review_id,"
                   "r.candidate_id,r.state AS review_state,p.priority AS operator_priority,p.pinned_at FROM tasks t "
-                  "JOIN task_collaboration s ON s.task_id=t.id AND s.mode='collaborative' "
                   "LEFT JOIN task_lifecycle l ON l.task_id=t.id "
                   "LEFT JOIN review_requests r ON r.task_id=t.id "
                   "LEFT JOIN task_admission p ON p.task_id=t.id "
@@ -758,12 +801,11 @@ class Lifecycle(Collaboration):
         """Workers that finished their previous task and may take an opportunity now; given a
         candidate, only those that never executed its task (_new_executors).
 
-        A worker that paused mid-task is waiting, not idle; so is one with saved work or a
-        message to handle, one the operator paused (on its own or with its group, or outside
-        the `scope` of a paused run), and one whose account is held or has no free session. For a
-        worker that asked to move to the other backend, that is the account it moves to: a new
-        task starts a new conversation, where it moves (in the Linux pilot, nine Codex workers
-        waiting to move to a full Claude were given new tasks and ran on Codex).
+        A worker that paused mid-task is waiting, not idle; so is one with saved work or a message
+        to handle, one the operator paused (on its own or with its group, or outside the `scope` of
+        a paused run), and one whose account is held or has no free session. For a worker that asked
+        to move to the other backend, that is the account it moves to: a new task starts a new
+        conversation, where it moves.
         """
         held = set(self._dispatch_holds(c))
         unavailable = sorted(held | {backend for backend in BACKENDS if self._backend_full(c, backend)})
@@ -792,8 +834,7 @@ class Lifecycle(Collaboration):
 
     @staticmethod
     def _previous_titles(c, worker_id):
-        """The titles of the tasks a worker executed, most recent first, then those it executed
-        in a project it was carried over from (worker.import_history)."""
+        """The titles of the tasks a worker executed, most recent first."""
         titles = []
         for row in c.execute(
                 "SELECT r.contract_json,MAX(a.created_at) AS last FROM attempts a "
@@ -806,22 +847,18 @@ class Lifecycle(Collaboration):
                 continue  # An unreadable record names no previous task.
             if isinstance(title, str):
                 titles.append(title)
-        for row in c.execute("SELECT title FROM worker_imported_tasks WHERE worker_id=? ORDER BY position",
-                             (worker_id,)):
-            if len(titles) >= DECISION_TITLES:
-                break
-            if row["title"] not in titles:
-                titles.append(row["title"])
         return titles
 
     def _admission(self, c, task):
         """A task's place in admission: the priority it is admitted by (the operator's, else its
-        contract's), both of those, and since when the operator pinned it (task_admission)."""
+        contract's), both of those, since when the operator pinned it (task_admission), and the
+        tasks that wait on it (awaited_place)."""
         row = c.execute("SELECT priority,pinned_at FROM task_admission WHERE task_id=?", (task["id"],)).fetchone()
         operator = row["priority"] if row else None
         return {"task_id": task["id"], "priority": task["contract"]["priority"] if operator is None else operator,
                 "contract_priority": task["contract"]["priority"], "operator_priority": operator,
-                "pinned_at": row["pinned_at"] if row else None}
+                "pinned_at": row["pinned_at"] if row else None,
+                **awaited_place(awaited_tasks(c).get(task["id"]))}
 
     def _admission_target(self, c, p, actor):
         """The task an operator places in admission: an unfinished one, neither a review (it goes
@@ -854,7 +891,9 @@ class Lifecycle(Collaboration):
     def _on_task_set_pinned(self, c, name, p, actor):
         """Pin a task first in admission, or unpin it. Its saved work and its opportunities go
         before every unpinned task's, and its reviews before other reviews; pinned tasks go in
-        the order they were pinned. A pin stays until it is removed; the task is not revised."""
+        the order they were pinned. A task it waits on is not pinned by that: its opportunity
+        goes first among the unpinned tasks' (_admission_key). A pin stays until it is removed;
+        the task is not revised."""
         task = self._admission_target(c, p, actor)
         if type(p.get("pinned")) is not bool:
             raise HubError("INVALID_INPUT", "Say whether the task is pinned: true or false", 422)
@@ -865,37 +904,16 @@ class Lifecycle(Collaboration):
         self._event(c, "task.pinned" if p["pinned"] else "task.unpinned", task["id"], task_id=task["id"])
         return self._admission(c, task)
 
-    @LIFECYCLE.handles("worker.import_history")
-    def _on_worker_import_history(self, c, name, p, actor):
-        """Record the tasks a worker carried over from another project executed there, most
-        recent first: assignment decisions show them as its previous tasks."""
-        self._role(actor, Role.OPERATOR)
-        self._normalize_worker_fields(c, p, "worker_id")
-        worker = self._get(c, "workers", p["worker_id"])
-        if worker["kind"] != "ordinary":
-            raise HubError("INVALID_INPUT", "Only ordinary workers take tasks by decision", 422)
-        titles = p.get("tasks")
-        if (not isinstance(titles, list) or len(titles) > DECISION_TITLES
-                or not all(isinstance(title, str) and title.strip() and len(title) <= IMPORTED_TITLE_CHARACTERS
-                           for title in titles)):
-            raise HubError("INVALID_INPUT", f"Give at most {DECISION_TITLES} task titles of at most "
-                           f"{IMPORTED_TITLE_CHARACTERS} characters", 422)
-        titles = [title.strip() for title in titles]
-        c.execute("DELETE FROM worker_imported_tasks WHERE worker_id=?", (worker["id"],))
-        c.executemany("INSERT INTO worker_imported_tasks VALUES(?,?,?)",
-                      [(worker["id"], position, title) for position, title in enumerate(titles)])
-        self._event(c, "worker.history_imported", worker["id"], {"tasks": len(titles)}, worker_id=worker["id"])
-        return {"worker_id": worker["id"], "tasks": titles}
-
     def _open_opportunities(self, c, worth=None, pinned=None):
         """Open ordinary opportunities, a task's first executor or its collaborator, in admission
         order (_admission_key). `pinned` keeps only the pinned tasks' (True) or only the others'
-        (False); `worth`, given a task ID, says whether the task is worth reading in full."""
+        (False): a task that a pinned task waits on is not itself pinned, and goes first among
+        the others. `worth`, given a task ID, says whether the task is worth reading in full."""
         result = []
         pin = "" if pinned is None else " AND p.pinned_at IS NOT NULL" if pinned else " AND p.pinned_at IS NULL"
         # Reviews get their own new reviewers (_select_task); a suspended task, or one whose first
         # executor came and whose opportunity is closed, has none (_opportunity). Left out here,
-        # they are not fetched or judged worth reading: most of the pilot's 323 open tasks were.
+        # they are not fetched or judged worth reading.
         for row in c.execute(self._OPPORTUNITY_ROWS + " AND r.task_id IS NULL AND NOT COALESCE(l.suspended,0) "
                              "AND (l.initial_worker_id IS NULL OR l.opportunity_state='open')" + pin
                              + " ORDER BY t.created_at,t.id").fetchall():
@@ -909,15 +927,28 @@ class Lifecycle(Collaboration):
                 continue
             if candidate is not None and candidate["opportunity"] in {"initial", "collaborator"}:
                 result.append(candidate)
-        return sorted(result, key=self._admission_key)
+        # Who waits on what is read once for the pass, from the live waits and the open contracts,
+        # and only when it can decide something: pinned tasks go by their pins, and one task has
+        # no order.
+        awaited = awaited_tasks(c) if not pinned and len(result) > 1 else {}
+        return sorted(result, key=lambda candidate: self._admission_key(candidate, awaited))
 
     @staticmethod
-    def _admission_key(candidate):
-        """Admission order: tasks the operator pinned first, as they were pinned; then priority, 0
-        first (the operator's, else the contract's); then the earliest published. Opening time
-        came first before, so priority only decided between tasks published together."""
-        return (candidate["pinned_at"] is None, candidate["pinned_at"] or 0, candidate["priority"],
-                candidate["published_at"], candidate["task_id"])
+    def _admission_key(candidate, awaited: dict[str, Awaited] | None = None):
+        """Admission order of open opportunities. Tasks the operator pinned go first, as they
+        were pinned. Then the tasks another task waits on, by a worker's live wait or by its
+        contract's requirement (`awaited`, by task: awaited_tasks): first those a pinned task
+        waits on, directly or through other waits, by the earliest such pin, then the others;
+        among them the task more tasks wait on goes first. Then the tasks nobody waits on.
+        Within each of these: priority, 0 first (the operator's, else the contract's), then the
+        earliest published."""
+        order = (candidate["priority"], candidate["published_at"], candidate["task_id"])
+        if candidate["pinned_at"] is not None:
+            return (0, candidate["pinned_at"], 0, *order)
+        waiting = (awaited or {}).get(candidate["task_id"])
+        if waiting is None:
+            return (3, 0, 0, *order)
+        return (2 if waiting.pinned_at is None else 1, waiting.pinned_at or 0, -len(waiting.by), *order)
 
     # An assignment decision that ended in an error, or whose claim failed.
     _FAILED_DECISION = ("kind='assignment' AND ((state='cancelled' AND COALESCE(reason,'') NOT IN "
@@ -966,16 +997,14 @@ class Lifecycle(Collaboration):
         deciding = any(row["state"] != "uncertain" for row in live)
         waiting = {row["source_task_id"] for row in live}
         # Who can take an opportunity is the same for every one of them until one is claimed.
-        # Without a session for a new worker, and with no idle worker or a decision already
-        # running, none can be given a worker now: finding that out by reading every open task
-        # in full took about 800 statements per admission in the pilot, a few seconds each.
+        # Without a session for a new worker, and with no idle worker or a decision already running,
+        # none can be given a worker now.
         idle, fresh = self._idle_workers(c, run_id, scope=scope), self._new_worker_free(c, closed)
         if not fresh and (not idle or deciding):
             return None
-        # What the decisions and executors of every open task say, read at once: per task it
-        # was three statements, about 1,000 a pass that admitted nothing in the Linux pilot, each
-        # slow while the coordination thread shares the interpreter. Choosing does not change it
-        # for the other tasks: a claim ends the pass, and a decision begun only adds its own.
+        # What the decisions and executors of every open task say, read at once. Choosing does not
+        # change it for the other tasks: a claim ends the pass, and a decision begun only adds its
+        # own.
         exhausted, offers = self._exhausted_decisions(c), self._new_worker_offers(c)
         executed = self._executors_among(c, [worker["id"] for worker in idle])
         # A task that keeps its number has a new worker as its first executor, never an idle one.
@@ -992,7 +1021,7 @@ class Lifecycle(Collaboration):
 
         def worth(task_id):
             # While a decision runs, an opportunity that would wait for another is not read in
-            # full: with 26 open and 43 idle workers, that was about 800 statements a pass.
+            # full: reading each of them would cost many statements a pass.
             return task_id not in waiting and (not deciding or task_id in offers or not choices(task_id))
 
         for candidate in self._open_opportunities(c, worth, pinned):
@@ -1318,16 +1347,14 @@ class Lifecycle(Collaboration):
 
     def _admission_candidates(self, c, *, reviews, unstartable=(), fresh_reviews=True, pinned=None, moves=()):
         """In one statement, the reviews (or other tasks) _saved_work_possible may accept, in
-        admission order (reviews first; then pinned tasks, or reviews of pinned tasks, as they
-        were pinned; then priority and age): a superset it then checks exactly. `pinned` keeps
-        only the pinned other tasks (True) or only the rest (False). Saved work of a worker
-        whose account cannot start a session now
-        (`unstartable`) is left out, as _select_task would skip it, unless the worker, on an
-        account of `moves[1]`, asked to move to one of `moves[0]` (_admission_backend); a first
-        turn's pending recruitment decision is not, nor is a review that would get a new reviewer
-        unless `fresh_reviews`. Checking and reading every open task in full took about 1,100
-        statements per admission; on the pilot's busy coordination thread each cost
-        milliseconds, two to nine seconds in all."""
+        admission order (reviews first; then pinned tasks, or reviews of pinned tasks, as they were
+        pinned; then priority and age): a superset it then checks exactly. `pinned` keeps only the
+        pinned other tasks (True) or only the rest (False). Saved work of a worker whose account
+        cannot start a session now (`unstartable`) is left out, as _select_task would skip it,
+        unless the worker, on an account of `moves[1]`, asked to move to one of `moves[0]`
+        (_admission_backend); a first turn's pending recruitment decision is not, nor is a review
+        that would get a new reviewer unless `fresh_reviews`. Checking and reading every open task
+        in full instead would cost many statements per admission."""
         blocked = sorted(unstartable)
         params = list(blocked)
         movable = ""
@@ -1663,8 +1690,8 @@ class Lifecycle(Collaboration):
     async def next_assignment(self, run_id, *, prepare=True):
         """The next admissible work, claimed. `prepare=False` returns the claim before its Library
         checkout: the run driver prepares that in the worker's own activation, and no model turn
-        starts before it (turn.reserve). Prepared here, each admission waited about 20 s for it,
-        and admission takes one item at a time."""
+        starts before it (turn.reserve). Prepared here, each admission would wait for it, and
+        admission takes one item at a time."""
         def select(c):
             try:
                 # While the run is paused, individually resumed workers continue only their own
@@ -1679,8 +1706,8 @@ class Lifecycle(Collaboration):
                 return None  # Recovery bookkeeping continues; no new model input is admitted.
             # Any worker of a held account, and an ordinary worker of an account whose sessions
             # are all in use or whose next session waits for launch spacing, cannot start now: it
-            # is skipped before its claim, which unheld would only roll back. Such claims were
-            # most of each pass, with every session in use and later during the spacing.
+            # is skipped before its claim, which unheld would only roll back. Such claims can be
+            # most of a pass while every session is in use or during the spacing.
             closed = {backend for backend in BACKENDS if self._backend_full(c, backend)} | self._spacing_blocked(c)
             # Likewise the accounts whose workers or reviewers are paused, by the run or by their
             # group, except for people resumed on their own: with Codex's workers paused, their
@@ -1744,11 +1771,10 @@ class Lifecycle(Collaboration):
                         break
                 return None
 
-            # A due batch goes first, then reviews, then resumptions, messages and other tasks.
-            # Each call admits one item in this order. Behind resumptions and messages a due
-            # batch waited 20 minutes on a busy run with fifteen contributions ready, and no new
-            # reviewer started for over half an hour with 33 reviews pending (Linux pilot). When
-            # no batch is due its check costs a count, or a row while a batch is open.
+            # A due batch goes first, then reviews, then resumptions, messages and other tasks. Each
+            # call admits one item in this order. Behind resumptions and messages, a due batch and
+            # new reviewers could wait long on a busy run. When no batch is due its check costs a
+            # count, or a row while a batch is open.
             outcome, batch_work = self._admit_item(c, "batch_admission", "integrator", None, skippable,
                 lambda: unheld(self._batch_assignment(c, run_id, scope)))
             if outcome == "done" and batch_work:
@@ -1757,7 +1783,7 @@ class Lifecycle(Collaboration):
             if review is not None:
                 return review
             # A ticket whose worker is busy (`free` fails) would only end in ALREADY_CLAIMED, after
-            # reading its task in full: five of them did on every admission in the pilot.
+            # reading its task in full.
             for table, command, key, owner, predicate, free in (
                 ("interruption_checkpoints", "interruption.resume", "interruption_id", "worker_id", "state='parked'",
                  "w.active_attempt IS NULL AND w.state='suspended'"),
@@ -1779,7 +1805,7 @@ class Lifecycle(Collaboration):
                     if outcome == "done":
                         return self._assignment_metadata(c, result)
             # A worker with work in hand reads its messages in that work's turn: _message_assignment
-            # declines it at once, so it is not even tried (about thirty per admission in the pilot).
+            # declines it at once, so it is not even tried.
             for row in c.execute("SELECT * FROM workers WHERE pending_wake=1 AND active_attempt IS NULL "
                                  "AND work_intention IN ('waiting','idle') ORDER BY created_at,id").fetchall():
                 if not startable(row) or not self._scope_admits(c, run_id, scope, row["id"]):
@@ -1799,7 +1825,9 @@ class Lifecycle(Collaboration):
                                                    lambda: unheld(self._assign_opportunities(c, run_id, scope, pinned)))
                 return result if outcome == "done" else None
             # Tasks the operator pinned go before other saved work and new tasks: their saved work,
-            # then their opportunities (task.set_pinned). Without a pin this costs one row.
+            # then their opportunities (task.set_pinned). Without a pin this costs one row. A task
+            # that a pinned task waits on is not pinned: its opportunity is the first of the others'
+            # (_admission_key), after their saved work.
             if c.execute("SELECT 1 FROM task_admission WHERE pinned_at IS NOT NULL LIMIT 1").fetchone():
                 pinned = assign_tasks(reviews=False, pinned=True) or assign_opportunities(pinned=True)
                 if pinned is not None:
@@ -1895,6 +1923,48 @@ class Lifecycle(Collaboration):
                 "evidence_ids": [item["id"] for item in artifact["evidence"]
                                  if item["verdict"] == "accepted" and not item["qualifications"]]}
 
+    # A Lean file of the published Library, relative to its root, and a declaration's name.
+    _LIBRARY_FILE = re.compile(r"(?:[A-Za-z0-9_+-][A-Za-z0-9_.+-]*/)*[A-Za-z0-9_+-][A-Za-z0-9_.+-]*\.lean")
+    _LEAN_NAME = re.compile(r"[^\s.]+(?:\.[^\s.]+)*")
+    # The start of a declaration, after its attributes and modifiers, up to its last name.
+    _DECLARATION_HEAD = (r"^[ \t]*(?:@\[[^\]\n]*\][ \t\n]*)*"
+                         r"(?:(?:private|protected|public|noncomputable|nonrec|unsafe|partial|scoped|local)[ \t]+)*"
+                         r"(?:theorem|lemma|def|abbrev|instance|structure|class|inductive|opaque)[ \t]+"
+                         r"(?:_root_\.)?(?:[^\s.:({\[]+\.)*")
+    LIBRARY_EVIDENCE_BYTES = 4_000_000
+
+    def _library_reference(self, item):
+        """A declaration of the published Library named as completion evidence, where this
+        instance holds no artifact for the result: the Library it began with had the result, or
+        another task published it. Checked against the current public view: `path` is a Lean
+        file of it, and that file declares `declaration` (by its last name, after a declaration
+        keyword). Everything in the public view was independently accepted and published, so the
+        reference counts as an independently accepted result. That the declaration is what the
+        condition asks for is the declarer's explanation, as it is for an artifact."""
+        from .content import _path, _read
+
+        if (not isinstance(item, dict) or set(item) - {"path", "declaration", "commit", "sha256"}
+                or not isinstance(item.get("path"), str) or not isinstance(item.get("declaration"), str)
+                or len(item["path"]) > 400 or len(item["declaration"]) > 400
+                or not self._LIBRARY_FILE.fullmatch(item["path"])
+                or not self._LEAN_NAME.fullmatch(item["declaration"])):
+            raise HubError("LIBRARY_EVIDENCE_INVALID", "A Library reference gives `path`, a Lean file of the published "
+                           "Library relative to its root, and `declaration`, the full name of a declaration in it", 422)
+        path, name = item["path"], item["declaration"]
+        root = self.content.library_root
+        try:
+            current = json.loads(_read(_path(root, "current.json")))
+            body = _read(_path(root, f"{current['root']}/{path}"), max_bytes=self.LIBRARY_EVIDENCE_BYTES)
+            commit = str(current["commit"])
+        except (OSError, ValueError, KeyError, TypeError) as error:  # ContentError is a ValueError.
+            raise HubError("LIBRARY_EVIDENCE_MISSING", f"{path} is not a Lean file of the published Library: give its "
+                           "path as it is under the Library's root now (the Integrator may have moved it)", 409) from error
+        last = re.escape(name.rsplit(".", 1)[-1])
+        if not re.search(self._DECLARATION_HEAD + last + r"(?![\w'!?]|\.[^{\s])",
+                         body.decode("utf-8", errors="replace"), re.MULTILINE):
+            raise HubError("LIBRARY_EVIDENCE_MISSING", f"{path} of the published Library declares no {name}", 409)
+        return {"path": path, "declaration": name, "commit": commit, "sha256": hashlib.sha256(body).hexdigest()}
+
     def _completion_evidence(self, c, task, evidence):
         conditions = self._conditions(c, task)
         if not isinstance(evidence, dict) or set(evidence) != set(conditions):
@@ -1905,15 +1975,24 @@ class Lifecycle(Collaboration):
                     or not mapping["explanation"].strip() or len(mapping["explanation"]) > 10000):
                 raise HubError("ACCEPTANCE_MAP_REQUIRED", "Each acceptance condition needs a bounded explanation", 422)
             ids = mapping.get("artifact_ids", [item["artifact_id"] for item in mapping.get("results", [])])
-            if not isinstance(ids, list) or not ids or len(ids) > 100 or not all(isinstance(item, str) for item in ids):
-                raise HubError("ACCEPTANCE_EVIDENCE_REQUIRED", "Each condition needs accepted result references", 422)
+            library = mapping.get("library", [])
+            if (not isinstance(ids, list) or not isinstance(library, list) or not (ids or library) or len(ids) > 100
+                    or len(library) > 20 or not all(isinstance(item, str) for item in ids)):
+                raise HubError("ACCEPTANCE_EVIDENCE_REQUIRED", "Each condition needs accepted result references: "
+                               "artifact IDs, or declarations of the published Library", 422)
             normalized[key] = {"explanation": mapping["explanation"],
                                "results": [self._accepted_reference(c, artifact_id) for artifact_id in ids]}
-            if key in {"objective", "current-objective"} and not any(
+            if library:
+                # Published in the Library without an artifact of this instance (_library_reference).
+                normalized[key]["library"] = [self._library_reference(item) for item in library]
+            if key in {"objective", "current-objective"} and not library and not any(
                     result["review_receipt_id"] for result in normalized[key]["results"]):
                 raise HubError("INDEPENDENT_EVIDENCE_REQUIRED", "Objective fulfillment needs independently accepted results")
         original = self._original_task(c, task["id"])["contract"]
-        if any(not self._requirement(c, requirement) for requirement in original["requirements"] + task["contract"]["requirements"]):
+        # A first requirement the current revision re-pointed to a later revision of its task
+        # is met through the current one (standing_requirements).
+        if any(not self._requirement(c, requirement) for requirement in standing_requirements(
+                original["requirements"], task["contract"]["requirements"])):
             raise HubError("PREREQUISITES_MISSING", "Original and current acceptance dependencies must remain satisfied")
         return conditions, normalized
 
@@ -2169,10 +2248,14 @@ class Lifecycle(Collaboration):
                     item = resolution[key]
                     if (not isinstance(item, dict) or item.get("outcome") not in {"satisfied", "optional_extension"}
                             or not isinstance(item.get("explanation"), str) or not item["explanation"].strip()
-                            or not item.get("artifact_ids")):
+                            or not isinstance(item.get("artifact_ids", []), list)
+                            or not isinstance(item.get("library", []), list)
+                            or not (item.get("artifact_ids") or item.get("library"))):
                         raise HubError("FEEDBACK_UNRESOLVED", "A bare assertion cannot resolve a concrete objection")
-                    for artifact_id in item["artifact_ids"]:
+                    for artifact_id in item.get("artifact_ids", []):
                         self._accepted_reference(c, artifact_id)
+                    for reference in item.get("library", []):
+                        self._library_reference(reference)
             self._capture_completion_drain(c, task, declaration["id"])
             c.execute("UPDATE task_completion_declarations SET state='finalizing',decision_reason=?,resolution_json=?,"
                       "evidence_json=?,decided_at=? WHERE id=?",
@@ -2330,11 +2413,9 @@ class Lifecycle(Collaboration):
         return authors
 
     def _corrected_candidate(self, c, attempt, task, p):
-        """The candidate a submission corrects when it names none in `replaces`: the only one
-        of the task that was rejected or withdrawn and not corrected since, of the same kind and
-        with the same source files, that its author contributed to. In the Linux pilot 5
-        corrections like that named none, and a requirement naming the one they corrected could
-        never be met; of the 192 that named one, 176 had such a candidate, always the one named."""
+        """The candidate a submission corrects when it names none in `replaces`: the only one of the
+        task that was rejected or withdrawn and not corrected since, of the same kind and with the
+        same source files, that its author contributed to."""
         from .plugins import load_plugin
         try:
             paths = self._publication_paths(task, p, load_plugin(task["contract"]["domain"]))
@@ -2477,7 +2558,6 @@ class Lifecycle(Collaboration):
                 if not survivors:
                     c.execute("UPDATE tasks SET state='retired' WHERE id=?", (task["id"],))
                     self._invalidate_reviews(c, task["id"], "host_execution_unrecoverable")
-                    self._reconsider_dependents(c, task["id"], "dependency_retired")
                     self._end_closed_subscriptions(c, task["id"], "subscribed_task_retired")
                 else:
                     self._recompute_task(c, task["id"])
@@ -2545,7 +2625,7 @@ class Lifecycle(Collaboration):
         epoch = p.get("epoch", worker["usage_epoch"])
         if epoch != worker["usage_epoch"]:
             raise HubError("STALE_USAGE", "Usage belongs to another native binding")
-        raw = p["sample"]
+        raw = usage_samples(p)[-1]  # The row keeps the latest sample.
         c.execute("INSERT INTO native_usage_samples VALUES(?,?,?,?,?) ON CONFLICT(worker_id,epoch) DO UPDATE SET "
                   "sha256=excluded.sha256,sample_json=excluded.sample_json,created_at=excluded.created_at "
                   "WHERE native_usage_samples.sha256<>excluded.sha256",
@@ -2791,7 +2871,6 @@ class Lifecycle(Collaboration):
                   actor.worker_id or "operator", reason, int(material), self.clock()))
         c.execute("UPDATE task_completion_declarations SET state='invalidated',decision_reason='task_revision_changed' "
                   "WHERE task_id=? AND state IN ('pending','finalizing')", (task["id"],))
-        self._reconsider_dependents(c, task["id"], "dependency_revision_changed")
         if material:
             # Only open tasks whose contract names this task are read (`_withdraw` says why).
             for row in c.execute("SELECT t.id,r.contract_json FROM tasks t JOIN task_revisions r "
@@ -2913,7 +2992,6 @@ class Lifecycle(Collaboration):
             c.execute("UPDATE task_completion_declarations SET state='invalidated',decision_reason='artifact_withdrawn' "
                       "WHERE task_id=? AND state IN ('pending','finalizing')", (artifact["task_id"],))
             self._notify(c, artifact["task_id"], artifact["id"], "withdrawal_requires_acceptance_recheck")
-            self._reconsider_dependents(c, artifact["task_id"], "dependency_artifact_withdrawn")
         self._refresh_waits(c)
         return {"withdrawn": withdrawn}
 
@@ -2950,7 +3028,6 @@ class Lifecycle(Collaboration):
             self._drain_task(c, task["id"], "all_executors_left")
             self._invalidate_reviews(c, task["id"], "host_executors_left")
             self._notify(c, task["id"], task["id"], p["reason"])
-            self._reconsider_dependents(c, task["id"], "dependency_retired")
             self._end_closed_subscriptions(c, task["id"], "subscribed_task_retired")
             self._refresh_waits(c)
         return self._task(c, task["id"])
@@ -3039,7 +3116,7 @@ class Lifecycle(Collaboration):
             c.execute("UPDATE project_lifecycle SET state='running',shutdown_reason=NULL WHERE id=1")
         # A parked ticket owns the saved session. Earlier preflight errors
         # must not change its state and make interruption.resume skip it.
-        # Old idle tickets are repaired once at startup, not on every Resume.
+        # Stale idle tickets are repaired once at startup, not on every Resume.
         c.execute("UPDATE workers SET state='idle' WHERE state='suspended' AND work_intention='working' AND active_attempt IS NULL "
                   "AND id IN (SELECT a.worker_id FROM attempts a WHERE a.state='preflight_held' "
                   "AND a.id=(SELECT latest.id FROM attempts latest WHERE latest.worker_id=a.worker_id "
@@ -3141,7 +3218,6 @@ class Lifecycle(Collaboration):
             c.execute("UPDATE task_members SET membership_state='ended',runnable=0 WHERE task_id=?", (p["task_id"],))
             for member in c.execute("SELECT worker_id FROM task_members WHERE task_id=?", (p["task_id"],)).fetchall():
                 self._release_ended_member(c, p["task_id"], member["worker_id"])
-            self._reconsider_dependents(c, p["task_id"], "dependency_retired")
             self._end_closed_subscriptions(c, p["task_id"], "subscribed_task_retired")
         if name == "worker.recover" and result.get("directive") == "recovered":
             c.execute("UPDATE workers SET state='suspended' WHERE id=? AND active_attempt IS NULL AND state='idle' "

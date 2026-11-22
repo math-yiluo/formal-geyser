@@ -40,10 +40,8 @@ from .storage import canonical, digest
 _MAX_ARCHIVE_BYTES = 2 * MAX_SNAPSHOT_BYTES + 64 * 1024 * 1024
 _MAX_ARCHIVE_FILES = 2 * MAX_SNAPSHOT_FILES + 32  # Original/final trees and bounded evidence files.
 # In a submission archive prepared against its Library base: that base, and what the candidate
-# removed from it. `files/` then holds only what differs from the base (and the Lean/Markdown
-# pair); every other file of the snapshot is the base's. In the Linux pilot each archive held
-# the whole Library, 1,000 to 1,900 files: 17 GB in all, and writing, verifying and moving
-# them took a third of the service's CPU.
+# removed from it. `files/` then holds only what differs from the base (and the Lean/Markdown pair);
+# every other file of the snapshot is the base's.
 BASE_FILE = "base.json"
 
 
@@ -359,9 +357,8 @@ class ArtifactFiles:
         during cleanup preserves one complete verified copy. Existing immutable
         destinations must match exactly; retries never overwrite them.
 
-        The copy is read, written, flushed and verified outside the content lock, which is
-        held only to rename it into place, journal the move and remove the old folder. In
-        the Linux pilot an accepted archive (1,029 files) took 50 to 85 s under the lock.
+        The copy is read, written, flushed and verified outside the content lock, which is held only
+        to rename it into place, journal the move and remove the old folder.
         """
         version, body_sha = self.version(data), digest(data)
         source = _plain(source)

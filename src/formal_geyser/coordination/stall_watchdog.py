@@ -1,9 +1,5 @@
 """Write every thread's stack to the log when TaskHub stalls; no debugger and no root.
 
-In the Linux pilot one admission took 12 minutes and nearly every worker went quiet meanwhile,
-while the coordination thread was idle and the API still answered. py-spy could not attach
-without root (`kernel.yama.ptrace_scope=1`), so this runs inside the service instead.
-
 A stall is either of two signs: the event loop has not run a one-second timer for
 `loop_seconds`, or a watched operation (an admission) has run for `operation_seconds`. Its
 report gives the reasons, the default thread pool and the caller's description (the
@@ -11,6 +7,10 @@ coordination queue), then every thread's stack with its CPU use over one second,
 stacks once, and, while the event loop still runs, each stalled operation's await chain and
 all tasks counted by where they wait. A stall is reported when it starts and every
 `repeat_seconds` while it lasts; its end is logged too.
+
+Below a stall, the same timer says how late the event loop ran it: every five minutes an
+`Event loop summary:` line gives the beats, the longest and total lateness, and the beats more
+than 0.1 s and more than 1 s late (instruments.LoopLateness).
 """
 from __future__ import annotations
 
@@ -27,6 +27,8 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
+
+from . import instruments, pools
 
 logger = logging.getLogger(__name__)
 
@@ -115,15 +117,18 @@ class StallWatchdog:
     def __init__(self, *, describe: Callable[[], list[str]] | None = None,
                  loop_seconds: float = LOOP_SECONDS, operation_seconds: float = OPERATION_SECONDS,
                  repeat_seconds: float = REPEAT_SECONDS, check_seconds: float = CHECK_SECONDS,
-                 cpu_sample_seconds: float = CPU_SAMPLE_SECONDS, log: logging.Logger = logger):
+                 cpu_sample_seconds: float = CPU_SAMPLE_SECONDS, log: logging.Logger = logger,
+                 lateness: instruments.LoopLateness | None = None):
         self.describe = describe
         self.loop_seconds, self.operation_seconds = loop_seconds, operation_seconds
         self.repeat_seconds, self.check_seconds = repeat_seconds, check_seconds
         self.cpu_sample_seconds = cpu_sample_seconds
         self.log = log
+        self.lateness = instruments.LOOP_LATENESS if lateness is None else lateness
         self.loop: asyncio.AbstractEventLoop | None = None
         self.loop_thread = ""
         self._beat = time.monotonic()
+        self._due = self._beat  # When the event loop was asked to run the next beat.
         self._timer: asyncio.TimerHandle | None = None
         self._thread: threading.Thread | None = None
         self._stop = threading.Event()
@@ -135,6 +140,7 @@ class StallWatchdog:
         self.loop = asyncio.get_running_loop()
         self.loop_thread = threading.current_thread().name
         self._beat = time.monotonic()
+        self._due = self._beat + self.check_seconds
         self._timer = self.loop.call_later(self.check_seconds, self._tick)
         self._thread = threading.Thread(target=self._run, name="taskhub-stall-watchdog", daemon=True)
         self._thread.start()
@@ -148,9 +154,16 @@ class StallWatchdog:
             self._thread.join(timeout=ANSWER_SECONDS + self.cpu_sample_seconds + 5)
 
     def _tick(self) -> None:
-        self._beat = time.monotonic()
+        now = time.monotonic()
+        late = max(0.0, now - self._due)
+        self._beat = now
         if not self._stop.is_set() and self.loop is not None:
+            self._due = now + self.check_seconds
             self._timer = self.loop.call_later(self.check_seconds, self._tick)
+        # After the next beat is set: the beat goes on whatever becomes of this record.
+        summary = self.lateness.record(late, now)
+        if summary is not None:
+            self.log.info("Event loop summary: %s", instruments.summary_line(summary))
 
     def _run(self) -> None:
         while not self._stop.wait(self.check_seconds):
@@ -186,7 +199,7 @@ class StallWatchdog:
         return report
 
     def report(self, reasons: list[str], stalled: list[Watch], *, loop_running: bool) -> str:
-        lines = ["TaskHub stall: " + "; ".join(reasons) + ".", self._pool()]
+        lines = ["TaskHub stall: " + "; ".join(reasons) + ".", self._pool(), *pools.load()]
         if self.describe is not None:
             try:
                 lines.extend(self.describe())

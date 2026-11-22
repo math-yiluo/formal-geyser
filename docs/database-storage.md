@@ -77,7 +77,35 @@ unprivileged process can set it back. A Library refresh tells a worker's own
 changes from Library files by the same hashes. The short commit rechecks
 worker/attempt/session/epoch, task revision and recorded Library base before
 using the prepared snapshot. Snapshots and Library refreshes for one worker share
-a filesystem lock.
+the worker's workspace lock in TaskHub. A refresh's per-file work, the resting of a copy
+and its restore also hold the workspace's file lock (`library_checkout.workspace_files`, an
+exclusive `flock` on `workers/<id>`), and a restore passes it before any snapshot.
+
+They run in TaskHub's workspaces thread pool, never in the default executor that light
+calls use (`coordination/pools.py`). While TaskHub serves, a snapshot's listing, reading
+and storing run in a bookkeeping worker process (`[coordination] bookkeeping_processes`,
+default 4; `formal_geyser.offload`), outside TaskHub's interpreter lock; TaskHub passes the
+remembered hashes in and keeps what comes back. Blobs are named by their content and written
+by atomic rename, so any process may write them, and the blob store's lock guards only its
+caches. A native tree of 512 files or more (a Library view) is verified in such a process
+too. A verified view is reused while its manifest, folders and files keep their size,
+modification time and file ID; for a view of 512 paths or more that walk also runs in such
+a process (`content.watch_unchanged`), which is passed the paths and identities as two byte
+strings and answers yes or no.
+
+The per-file work of a checkout runs there as well (`library_checkout.refresh_files`,
+`library_rest.rest_files`, `library_rest.restore_files`). For a refresh, TaskHub compares
+the head's and the base's file maps, which it keeps for the two most recently read Library
+snapshots, and passes the process the changed paths with their two hashes and what the last
+snapshot remembers of those files.
+The process looks at each path, writes or removes the files only the Library changed and
+writes each conflict's incoming file, with the checks, refusals and errors of the same
+function run in a thread. The pool thread that asked waits for it, so the caller's
+cancellation still waits for a started change. If the process ends, the call is made again
+in that thread from its first look: a file already written is equal to the head and is
+left, and a file the process was writing when it ended can be reported as a conflict, as
+after a crash of TaskHub at that point. The file lock keeps that second call, or a call of
+a restarted TaskHub, from running beside a process that has not ended yet.
 
 Claiming work reserves its existing attempt and fence, then prepares the Library
 checkout outside the writer. `attempt_workspaces` records that boundary;
@@ -111,6 +139,38 @@ uncertain accounting and never refund tokens. Runs retain their charged totals. 
 start/end totals per turn; exact conversations and native transcripts remain files.
 Helper accounting still deduplicates incremental samples by sample ID, because
 those are deltas rather than ordinary cumulative worker totals.
+
+The runtimes' `usage.record` commands share transactions (`storage.GroupedWrites`): those
+waiting when a job of the coordination thread starts run in it, each in a savepoint of its
+own, under one COMMIT, and each caller is answered after it. Account usage reports
+(`{backend}_profile_usage`) are noted in memory and written by one job at a time, the latest
+of each window; a limit writes those noted before it in its own transaction, and the views of
+the windows count what is noted with what is written.
+
+How much of the token usage is recorded is a setting (`coordination/usage_recording.py`):
+`[coordination] usage_recording` in `project.toml`, or the operator's choice, which overrides it
+(`runtime.set_usage_recording`, `taskctl backend usage-recording`, Project settings in the
+dashboard; `GET /v1/runtime/backend` reports it as `usage_recording`).
+
+| Mode | What is written | What it costs |
+|---|---|---|
+| `live` (default) | Each sample as it comes. | A writer job and a COMMIT for each drain of each running turn. |
+| `turn` | A turn's samples together when it ends, each recorded as if it had come alone: the same numbers as `live` once the turn is over. Up to 1,000 are kept; a turn with more records them in parts. | Token counts stand still while a turn runs. A turn whose process dies loses its own samples; the conversation's next recorded sample still carries its cumulative total, so the run's total catches up. |
+| `off` | Nothing. | Run totals, the turns' token counts and what is read from them (`/v1/runtime/rotation`, credits) stand still. A decision's usage (`helper.usage`) is not recorded either. |
+
+The account usage windows are another record and are written in every mode: they decide
+which profile a backend uses. The context size that asks an aggressive conversation to
+rotate is judged from the samples as they come in every mode. In a project that has not
+always recorded as `live`, the growth a rotation needs is counted from the conversation's first
+request on record or the first its runner saw, whichever is smaller (after a restart of TaskHub
+the runner's is a later one); in a project that always has, from the one on record, as before.
+
+The runner reads the mode whenever an activation or a decision begins, and every running turn
+follows it from its next sample; samples a running turn kept for its end are dropped when
+recording goes off. When recording goes on again after `off`, a conversation's
+count continues from its first sample recorded after that: of what its cumulative total grew
+by meanwhile, only that sample's own request is charged and counted for its turn. A changed
+`project.toml` is noticed when TaskHub starts.
 
 Assignment decisions keep their small offer (the idle workers and their previous task
 titles) inline.

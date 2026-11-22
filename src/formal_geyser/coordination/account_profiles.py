@@ -22,12 +22,20 @@ also select a profile by hand, which clears its recorded limit and puts it first
 The operator may also take a profile out of the rotation (an account kept for other use): it is
 never selected, and when it is the one in use, the next usable one is selected at once. While no
 profile in the rotation can be used, the backend's sessions wait for the operator.
+
+A backend may also bill some profiles to an API key instead of a sign-in (Claude's
+``api_key_profiles``): such a profile can be used while its key file holds a key, a limit it
+reaches (a refused key, no credit left) ends when a new key is written, and sessions leave it for
+the first usable profile ahead of it in the order as soon as one can be used again, so paid credit
+is spent only while the profiles ahead of it cannot be used.
 """
 from __future__ import annotations
 
 import asyncio
 import datetime as dt
 import logging
+import math
+import threading
 import time
 from dataclasses import dataclass
 from pathlib import Path
@@ -42,6 +50,20 @@ logger = logging.getLogger(__name__)
 HISTORY_KEPT = 200
 HISTORY_SHOWN = 20
 USAGE_STATUSES = ("allowed", "allowed_warning", "rejected")
+
+
+class _NotedReports:
+    """Account usage reports noted and not yet written: the latest of each backend's profile's
+    window, how many reports were noted, how many of them are written or given up, and who waits.
+    `writing` holds the reports a job took and has not yet committed, so that views still see them."""
+
+    def __init__(self) -> None:
+        self.lock = threading.Lock()
+        self.rows: dict[tuple[str, str, str], tuple] = {}
+        self.writing: dict[tuple[str, str, str], tuple] = {}
+        self.count = 0
+        self.settled = 0
+        self.waiters: list[asyncio.Future] = []
 # The name of the only profile when none are configured.
 DEFAULT_PROFILE = "default"
 # A limit reported without a reset time is tried again after this long.
@@ -50,6 +72,11 @@ UNKNOWN_RESET_MS = 3_600_000
 FILES_SECONDS = 30.0
 # The kinds of limit the tabs name.
 LIMIT_KINDS = ("5h", "weekly", "overage")
+# A profile whose account refused the model it was asked to run (codex_profiles.codex_model_refused):
+# set aside like a usage limit, for MODEL_REFUSAL_MS, and passed over by the walk, whose account
+# check reads only usage. Selecting the profile, or choosing another model for a role, ends it.
+MODEL_LIMIT = "model"
+MODEL_REFUSAL_MS = 86_400_000
 # How long an account check that found a profile usable answers for it.
 CHECK_SECONDS = 300.0
 # While every profile in the rotation was found at its limit, the walk through them is tried again
@@ -77,6 +104,8 @@ CREATE TABLE IF NOT EXISTS {backend}_profile_excluded(profile TEXT PRIMARY KEY, 
 CREATE TABLE IF NOT EXISTS {backend}_profile_priority(profile TEXT PRIMARY KEY, position INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS {backend}_profile_walk(
  id INTEGER PRIMARY KEY CHECK(id=1), all_limited_at INTEGER NOT NULL, retry_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS {backend}_profile_spend(
+ profile TEXT PRIMARY KEY, spent_usd REAL NOT NULL, since INTEGER NOT NULL, updated_at INTEGER NOT NULL);
 """
 
 
@@ -92,6 +121,13 @@ class ProfileKind:
     # report does not say) and which limit it is.
     parse: Callable[[str, int], tuple[int | None, str]]
     sign_in_command: str  # How to sign a profile in, given its directory as {home}.
+    # The API key file a profile bills with instead of a sign-in, given the backend's configuration
+    # and the profile's name (None: the profile signs in); and how to write it, given the name as {name}.
+    credential: Callable[[Any, str], Path | None] | None = None
+    credential_command: str = ""
+    # Whose key a key profile bills, given the configuration and its name (Claude: "anthropic" or
+    # "openai"); sessions and the profile's tab name it. None: not told apart.
+    provider: Callable[[Any, str], str | None] | None = None
 
 
 class ProfileLayoutError(RuntimeError):
@@ -142,8 +178,23 @@ def prepare_profile(kind: ProfileKind, config: Any, name: str) -> Path:
     return home
 
 
+def api_key_state(key: Path) -> dict[str, Any]:
+    """An API key profile's key file: the profile counts as signed in while the file holds
+    something, and when it last changed (epoch milliseconds) tells whether a limit was reached with
+    the key now there. The key's directory is made (only its owner may enter it), so that sandboxed
+    commands are kept out of it before any key is written (native_permissions.protected_reads)."""
+    state: dict[str, Any] = {"signed_in": False, "api_key": str(key), "api_key_at": None}
+    try:
+        key.parent.mkdir(parents=True, exist_ok=True, mode=0o700)
+        status = key.stat()
+    except OSError:
+        return state
+    return {**state, "signed_in": status.st_size > 0, "api_key_at": status.st_mtime_ns // 1_000_000}
+
+
 def profile_files(kind: ProfileKind, config: Any) -> dict[str, dict[str, Any]]:
-    """Each profile's directory, prepared: whether it holds a sign-in, and any layout problem."""
+    """Each profile's directory, prepared: whether it holds a sign-in (or, for an API key profile,
+    whether its key file holds a key), and any layout problem."""
     files = {}
     for name in profile_names(kind, config):
         problem = None
@@ -151,7 +202,9 @@ def profile_files(kind: ProfileKind, config: Any) -> dict[str, dict[str, Any]]:
             home = prepare_profile(kind, config, name)
         except (ProfileLayoutError, OSError) as error:
             home, problem = profile_home(kind, config, name), str(error)
-        files[name] = {"home": str(home), "signed_in": (home / kind.sign_in).is_file(), "problem": problem}
+        key = kind.credential(config, name) if kind.credential is not None else None
+        signed_in = api_key_state(key) if key is not None else {"signed_in": (home / kind.sign_in).is_file()}
+        files[name] = {"home": str(home), **signed_in, "problem": problem}
     return files
 
 
@@ -191,8 +244,19 @@ class AccountProfiles:
         return cached[1] if cached else {}
 
     def _profile_limits(self, c, kind: ProfileKind, now: int) -> dict[str, dict[str, Any]]:
-        return {row["profile"]: dict(row) for row in c.execute(
-            f"SELECT * FROM {kind.backend}_profile_limits WHERE limited_until>?", (now,))}
+        """The limits in force. An API key profile's limit ends when a new key is written: one
+        written after the limit was reported was not the key that reached it."""
+        files = self._profile_files_now(kind)
+        limits = {}
+        for row in c.execute(f"SELECT * FROM {kind.backend}_profile_limits WHERE limited_until>?", (now,)):
+            written = files.get(row["profile"], {}).get("api_key_at")
+            if written is None or written <= row["reported_at"]:
+                limits[row["profile"]] = dict(row)
+        return limits
+
+    def _api_key_profile(self, kind: ProfileKind, name: str) -> bool:
+        """Whether the profile bills an API key instead of a sign-in."""
+        return kind.credential is not None and kind.credential(self._profile_config(kind), name) is not None
 
     def _profile_priority(self, c, kind: ProfileKind) -> list[str]:
         """The profiles in the operator's order of preference: the order they set, else the
@@ -248,14 +312,16 @@ class AccountProfiles:
         """The selected profile while it can be used, by its recorded limits; else the first usable
         one in the order of preference, which becomes the selected one (`reason`: why the selected
         one is left). None when none can be used, and the selection stays. A profile ahead of a
-        usable selected one is not moved to; before any selection, the first in the order is."""
+        usable selected one is not moved to, unless the selected one bills an API key: paid credit
+        is spent only while no profile ahead of it can be used. Before any selection, the first in
+        the order is."""
         current = self._selected_profile(c, kind)
         if current is None:
             return None
         limits, excluded = self._profile_limits(c, kind, now), self._excluded_profiles(c, kind)
         chosen = c.execute(f"SELECT 1 FROM {kind.backend}_profile_selection WHERE id=1").fetchone() is not None
         usable = self._profile_usable(current, limits, files, excluded)
-        if chosen and usable:
+        if chosen and usable and not self._api_key_profile(kind, current):
             return current
         preferred = next((name for name in self._profile_priority(c, kind)
                           if self._profile_usable(name, limits, files, excluded)), None)
@@ -276,7 +342,14 @@ class AccountProfiles:
         files = await self._fresh_profile_files(kind)
 
         def directory(name: str) -> dict[str, str]:
-            return {"name": name, "home": files.get(name, {}).get("home") or str(profile_home(kind, config, name))}
+            found = {"name": name, "home": files.get(name, {}).get("home") or str(profile_home(kind, config, name))}
+            # An API key profile's session reads its key from this file (never TaskHub), and runs on
+            # its provider (Claude's OpenAI profiles: through a gateway of the session's own).
+            key = kind.credential(config, name) if kind.credential is not None else None
+            if key is None:
+                return found
+            provider = kind.provider(config, name) if kind.provider is not None else None
+            return {**found, "api_key": str(key), **({"provider": provider} if provider else {})}
         check = self._profile_check(kind)
         if check is None:
             def choose(c):
@@ -311,14 +384,18 @@ class AccountProfiles:
 
     async def _walk_profiles(self, kind: ProfileKind, files: dict[str, dict[str, Any]], check: Any) -> str | None:
         """Walk the rotation from the top of the order of preference, checking each profile whatever
-        limit and reset time are recorded for it: an account is often refreshed before the time it
-        named. The first the check finds usable becomes the selected one, its recorded limit cleared;
-        each found at its limit records the reset the check reports. A check that cannot say lets a
-        profile be used unless a limit is recorded for it. With none usable, the walk is tried again
-        after WALK_RETRY_MS, and the hold keeps new sessions waiting until then; None."""
+        usage limit and reset time are recorded for it: an account is often refreshed before the time
+        it named. One that refused the model (MODEL_LIMIT) is passed over until its limit ends. The
+        first the check finds usable becomes the selected one, its recorded limit cleared; each found
+        at its limit records the reset the check reports. A check that cannot say lets a profile be
+        used unless a limit is recorded for it. With none usable, the walk is tried again after
+        WALK_RETRY_MS, and the hold keeps new sessions waiting until then; None."""
         def rotation(c):
             limits, excluded = self._profile_limits(c, kind, self.clock()), self._excluded_profiles(c, kind)
+            # A profile that refused the model is passed over: the check reads only its usage,
+            # finds it usable, and the walk would select it again (MODEL_LIMIT).
             return [(name, name in limits) for name in self._profile_priority(c, kind) if name not in excluded
+                    and limits.get(name, {}).get("limit_type") != MODEL_LIMIT
                     and files.get(name, {}).get("signed_in", True) and not files.get(name, {}).get("problem")]
         config = self._profile_config(kind)
         checked = self.__dict__.setdefault("_profiles_checked", {})
@@ -413,11 +490,14 @@ class AccountProfiles:
         return (row["resets_at"], row["limit_window"]) if row else None
 
     async def profile_limit_reached(self, kind: ProfileKind, profile: str, detail: str, *, worker_id=None,
-                                    until: int | None = None, checked: bool = False) -> None:
+                                    until: int | None = None, checked: bool = False,
+                                    named_limit: str | None = None) -> None:
         """Record that a profile reached a usage limit. `until`: when the limit resets, if known
         apart from the report (an account check). A report never shortens a recorded limit; an
         account check (`checked`) replaces it. A backend without a check moves on from the selected
-        profile at once; one with a check does at its next session, by walking the rotation."""
+        profile at once; one with a check does at its next session, by walking the rotation.
+        `named_limit`: the kind of limit, when `until` is given and the report does not say it
+        (MODEL_LIMIT for a model the account refused)."""
         if profile not in profile_names(kind, self._profile_config(kind)):
             return
         files = self._profile_files_now(kind)
@@ -427,9 +507,17 @@ class AccountProfiles:
         if in_use.get(kind.backend) == profile:
             in_use.pop(kind.backend)
 
+        taken: dict[tuple[str, str, str], tuple] = {}
+        settled = [0]
+
         def record(c):
             now = self.clock()
-            until, limit_type = (known, "unknown") if known is not None else kind.parse(str(detail), now)
+            # What was reported of the windows before this limit is read below (_exhausted_window).
+            rows, settled[0] = self._take_account_reports()
+            taken.update(rows)
+            self._put_account_reports(c, rows)
+            until, limit_type = ((known, named_limit or "unknown") if known is not None
+                                 else kind.parse(str(detail), now))
             # What the report leaves out: when the window last reported at its limit resets (else
             # an hour from now), and which window that is, when it is named as a kind of limit.
             exhausted = self._exhausted_window(c, kind, profile, now) if until is None or limit_type == "unknown" else None
@@ -439,7 +527,10 @@ class AccountProfiles:
                 limit_type = exhausted[1]
             until = max(until, now + 60_000)
             table = f"{kind.backend}_profile_limits"
-            row = c.execute(f"SELECT limited_until FROM {table} WHERE profile=?", (profile,)).fetchone()
+            row = c.execute(f"SELECT limited_until,reported_at FROM {table} WHERE profile=?", (profile,)).fetchone()
+            written = files.get(profile, {}).get("api_key_at")
+            if row is not None and written is not None and written > row["reported_at"]:
+                row = None  # The limit the old key reached ended when the new key was written.
             if row is not None and row["limited_until"] > until and not checked:
                 until = row["limited_until"]  # A later report never shortens a known limit.
             c.execute(f"INSERT INTO {table}(profile,limited_until,limit_type,detail,reported_at) "
@@ -455,29 +546,161 @@ class AccountProfiles:
                 self._record_profile_history(c, kind, "limited", profile, limit_type=limit_type, until=until)
             if (not walks and profile == self._selected_profile(c, kind)
                     and self._move_profile(c, kind, now, files, "limit") is None and new):
-                # Once, when the last profile reaches its limit: in the Linux pilot each of 40
-                # reviewers' reports of the same limit recorded it again.
+                # Once, when the last profile reaches its limit.
                 first = min(item["limited_until"] for item in self._profile_limits(c, kind, now).values())
                 self._event(c, f"{kind.backend}.profiles_limited", f"{kind.backend}-profiles", {"until": first})
                 self._record_profile_history(c, kind, "all_limited", None, until=first)
-        await self.db.write(record)
+        try:
+            await self.db.write(record)
+        except BaseException:
+            self._restore_account_reports(taken)  # Not written with the limit: the next job writes them.
+            if taken:
+                self._write_account_reports_soon()
+            raise
+        self._account_reports_done(taken)
+        self._account_reports_settled(settled[0])
 
     async def profile_usage_observed(self, kind: ProfileKind, profile: str, windows: list[dict[str, Any]]) -> None:
         """What the backend reported of a profile's usage windows: each window's state, the share
-        used and when it resets."""
+        used and when it resets. Only noted here; `_write_account_reports` writes the latest of
+        each window, one job at a time for every session's reports, and whoever shows or uses the
+        windows counts what is noted with what is written (`_profiles_view`, `profile_limit_reached`).
+
+        Every session on an account reports its windows with about each model response; noting a
+        report instead of writing it keeps the session's notifications, the end of its turn among
+        them, from waiting for a write."""
         if profile not in profile_names(kind, self._profile_config(kind)):
             return
-        rows = [(profile, item["window"][:40], item["status"], item.get("utilization"), item.get("resets_at"))
+        now = self.clock()
+        rows = {(kind.backend, profile, item["window"][:40]): (item["status"], item.get("utilization"), item.get("resets_at"), now)
                 for item in windows
-                if isinstance(item.get("window"), str) and item["window"] and item.get("status") in USAGE_STATUSES]
+                if isinstance(item.get("window"), str) and item["window"] and item.get("status") in USAGE_STATUSES}
         if not rows:
+            return
+        noted = self._account_reports()
+        with noted.lock:
+            noted.rows.update(rows)
+            noted.count += 1
+        self._write_account_reports_soon()
+
+    def _account_reports(self) -> "_NotedReports":
+        state = self.__dict__.get("_account_reports_noted")
+        if state is None:
+            # The coordination thread (a limit's record) and the event loop may both come first.
+            state = self.__dict__.setdefault("_account_reports_noted", _NotedReports())
+        return state
+
+    def _take_account_reports(self) -> tuple[dict[tuple[str, str, str], tuple], int]:
+        """The noted reports, taken to be written, and how many had been noted by then. They stay
+        visible as being written until the job that took them ends (_account_reports_done)."""
+        noted = self._account_reports()
+        with noted.lock:
+            taken = dict(noted.rows)
+            noted.rows.clear()
+            noted.writing.update(taken)
+            return taken, noted.count
+
+    def _account_reports_done(self, taken: dict[tuple[str, str, str], tuple]) -> None:
+        """The job that took these reports ended: committed, given up or noted again. A report
+        that a later job took since then stays as that job's."""
+        noted = self._account_reports()
+        with noted.lock:
+            for key, value in taken.items():
+                if noted.writing.get(key) == value:
+                    del noted.writing[key]
+
+    def _restore_account_reports(self, taken: dict[tuple[str, str, str], tuple]) -> None:
+        """Reports that were taken and not written after all are noted again, behind newer ones."""
+        noted = self._account_reports()
+        with noted.lock:
+            for key, value in taken.items():
+                noted.rows.setdefault(key, value)
+        self._account_reports_done(taken)
+
+    def _noted_account_reports(self, backend: str) -> dict[tuple[str, str], tuple]:
+        """The reports noted and not yet committed, the newest of each window."""
+        noted = self._account_reports()
+        with noted.lock:
+            return {(key[1], key[2]): value for key, value in {**noted.writing, **noted.rows}.items()
+                    if key[0] == backend}
+
+    @staticmethod
+    def _put_account_reports(c, reports: dict[tuple[str, str, str], tuple]) -> None:
+        for backend in sorted({key[0] for key in reports}):
+            c.executemany(f"INSERT INTO {backend}_profile_usage(profile,limit_window,status,utilization,resets_at,"
+                          "observed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(profile,limit_window) DO UPDATE SET "
+                          "status=excluded.status,utilization=excluded.utilization,resets_at=excluded.resets_at,"
+                          "observed_at=excluded.observed_at",
+                          [(key[1], key[2], *value) for key, value in reports.items() if key[0] == backend])
+
+    def _write_account_reports_soon(self) -> None:
+        task = self.__dict__.get("_account_reports_task")
+        if task is None or task.done():
+            self.__dict__["_account_reports_task"] = asyncio.create_task(self._write_account_reports(),
+                                                                         name="account-usage-reports")
+
+    def _account_reports_settled(self, count: int) -> None:
+        """The first `count` reports noted are written, or given up: whoever waits for them goes on."""
+        noted = self._account_reports()
+        noted.settled = max(noted.settled, count)
+        waiters, noted.waiters = noted.waiters, []
+        for waiter in waiters:
+            if not waiter.done():
+                waiter.set_result(None)
+
+    async def _write_account_reports(self) -> None:
+        """Write the noted reports until none is left: each job takes what is noted when it
+        starts, so the reports that arrive while it waits for the coordination thread go with it."""
+        noted = self._account_reports()
+        while noted.rows:
+            taken = [noted.settled]
+            rows: dict[tuple[str, str, str], tuple] = {}
+
+            def record(c):
+                taken_rows, taken[0] = self._take_account_reports()
+                rows.update(taken_rows)
+                self._put_account_reports(c, taken_rows)
+            try:
+                await self.db.write(record, label="account.usage_reports")
+            except Exception:
+                # Observations: the next report of a window says as much as the ones dropped here,
+                # and nobody waits for them (account_reports_written).
+                logger.warning("Account usage reports could not be written", exc_info=True)
+                dropped, count = self._take_account_reports()
+                self._account_reports_done({**rows, **dropped})
+                self._account_reports_settled(count)
+                return
+            self._account_reports_done(rows)
+            self._account_reports_settled(taken[0])
+
+    async def account_reports_written(self) -> None:
+        """Wait until the usage reports noted before this call are written. Those noted while it
+        waits are not waited for: it ends after two jobs at most, however fast reports come."""
+        noted = self._account_reports()
+        with noted.lock:
+            target = noted.count
+        while noted.settled < target:
+            task = self.__dict__.get("_account_reports_task")
+            if task is None or task.done():
+                if not noted.rows:
+                    return  # A limit's record took them with it.
+                self._write_account_reports_soon()
+            waiter: asyncio.Future = asyncio.get_running_loop().create_future()
+            noted.waiters.append(waiter)
+            await waiter
+
+    async def profile_spend_observed(self, kind: ProfileKind, profile: str, usd: float) -> None:
+        """Dollars an API key profile's conversations spent, as the backend priced them, added to
+        what it spent since the first report."""
+        if (profile not in profile_names(kind, self._profile_config(kind)) or isinstance(usd, bool)
+                or not isinstance(usd, (int, float)) or not math.isfinite(usd) or usd <= 0):
             return
 
         def record(c):
-            c.executemany(f"INSERT INTO {kind.backend}_profile_usage(profile,limit_window,status,utilization,resets_at,"
-                          "observed_at) VALUES(?,?,?,?,?,?) ON CONFLICT(profile,limit_window) DO UPDATE SET "
-                          "status=excluded.status,utilization=excluded.utilization,resets_at=excluded.resets_at,"
-                          "observed_at=excluded.observed_at", [(*row, self.clock()) for row in rows])
+            now = self.clock()
+            c.execute(f"INSERT INTO {kind.backend}_profile_spend(profile,spent_usd,since,updated_at) VALUES(?,?,?,?) "
+                      "ON CONFLICT(profile) DO UPDATE SET spent_usd=spent_usd+excluded.spent_usd,"
+                      "updated_at=excluded.updated_at", (profile, float(usd), now, now))
         await self.db.write(record)
 
     def _profiles_hold(self, c, kind: ProfileKind) -> dict[str, Any] | None:
@@ -516,7 +739,7 @@ class AccountProfiles:
                     "message": (f"Every {label} profile in the rotation is at its usage limit. {label} sessions start "
                                 f"again at {moment}, when the first one resets, without Resume.")}
         if not excluded:
-            return None  # As before the rotation: an unusable profile's session reports what is wrong.
+            return None  # None taken out: an unusable profile's session reports what is wrong.
         message = (f"No {label} profile is in the rotation: tick one in the {label} tab." if not rotation else
                    f"No {label} profile in the rotation ({', '.join(rotation)}) can be used: sign in to one, "
                    f"or tick another in the {label} tab.")
@@ -540,17 +763,31 @@ class AccountProfiles:
             usage.setdefault(row["profile"], []).append(
                 {"window": row["limit_window"], "status": row["status"], "utilization": row["utilization"],
                  "resets_at": row["resets_at"], "observed_at": row["observed_at"]})
+        # A report that is noted and not yet written stands for its window: no view waits for the
+        # coordination thread to see what the backend last said.
+        for (profile, window), (status, utilization, resets_at, observed_at) in self._noted_account_reports(kind.backend).items():
+            windows = [item for item in usage.get(profile, []) if item["window"] != window]
+            if resets_at is None or resets_at > now:
+                windows.append({"window": window, "status": status, "utilization": utilization,
+                                "resets_at": resets_at, "observed_at": observed_at})
+            usage[profile] = sorted(windows, key=lambda item: item["window"])
+        spend = {row["profile"]: row for row in c.execute(f"SELECT * FROM {kind.backend}_profile_spend")}
         profiles = []
         # In the order of preference, which the operator may change.
         for position, name in enumerate(self._profile_priority(c, kind), 1):
-            state, limit = files.get(name, {}), limits.get(name)
+            state, limit, spent = files.get(name, {}), limits.get(name), spend.get(name)
             profiles.append({"name": name, "home": state.get("home") or str(profile_home(kind, config, name)),
                              "priority": position, "first": name == names[0],
                              "selected": name == selected, "in_rotation": name not in excluded,
+                             "api_key": self._api_key_profile(kind, name),
+                             "key_provider": (kind.provider(config, name) if kind.provider is not None
+                                              and self._api_key_profile(kind, name) else None),
                              "signed_in": state.get("signed_in"), "problem": state.get("problem"),
                              "limited_until": limit["limited_until"] if limit else None,
                              "limit_type": limit["limit_type"] if limit else None,
-                             "last_limited_at": last_limited.get(name), "usage": usage.get(name, [])})
+                             "last_limited_at": last_limited.get(name), "usage": usage.get(name, []),
+                             "spent_usd": spent["spent_usd"] if spent else None,
+                             "spent_since": spent["since"] if spent else None})
         history = [dict(row) for row in c.execute(
             f"SELECT at,kind,profile,limit_type,until,previous,reason FROM {kind.backend}_profile_history "
             "ORDER BY id DESC LIMIT ?", (HISTORY_SHOWN,))]
@@ -617,7 +854,9 @@ class AccountProfiles:
         if state.get("problem"):
             raise HubError("PROFILE_UNUSABLE", state["problem"], 409)
         if state.get("signed_in") is False:
-            raise HubError("PROFILE_UNUSABLE", "Sign in first: " + kind.sign_in_command.format(home=state.get("home")), 409)
+            raise HubError("PROFILE_UNUSABLE", "Write its API key first: " + kind.credential_command.format(name=profile)
+                           if state.get("api_key") else
+                           "Sign in first: " + kind.sign_in_command.format(home=state.get("home")), 409)
         # The operator knows the profile can be used again, as after an early reset or a new sign-in;
         # and selecting it puts it in the rotation, first in the order of preference. Its next use
         # is checked again.

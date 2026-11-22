@@ -1,13 +1,11 @@
 """Share the identical compiled outputs of Lake build slots on disk (copy-on-write extents).
 
-Each build slot holds a full copy of the Library's build: in the Linux pilot 8 slots of 12.4 GB,
-86 GB, nearly all of it the same bytes, since Lake restores a slot's outputs from its artifact
-cache by copying. On a filesystem with shared extents (XFS with reflink, btrfs) the kernel's
-FIDEDUPERANGE makes two identical files share their blocks after comparing them itself: each keeps
-its own inode, size and timestamps, so a slot's receipt still matches, and a later write to either
-copies first. Hard links would not do: a link changes the shared inode's change time, which every
-other slot's receipt records. Where extents cannot be shared (ext4, tmpfs) the first attempt says
-so and nothing more is tried.
+Each build slot holds a full copy of the Library's build. On a filesystem with shared extents (XFS
+with reflink, btrfs) the kernel's FIDEDUPERANGE makes two identical files share their blocks after
+comparing them itself: each keeps its own inode, size and timestamps, so a slot's receipt still
+matches, and a later write to either copies first. Hard links would not do: a link changes the
+shared inode's change time, which every other slot's receipt records. Where extents cannot be shared
+(ext4, tmpfs) the first attempt says so and nothing more is tried.
 
 Only `.olean` files and their parts are shared. Lean writes them to a temporary file and renames
 it, so a rebuild replaces a shared file rather than writing into it. A slot is shared only while

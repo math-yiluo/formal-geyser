@@ -1,9 +1,6 @@
 """A claim whose checkout fails after its transaction committed never stays running.
 
-No caller receives such a claim, so nothing would start or end it: in the Linux pilot one
-waited two hours for a restart (attempt 9b4c0a41, then eacfc196), each time because the
-Library repository lock stayed busy for its 30 seconds while the Integrator pruned an old
-integration checkout.
+No caller receives such a claim, so nothing would start or end it.
 """
 import asyncio
 import json

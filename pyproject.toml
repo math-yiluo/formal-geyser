@@ -10,7 +10,7 @@ dependencies = [
 ]
 [project.optional-dependencies]
 # Claude workers (Linux): the audited Agent SDK with its bundled Claude Code CLI.
-claude = ["claude-agent-sdk==0.2.163"]
+claude = ["claude-agent-sdk==0.2.181"]
 [project.scripts]
 formalizectl = "formal_geyser.cli:app"
 taskctl = "formal_geyser.coordination.cli:app"

@@ -116,7 +116,7 @@ async def test_task_revisions_are_verified_again_only_after_a_change(tmp_path, m
         await hub.close()
 
 
-def test_case_alias_listings_are_rescanned_only_when_a_folder_changes(tmp_path, monkeypatch):
+def test_case_alias_listings_are_rescanned_only_when_a_folder_changes(tmp_path):
     folder = tmp_path / "root" / "items"
     folder.mkdir(parents=True)
     (folder / "a.txt").write_text("fixture", encoding="utf-8")
@@ -127,14 +127,17 @@ def test_case_alias_listings_are_rescanned_only_when_a_folder_changes(tmp_path, 
     def counted(path):
         scans.append(os.path.normcase(os.fspath(path)))
         return original(path)
-    monkeypatch.setattr(content_module.os, "scandir", counted)
-    for _ in range(3):
-        assert _path(tmp_path / "root", "items/a.txt") == folder / "a.txt"
-    listed = [path for path in scans if path.endswith(os.path.normcase("items"))]
-    assert len(listed) == 1
-    (folder / "b.txt").write_text("new entry", encoding="utf-8")  # The folder changed.
-    _path(tmp_path / "root", "items/a.txt")
-    assert len([path for path in scans if path.endswith(os.path.normcase("items"))]) == 2
+    # os.scandir is every module's: the patch ends before teardown, whose tmp_path removal
+    # (tmp_path_retention_policy=failed in scripts/test_parallel.py) lists folders by descriptor.
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(content_module.os, "scandir", counted)
+        for _ in range(3):
+            assert _path(tmp_path / "root", "items/a.txt") == folder / "a.txt"
+        listed = [path for path in scans if path.endswith(os.path.normcase("items"))]
+        assert len(listed) == 1
+        (folder / "b.txt").write_text("new entry", encoding="utf-8")  # The folder changed.
+        _path(tmp_path / "root", "items/a.txt")
+        assert len([path for path in scans if path.endswith(os.path.normcase("items"))]) == 2
 
 
 def test_literature_digests_are_reused_until_the_file_changes(tmp_path, monkeypatch):

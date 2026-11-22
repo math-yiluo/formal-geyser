@@ -58,10 +58,9 @@ class GitSyncService:
             if head is not None and head == metadata["pending_head"]:
                 # Only the exact commit persisted before our push can recover a
                 # lost acknowledgement. An independent same-tree commit cannot.
-                observed = await asyncio.to_thread(self.transport.files, head)
-                prefix = STATE_DIRECTORY + "/"
-                observed_state = {path[len(prefix):]: body for path, body in observed.items()
-                                  if path.startswith(prefix)}
+                # The exported state alone: the reviewed source and the vendored packages beside
+                # it in that commit are large, and nothing of them is compared here.
+                observed_state = await asyncio.to_thread(self.transport.files, head, STATE_DIRECTORY)
                 marker = read_json(observed_state.get("sync.json", b""))
                 if (marker.get("project_id") != metadata["project_id"]
                         or marker.get("state_directory") != STATE_DIRECTORY

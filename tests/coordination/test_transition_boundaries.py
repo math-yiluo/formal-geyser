@@ -53,7 +53,7 @@ async def test_withdrawal_reconsiders_saved_executor_without_accepting_invalid_i
     hub, _, run, author = case
     artifact_id = await accepted(hub, author, run)
     fields = ({"inputs": [artifact_id]} if binding == "direct" else {"requirements": [
-        {"key": "input", "artifact_id": artifact_id, "policy": "general.peer@1"}]})
+        {"key": "input", "artifact_id": artifact_id}]})
     task = await publish(hub, "Consumer", **fields)
     attempt = await claim(hub, task, run)
     path = hub.workspace(attempt["worker_id"]) / "saved.txt"
@@ -119,8 +119,7 @@ async def test_operator_pause_preserves_authorized_activation_through_repeated_r
             predicate = request["wait_predicate"]
         else:
             dependency = await publish(hub, "Unfinished dependency")
-            predicate = {"mode": "all", "requirements": [{"key": "result", "task_id": dependency["id"],
-                "task_revision": 1, "policy": "general.peer@1"}]}
+            predicate = {"mode": "all", "subscriptions": [{"task_id": dependency["id"], "need": "Its result."}]}
         await legacy_wait(hub, {"reason": "Await the saved event", "predicate": predicate,
             "checkpoint": {"summary": "Saved plan", "next_action": "Reconsider the exact event"}}, worker(attempt))
         await quiet(hub, attempt)

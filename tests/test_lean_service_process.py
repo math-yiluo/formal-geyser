@@ -69,6 +69,34 @@ async def test_the_http_api_runs_checks_for_local_operators_only(proof_case, mon
         await asyncio.wait_for(task, 30)
 
 
+async def test_requests_to_the_service_read_the_ca_bundle_once(proof_case, monkeypatch):
+    # httpx makes a TLS context for every client, reading the CA bundle each time: that would take
+    # event-loop time on every request to this plain-HTTP service.
+    import ssl
+
+    hub, _, _ = proof_case
+    made, default = [], ssl.create_default_context
+
+    def counted(*args, **kwargs):
+        made.append(kwargs.get("cafile"))
+        return default(*args, **kwargs)
+
+    monkeypatch.setattr(ssl, "create_default_context", counted)
+    monkeypatch.setattr(client, "_TLS", None)
+    service = LeanService(hub.root, LeanServiceConfig(), runner=FakeRunner(), measure=lambda: (64 * GIB, 128 * GIB),
+                          threads=4)
+    instance, task = await serving(service, hub.root)
+    try:
+        remote = client.HttpClient(hub.root, start=never_start)
+        for _ in range(3):
+            assert await remote.healthy()
+            assert (await remote.status())["counts"]["running"] == 0
+        assert len(made) == 1
+    finally:
+        instance.should_exit = True
+        await asyncio.wait_for(task, 30)
+
+
 def wait_until(predicate, seconds=90.0, state=None):
     deadline = time.monotonic() + seconds
     while time.monotonic() < deadline:

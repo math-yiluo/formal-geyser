@@ -75,6 +75,17 @@ how those results satisfy that condition. TaskHub resolves their exact hashes,
 independent review receipts, publication commits, and validation evidence; do not
 invent or copy receipt objects into this authored format.
 
+Where the published Library already holds a result and this instance has no artifact
+for it (the Library held it before the task began, or another task published it),
+a value gives `library` in place of `artifact_ids`, or beside it: one to 20 objects
+with `path` (a Lean file under the Library's root, as it is now) and `declaration`
+(the full name of a declaration in it). TaskHub checks that the file of the current
+Library declares that name and records the commit and the file's hash. The
+explanation says why the declaration is what the condition asks for; for a proof,
+that the theorem's type is the target statement, checked with `lean_check`. See
+`examples/complete-published-in-library.json`. Do not resubmit or wrap published
+mathematics to obtain an artifact ID.
+
 For a task whose inspected keys are exactly `objective` and `acceptance:0`:
 
 ```json
@@ -115,7 +126,7 @@ inspection and evaluation.
 
 For `decision: "close"`, map every exact string in the declaration's
 `feedback.conditions` to one `resolution` entry. Use `{}` if there are none.
-Each entry requires `outcome`, `explanation`, and nonempty `artifact_ids`:
+Each entry requires `outcome`, `explanation`, and nonempty `artifact_ids` or `library`:
 
 ```json
 {

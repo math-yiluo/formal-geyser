@@ -182,7 +182,7 @@ async def test_group_controls_are_operator_commands_on_a_live_run(case):
 
 
 def _controlled_per_person(hub, c, run_id, control):
-    """The controlled people as worked out per person before: the reference for the faster read."""
+    """The controlled people worked out per person: the reference for the faster read per group."""
     group = group_control("w", "r.id")
     return {row["id"] for row in c.execute(
         "SELECT w.id FROM workers w JOIN runs r ON r.id=? LEFT JOIN worker_controls wc ON wc.worker_id=w.id "
@@ -197,7 +197,7 @@ async def test_group_controls_are_read_per_group_with_the_same_people_as_per_per
     for backend in ("codex", "claude"):
         for kind in ("ordinary", "review"):
             for _ in range(3):
-                # Reviewers are made on Codex now; those made on Claude before 2026-11-08 remain.
+                # Reviewers are made on Codex; the UPDATE below puts some on Claude.
                 made = await command(hub, "worker.register",
                                      {"backend": "codex" if kind == "review" else backend, "kind": kind})
                 people.append(made["id"])
@@ -237,7 +237,7 @@ async def test_group_controls_are_read_per_group_with_the_same_people_as_per_per
 
 
 def test_an_older_group_controls_table_learns_the_integrators_group():
-    # Before 2026-11-08 the scope check named only the Codex and Claude groups.
+    # An older table whose scope check names only the Codex and Claude groups.
     c = sqlite3.connect(":memory:", isolation_level=None)
     c.execute("CREATE TABLE runs(id TEXT PRIMARY KEY)")
     c.execute("INSERT INTO runs VALUES('r')")

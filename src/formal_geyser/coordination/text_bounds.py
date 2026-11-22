@@ -1,8 +1,7 @@
 """Shorten text for a bounded field without cutting a word in half.
 
-A plain slice cut Task 0's title in the Linux pilot at "following Henniar", for "Henniart's":
-project setup kept the first 120 characters of the goal's first line, mid-word and with no sign
-that anything was left out. Text that has to fit a limit is shortened here instead.
+A plain slice would cut mid-word, with no sign that anything was left out; text that has to fit a
+limit is shortened here instead.
 """
 from __future__ import annotations
 

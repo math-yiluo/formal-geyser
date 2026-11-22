@@ -12,6 +12,7 @@ import json
 import os
 import re
 import stat
+import struct
 import tempfile
 import threading
 import time
@@ -49,12 +50,9 @@ _RESERVED = {".git", ".gitconfig", ".gitmodules", ".gitattributes",
              ".taskhub-integration", ".task-based", PRIVATE_DIRECTORY}
 _MAX_FILES = MAX_SNAPSHOT_FILES
 _MAX_BYTES = MAX_SNAPSHOT_BYTES
-# Directory listings for the case-alias check, valid while the directory's
-# modification time is unchanged (creating, removing or renaming an entry changes it).
-# Each holds that time, when its listing began (monotonic) and the names by folded name;
-# the least recently used goes first. Clearing them all at once made every thread list
-# the pilot's workers folder (184,000 entries, 0.46 s each) again together: about 420 times
-# in five minutes, a third of the hub's CPU.
+# Directory listings for the case-alias check, valid while the directory's modification time is
+# unchanged (creating, removing or renaming an entry changes it). Each holds that time, when its
+# listing began (monotonic) and the names by folded name; the least recently used goes first.
 _LISTINGS: OrderedDict[str, tuple[int, int, dict[str, list[str]]]] = OrderedDict()
 _LISTINGS_LOCK = threading.Lock()
 _MAX_LISTINGS = 20000
@@ -66,6 +64,12 @@ SETTLED_NANOSECONDS = 2_000_000_000
 # A just-written Library view of this many files waits for its metadata to settle before its
 # pointer moves, so it is read outside the content lock (NativeContentStore._settled_identity).
 SETTLE_WAIT_FILES = 512
+# A tree of this many files is verified in a bookkeeping worker process when TaskHub has them
+# (offload): reading and hashing a large Library view in a TaskHub thread would hold the
+# interpreter lock its event loop and coordination thread wait for.
+OFFLOAD_VERIFY_FILES = 512
+# One watched path's identity as it is passed to such a process: size, modification time, file ID.
+_MARK = struct.Struct("<qqQ")
 
 
 def settled(modified_ns: int) -> bool:
@@ -236,6 +240,35 @@ def _file_identity(paths: Sequence[Path]) -> tuple | None:
     return tuple(result)
 
 
+def watch_marks(paths: Sequence[Path], identity: tuple) -> tuple[bytes, bytes] | None:
+    """`paths` and their `identity` (_file_identity) as two byte strings a bookkeeping worker
+    process can be passed whole: the normalized paths, NUL-separated, and each identity packed.
+    None when a number does not fit, and the identity is then compared in this process."""
+    try:
+        return (b"\0".join(os.fsencode(_normal_path(path)) for path in paths),
+                b"".join(_MARK.pack(*mark) for mark in identity))
+    except (struct.error, OverflowError, TypeError):
+        return None
+
+
+def watch_unchanged(paths: bytes, identity: bytes) -> bool:
+    """Whether the files named in `paths` still have the identity packed in `identity`
+    (watch_marks), none of them missing or changed too recently: `_file_identity` of the same paths
+    equal to the same identity. A module-level function of two byte strings, so that a bookkeeping
+    worker process can run it."""
+    names = paths.split(b"\0") if paths else []
+    if len(names) * _MARK.size != len(identity):
+        return False
+    try:
+        for name, mark in zip(names, _MARK.iter_unpack(identity)):
+            info = os.stat(name, follow_symlinks=False)
+            if not settled(info.st_mtime_ns) or (info.st_size, info.st_mtime_ns, info.st_ino) != mark:
+                return False
+    except OSError:
+        return False
+    return True
+
+
 def _path(root: Path, relative: str, *, private: bool = False) -> Path:
     root = _plain(root)
     current = root
@@ -312,8 +345,7 @@ def _write_new(path: Path, body: bytes, *, sync: bool = True) -> None:
 def _flush(paths: Sequence[Path]) -> None:
     """Make files written with `sync=False` durable, in one flush of the file system.
 
-    An fsync per file costs a journal commit each: on the pilot's busy ext4 disk 85 ms, so a
-    Library view (1,174 files) took 100 s and an archive move (1,029 files) over a minute.
+    An fsync per file costs a journal commit each.
     """
     sync = getattr(os, "sync", None)
     if sync is not None:
@@ -360,6 +392,24 @@ def verify_references(root: Path, references: Sequence[FileReference]) -> None:
         body = _read(_path(root, item.path))
         if len(body) != item.size or _sha(body) != item.sha256:
             raise ContentError(f"Native file integrity failure: {item.path}")
+
+
+def verify_tree(root: Path, refs: Sequence[FileReference]) -> None:
+    """`root` holds exactly the files `refs` names, each with its referenced bytes. A
+    module-level function, so that a bookkeeping worker process can run it."""
+    actual = []
+    root = _plain(root)
+    if not _normal_path(root).is_dir():
+        raise ContentError("Native content tree is missing")
+    for current, dirs, files in os.walk(_normal_path(root), followlinks=False):
+        for name in dirs:
+            _plain(Path(current) / name)
+        for name in files:
+            path = _plain(Path(current) / name)
+            actual.append(path.relative_to(root).as_posix())
+    if _paths(actual) != [item.path for item in refs]:
+        raise ContentError("Native content tree differs from its immutable manifest")
+    verify_references(root, refs)
 
 
 @dataclass(frozen=True)
@@ -432,8 +482,8 @@ class TreeView:
     """Many paths under one root checked as _path checks one (no linked component, no existing
     name that differs from one of its components only in case), with one listing per directory
     instead of an lstat and a listing per component of each path; and what each path is now.
-    A worker's Library checkout checked its ~1,500 paths one by one: ~1.2 s of CPU under the
-    interpreter lock at each admission. The listings are kept: write nothing while it is used."""
+    Checking a worker's Library checkout path by path would cost much CPU under the interpreter
+    lock at each admission. The listings are kept: write nothing while it is used."""
 
     def __init__(self, root: Path):
         self.root = _plain(root)
@@ -482,13 +532,12 @@ _NEW_FILE_FLAGS = os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW | os.O_CL
 
 
 class FreshTree:
-    """Read-only files written into `root`, a folder this process just made (fresh_tree) and
-    nothing else writes to, under names already validated together (_paths); then read back
-    after one _flush. Every directory is made here and every file created exclusively, both
-    through directory handles opened without following a link, so no component can be a link
-    and each file is a new regular one: the per-component checks of _path, _plain and _handle
-    are not repeated for each file. On the pilot they took 3.5 s of the preparation of one
-    1,500-file candidate, holding the interpreter lock the coordination thread waits for."""
+    """Read-only files written into `root`, a folder this process just made (fresh_tree) and nothing
+    else writes to, under names already validated together (_paths); then read back after one
+    _flush. Every directory is made here and every file created exclusively, both through directory
+    handles opened without following a link, so no component can be a link and each file is a new
+    regular one: the per-component checks of _path, _plain and _handle are not repeated for each
+    file."""
 
     def __init__(self, root: Path):
         self.root = _plain(root)
@@ -555,7 +604,8 @@ class NativeContentStore:
         # Verified task revisions and Library views, with the file identities seen when
         # they were verified.
         self._task_cache: dict[tuple[str, int, str], tuple[list[Path], tuple, dict[str, Any]]] = {}
-        self._views: dict[str, tuple[list[Path], tuple, PinnedPublicView]] = {}
+        # A view's last entry is its watched paths and identity as watch_marks packs them.
+        self._views: dict[str, tuple[list[Path], tuple, PinnedPublicView, tuple[bytes, bytes] | None]] = {}
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -682,19 +732,12 @@ class NativeContentStore:
 
     @staticmethod
     def _verify_tree(root: Path, refs: Sequence[FileReference]) -> None:
-        actual = []
-        root = _plain(root)
-        if not _normal_path(root).is_dir():
-            raise ContentError("Native content tree is missing")
-        for current, dirs, files in os.walk(_normal_path(root), followlinks=False):
-            for name in dirs:
-                _plain(Path(current) / name)
-            for name in files:
-                path = _plain(Path(current) / name)
-                actual.append(path.relative_to(root).as_posix())
-        if _paths(actual) != [item.path for item in refs]:
-            raise ContentError("Native content tree differs from its immutable manifest")
-        verify_references(root, refs)
+        if len(refs) >= OFFLOAD_VERIFY_FILES:
+            from .. import offload  # offload imports storage, which this module imports.
+
+            offload.run(verify_tree, root, tuple(refs))
+        else:
+            verify_tree(root, refs)
 
     @staticmethod
     def _verify_view(view: PinnedPublicView) -> None:
@@ -730,30 +773,41 @@ class NativeContentStore:
         with self._mutex:
             if len(self._views) >= 64:
                 self._views.clear()
-            self._views[view.commit] = (watched, identity, view)
+            self._views[view.commit] = (watched, identity, view, watch_marks(watched, identity))
+
+    @staticmethod
+    def _view_unchanged(cached: tuple[list[Path], tuple, PinnedPublicView, tuple[bytes, bytes] | None]) -> bool:
+        """Whether a verified view's files and folders keep the identity they had then. A view
+        of OFFLOAD_VERIFY_FILES paths or more is walked in a bookkeeping worker process when
+        TaskHub has them (offload), and otherwise here."""
+        marks = cached[3]
+        if marks is None:
+            return _file_identity(cached[0]) == cached[1]
+        if len(cached[0]) < OFFLOAD_VERIFY_FILES:
+            return watch_unchanged(*marks)
+        from .. import offload  # offload imports storage, which this module imports.
+
+        return bool(offload.run(watch_unchanged, *marks))
 
     def public_view(self, repository: RepositoryStore, blobs: BlobStore, commit: str
                     ) -> PinnedPublicView:
         """Materialize a caller-authorized accepted commit without moving Lean modules.
 
-        A view is immutable. Once verified, it is reused while every file and folder in it
-        keeps its size, modification time and ID: no blob or view file is read again and
-        no lock is taken. Any change sends the read through full materialization again.
-        A new view is written and flushed outside the content lock, which it takes only to
-        rename the tree into place: in the Linux pilot writing one under the lock (100 s)
-        after each publication held up archive moves, task files and admission. A view that
-        is already in place is verified without the lock: on the pilot on 2026-11-10 reading
-        a 42,985-file view under it held up admission. Its identity is remembered once its
-        files' metadata has settled, so the pointer move that follows reads nothing again.
+        A view is immutable. Once verified, it is reused while every file and folder in it keeps its
+        size, modification time and ID: no blob or view file is read again and no lock is taken. Any
+        change sends the read through full materialization again. A new view is written and flushed
+        outside the content lock, which it takes only to rename the tree into place. A view that is
+        already in place is verified without the lock. Its identity is remembered once its files'
+        metadata has settled, so the pointer move that follows reads nothing again.
         """
         if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
             raise ContentError("An exact public Git commit is required")
         cached = self._views.get(commit)
-        if cached is not None and _file_identity(cached[0]) == cached[1]:
+        if cached is not None and self._view_unchanged(cached):
             return cached[2]
         with self._view_lock:
             cached = self._views.get(commit)  # Written meanwhile by the reader this one waited for.
-            if cached is not None and _file_identity(cached[0]) == cached[1]:
+            if cached is not None and self._view_unchanged(cached):
                 return cached[2]
             snapshot = repository.snapshot(commit, blobs)
             entries = blobs.get_json(snapshot)["files"]
@@ -787,9 +841,8 @@ class NativeContentStore:
         """Remove published Library views superseded more than VIEW_GRACE_SECONDS ago, keeping the
         current one and the VIEWS_KEPT newest; the commits removed. A view is only ever requested at
         the repository head, and the repository and blob store can make any view again, so an old
-        one is a cache: in the Linux pilot 145 full views, 42.5 GB, none read after it was written,
-        grew about 12 GB a day. A turn still reading a path it was given in an older view finds it
-        gone after the grace period; its next turn is given the current one."""
+        one is a cache. A turn still reading a path it was given in an older view finds it gone
+        after the grace period; its next turn is given the current one."""
         now = time.time() if now is None else now
         pointer = _path(self.library_root, "current.json")
         if not _normal_path(pointer).exists():
@@ -818,11 +871,9 @@ class NativeContentStore:
         """Update navigation only after accepted publication; this never updates Git.
 
         The view's files are read before the content lock is taken, and not at all when
-        `public_view` verified it and every file keeps its identity; under the lock only
-        that identity is checked. Pointer moves run one at a time, and a caller that waited
-        for another one moving the pointer to the same view returns without reading. On
-        the pilot on 2026-11-10 three callers each read the 42,985-file view (272 MB) in
-        turn under the content lock, and admission waited 279 s behind them.
+        `public_view` verified it and every file keeps its identity; under the lock only that
+        identity is checked. Pointer moves run one at a time, and a caller that waited for another
+        one moving the pointer to the same view returns without reading.
         """
         if expected_commit is not None and (
                 not isinstance(expected_commit, str) or not _COMMIT.fullmatch(expected_commit)):
