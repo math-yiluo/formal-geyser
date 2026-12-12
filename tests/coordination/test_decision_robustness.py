@@ -25,6 +25,7 @@ from formal_geyser.coordination.runtime.codex import (
 from formal_geyser.coordination.runtime.handoff import handoff_path
 from formal_geyser.coordination.runtime.helpers import decision_schema
 from formal_geyser.coordination.runtime.model_view import _notification_summary
+from tests.coordination.lifecycle_helpers import two_workers
 from tests.coordination.publication_helpers import new_hub
 from tests.coordination.test_assignment_decisions import Recording, idle_after, publish
 
@@ -73,7 +74,9 @@ class Hanging(ScriptedHarness):
 
 
 async def first_turn_done(hub, run, title="Large task"):
-    """A task's first executor that has just finished its first turn."""
+    """A task's first executor that has just finished its first turn, in the two-worker mode: its
+    task's recruitment decision is due."""
+    await two_workers(hub)
     await publish(hub, title)
     attempt = await hub.next_assignment(run["id"])
     await command(hub, "worker.bind_session", {"worker_id": attempt["worker_id"], "thread_id": "first-thread",

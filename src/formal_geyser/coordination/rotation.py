@@ -583,7 +583,10 @@ class Rotation:
                 "WHERE r.state='completed' AND r.new_thread_id IS NOT NULL ORDER BY r.completed_at,r.id")]
             reviews = [dict(row) for row in c.execute(
                 "SELECT a.producer,a.created_at AS submitted_at,p.verdict FROM peer_review_receipts p "
-                "JOIN artifacts a ON a.id=p.candidate_id")]
+                "JOIN artifacts a ON a.id=p.candidate_id "
+                # The record of a waived candidate is no reviewer's verdict (review_scope).
+                "WHERE NOT EXISTS (SELECT 1 FROM review_waivers v WHERE v.candidate_id=p.candidate_id "
+                "AND v.state='waived')")]
             return rotations, reviews
         rotations, reviews = await self.db.read(read)
         store = self.state_dir / "lean-service" / "service.sqlite3"  # The Lean service's jobs.

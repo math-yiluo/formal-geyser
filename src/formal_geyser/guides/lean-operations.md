@@ -19,14 +19,22 @@ Artifacts are definitions, statements, or proofs. Every authored Lean file needs
 nonempty same-stem Markdown. Statements are `def`/`abbrev` proposition definitions
 returning `Prop`, never placeholder theorems. Never use `sorry`, `admit`, proof
 holes, or invented axioms. Submitted sources may not use `#eval`, `run_cmd`,
-`initialize`, `extern`, `implemented_by` or `debug.skipKernelTC`; validation also
-replays every module through the kernel. Target inspection checks the environment's allowed
+`initialize`, `extern`, `implemented_by` or `debug.skipKernelTC`. When enabled, kernel
+replay covers the built project modules. Target inspection checks the environment's allowed
 assumptions; `native_decide`, `decide +native`, and generated proof holes fail
 this check.
 
 Definitions and statements must correspond to their Markdown and cited original
-sources. Derived/internal artifacts need an explicit provenance rationale. Proof Markdown explains the implemented Lean proof, whose
+sources. Derived/internal artifacts need an explicit provenance rationale: how the
+content follows from named results or sources, not which task or worker produced
+it. Proof Markdown explains the implemented Lean proof, whose
 route may differ from the literature.
+
+The Markdown page, the docstrings and the comments are Library files (`library-files.md`): they name modules, declarations, results and
+sources, and nothing of this instance. Before any Lean runs, validation refuses a
+candidate whose added or changed lines in its Lean and Markdown files name a
+worker, reviewer or task by number, an id or a worker as author, and lists each
+line with what to write instead; correct them and stage again with `replaces`.
 
 Proof tasks describe their target in prose, name the target statement by its
 full Lean declaration name (not its module path), and pin the environment. A proof record names that Library
@@ -48,9 +56,10 @@ Lean files together with your workspace's other Lean files, a draft file taking 
 of a workspace file of the same module; staging ignores `.private`, so unfinished work
 belongs there. Your shell has no `lean` or `lake` command; do not run a Lean executable yourself, and
 do not clone, update, download, or rebuild Mathlib. Dependency preparation belongs to
-initialization. Checking the one module you are editing, without a declaration, is
-incremental: the service keeps it open with its imports loaded, so check it often. On a busy
-machine `lean_check` waits its turn, and the Integrator's batch validation goes first. A
+initialization. By default, checking one module without a declaration can reuse the open
+module and its loaded imports. With development replay enabled, the check uses a build slot
+and still provides only development evidence. On a busy machine `lean_check` waits its turn,
+and the Integrator's batch validation goes first. A
 heartbeat timeout points at the proof: restructure it, or give a finite higher limit.
 `lean_check` refuses `set_option maxHeartbeats 0` (and `synthInstance.maxHeartbeats 0`)
 without running it, and stops a check that has not ended after 30 minutes.
@@ -59,6 +68,15 @@ Use `lean_check` only in an approved environment permitting worker local executi
 Execution authorization belongs to the operator. Its diagnostics are private records
 that need no review. Development compilation is not publication; formal admission
 also checks the exact target and requires peer review.
+
+A result gives the first twenty messages: errors first, then what the file printed,
+then warnings, each kind in the file's order. A long text keeps its beginning and its
+end: about 8,000 characters of what the file printed (`#print`, `#check`), 2,000 of an
+error, 400 of a warning. Once the errors and warnings hold about 8,000 characters, or
+what the file printed about 12,000, a further one of that kind keeps its first line.
+`whole_characters` marks a message that is not whole, and `not_whole` counts them. The
+file at `record` has every message whole under `diagnostics.messages`: print the one
+you need from it, not the file.
 
 For a statement, call `lean_check` with the exact `environment_artifact`,
 dependency-first `modules` ending in its entry module, and its proposition

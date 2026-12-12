@@ -100,6 +100,10 @@ test('the task overview names each state plainly and counts reviews with their t
   assert.equal(taskOutlineState(review({members: []})).text, 'Waiting for a reviewer');
   assert.equal(taskOutlineState(review({members: [], review: {feedback: {verdict: 'reject'}}})).text, 'Changes requested');
   assert.equal(taskOutlineState(review({members: [], review: {state: 'integrating'}})).text, 'Accepted · integrating');
+  // A review the review scope waived: nobody reviewed it, and it waits for the Integrator.
+  assert.equal(taskOutlineState(review({members: [], review: {state: 'integrating', waived: true}})).text, 'No review · integrating');
+  assert.equal(taskOutlineState(review({members: [], review: {state: 'integrating', waiver: {scope: 'none'}}})).text, 'No review · integrating');
+  assert.equal(taskOutlineState(review({members: [], review: {state: 'pending', waived: false}})).text, 'Waiting for a reviewer');
   const items = [work({state: 'done'}), work({reviews_pending: 1}), work({running: true}), work(),
     review({members: []}), work({state: 'retired'})];
   assert.deepEqual(outlineProgress(items), {total: 4, done: 1, review: 1, active: 1});

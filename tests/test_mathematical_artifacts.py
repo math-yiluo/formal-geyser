@@ -11,7 +11,7 @@ from uuid import uuid4
 import pytest
 from pydantic import ValidationError
 
-from formal_geyser import mathematical_artifacts
+from formal_geyser import mathematical_artifacts, registry
 from formal_geyser.coordination.models import TaskContract
 from formal_geyser.mathematical_artifacts import (
     lean_tokens,
@@ -73,7 +73,7 @@ def test_legitimate_axioms_variable_passes_source_gate(tmp_path):
     assert validate_snapshot_sources(hub.blobs, sha)
 
 
-@pytest.mark.parametrize("stem", ["Inspect", "KernelReplay"])
+@pytest.mark.parametrize("stem", ["Inspect", "KernelReplay", "ModuleNames"])
 def test_paired_bundled_helpers_pass_source_gate(tmp_path, stem):
     hub = FakeHub(tmp_path)
     helper = Path(__file__).resolve().parents[1] / "src/formal_geyser/lean_tools"
@@ -279,7 +279,9 @@ def test_snapshot_checks_read_and_tokenize_only_new_files(tmp_path, monkeypatch)
         validate_snapshot_sources(hub.blobs, gap)
 
 
-def test_a_changed_or_missing_blob_is_read_again(tmp_path):
+@pytest.mark.parametrize("missing", [False, True], ids=["changed", "missing"])
+def test_verified_size_defers_damage_detection_until_content_read(tmp_path, missing, monkeypatch):
+    monkeypatch.setattr(registry, "_VERIFIED_SIZES", registry._VerifiedSizes())
     hub = FakeHub(tmp_path)
     files = {"Unit.lean": f"def unit : Nat := 1 -- {uuid4().hex}\n", "Unit.md": "Unit."}
     sha = files_snapshot(hub, files)
@@ -287,14 +289,23 @@ def test_a_changed_or_missing_blob_is_read_again(tmp_path):
     lean = hashlib.sha256(files["Unit.lean"].encode()).hexdigest()
     stored = Path(hub.blobs.root) / lean[:2] / lean
     stored.chmod(stat.S_IREAD | stat.S_IWRITE)
-    stored.write_bytes(b"changed")
-    # The snapshot accepted above is not read again (tests/test_snapshot_reads.py); one not yet
-    # read that names the blob finds its remembered size gone and reads it.
     other = files_snapshot(hub, {**files, "Other.md": "Other."})
-    with pytest.raises(ValueError, match="integrity"):
-        read_snapshot(hub.blobs, other)
-    stored.unlink()
-    with pytest.raises(FileNotFoundError):
+    if missing:
+        stored.unlink()
+    else:
+        stored.write_bytes(b"changed")
+
+    # The new manifest reuses the verified size. Checking a new source pair reads the bytes.
+    assert read_snapshot(hub.blobs, other)
+    error = FileNotFoundError if missing else ValueError
+    match = None if missing else "integrity"
+    with pytest.raises(error, match=match):
+        validate_snapshot_sources(hub.blobs, other)
+
+    # Without a verified size, even the manifest walk must check the file.
+    registry._VERIFIED_SIZES.clear()
+    registry.ACCEPTED_SNAPSHOTS.clear()
+    with pytest.raises(error, match=match):
         read_snapshot(hub.blobs, other)
 
 

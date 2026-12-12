@@ -35,6 +35,7 @@ from .bootstrap_pins import (
 )
 from .coordination.runtime.process import OwnedProcessHost
 from .coordination.storage import atomic_write, collected, trusted_directory
+from .lake_cache import drop_setup_files
 
 
 def _directory(baseline: Baseline) -> str:
@@ -323,17 +324,27 @@ class _Preparation:
         if actual != self.baseline.lean_commit:
             raise CacheError(f"Lean commit must be {self.baseline.lean_commit}, observed {actual!r}")
 
-    async def import_mathlib(self, lean: Path, roots: list[str], also: Sequence[str] = ()) -> bool:
-        """Whether Mathlib, and the modules of `also` (the roots of pinned packages), import."""
+    async def import_mathlib(self, lean: Path, roots: list[str], also: Sequence[Sequence[str]] = ()) -> bool:
+        """Whether Mathlib imports, and the roots of each pinned package (`also`: one list a package).
+
+        Each package is imported by itself, not beside the whole of Mathlib. Its modules were each
+        compiled against the Mathlib modules they import, and nothing says that all of them can
+        be imported beside every module of Mathlib: two libraries may declare one name, and a
+        package may declare a name that a Mathlib module it does not import declares too. A Library
+        module that imports both is refused by the compiler, as any module with such imports is."""
         self.notify("Checking a full Mathlib import with the pinned Lean executable" if not also else
-                    f"Checking the import of Mathlib and {len(also)} package modules")
+                    f"Checking the import of Mathlib, and of the modules of {len(also)} "
+                    f"package{'s' if len(also) > 1 else ''}")
         environment = {**self.environment, "LEAN_PATH": os.pathsep.join(roots)}
         # No -o and no source file: this check cannot add build artifacts to the
         # registered roots, including when rechecking a previously ready cache.
-        result = await self.command([str(lean), "--stdin"], env=environment,
-                                    stdin="".join(f"import {module}\n" for module in ("Mathlib", *also)).encode(),
-                                    check=False)
-        return result.returncode == 0
+        for modules in (["Mathlib"], *also):
+            result = await self.command([str(lean), "--stdin"], env=environment,
+                                        stdin="".join(f"import {module}\n" for module in modules).encode(),
+                                        check=False)
+            if result.returncode != 0:
+                return False
+        return True
 
     async def read_package(self, pin: PackagePin, libraries: list[str], kept: Kept | None = None
                            ) -> tuple[PackagePin, Path, Path, dict[str, bytes]]:
@@ -384,10 +395,24 @@ class _Preparation:
         def compiled() -> bool:
             return all((output / (root.replace(".", "/") + ".olean")).is_file() for root in pin.roots)
         if not (marker.is_file() and _read_json(marker) == built and compiled()):
+            # Before hours of compiling: what the closure imports and nothing provides. The compiler
+            # would say so only at the module that imports it, which Lake may reach last.
+            missing = await asyncio.to_thread(_unprovided, files, libraries)
+            if missing:
+                module, importer = sorted(missing.items())[0]
+                raise CacheError(
+                    f"Package {pin.name}: {len(missing)} imported module{'s are' if len(missing) > 1 else ' is'} "
+                    f"provided by nothing, neither the package's files nor the toolchain nor a prepared library; "
+                    f"the first is {module}, imported by {importer}. A module that the package keeps under "
+                    "another directory of its repository is not in the closure read from its source directory")
             self.notify(f"Compiling {len(files)} modules of package {pin.name} (no time limit)")
             _package_workspace(workspace, files, options, libraries)
-            await self.command([str(lake), "--no-cache", "build", *("+" + root + ":olean" for root in pin.roots)],
-                               cwd=workspace)
+            try:
+                await self.command([str(lake), "--no-cache", "build", *("+" + root + ":olean" for root in pin.roots)],
+                                   cwd=workspace)
+            finally:
+                # Lake's setup files of the modules it compiled: megabytes each, never read again.
+                await asyncio.to_thread(drop_setup_files, workspace)
             if not compiled():
                 raise CacheError(f"Package {pin.name}: Lake reported success without compiling every root; "
                                  f"see {self.directory / 'last-command.json'}")
@@ -415,6 +440,36 @@ def _package_options(checkout: Path, name: str) -> Options:
         return lean_options(document.get("leanOptions", {}))
     except (tomllib.TOMLDecodeError, UnicodeError, ValueError) as error:
         raise CacheError(f"Package {name}: cannot read the Lean options of its lakefile.toml: {error}") from error
+
+
+_TOOLCHAIN_MODULES = frozenset({"Init", "Lean", "Std", "Lake"})
+
+
+def _unprovided(files: dict[str, bytes], libraries: list[str]) -> dict[str, str]:
+    """The modules that a package's closure imports and that nothing provides, each with one module
+    that imports it: no file of the closure, no module of the toolchain (by its first name), and
+    no compiled module of a library prepared so far.
+
+    The closure is read among the files under the pin's source directory, and an import with no
+    file there is taken to be another library's (_closure_of). When it is nobody's (the package
+    keeps the module under another directory, or the files kept of it lack it), the compiler says
+    so only when Lake reaches a module that imports it. This is asked once before the compile,
+    when the libraries a package is compiled against are all there.
+    """
+    from .mathematical_artifacts import module_imports
+
+    missing: dict[str, str] = {}
+    provided: dict[str, bool] = {}
+    for relative, body in files.items():
+        for module in module_imports(body.decode("utf-8-sig")):
+            path = module.replace(".", "/")
+            if path + ".lean" in files or module.split(".", 1)[0] in _TOOLCHAIN_MODULES or module in missing:
+                continue
+            if module not in provided:
+                provided[module] = any((Path(root) / (path + ".olean")).is_file() for root in libraries)
+            if not provided[module]:
+                missing[module] = relative[:-5].replace("/", ".")
+    return missing
 
 
 def _closure(source: Path, pin: PackagePin, libraries: list[str]) -> dict[str, bytes]:
@@ -805,7 +860,7 @@ async def prepare_cache(cache_root: Path, *, baseline: Baseline = DEFAULT_BASELI
         if previous is not None and [_package_identity(item) for item in previous.get("packages", [])] != wanted:
             raise CacheError("The prepared cache holds other package pins; the packages of an instance are "
                              "fixed when it is first prepared")
-        package_roots = [root for pin in packages for root in pin.roots]
+        package_roots = [list(pin.roots) for pin in packages]
         ready = False
         if previous is not None:
             try:
@@ -848,7 +903,10 @@ async def prepare_cache(cache_root: Path, *, baseline: Baseline = DEFAULT_BASELI
             preparation.notify("Building the missing Mathlib import closure (no time limit)")
             # The module olean facet follows the actual import closure without
             # requesting every dependency package's unrelated default targets.
-            await preparation.command([str(lake), "--no-cache", "build", "+Mathlib:olean"], cwd=mathlib)
+            try:
+                await preparation.command([str(lake), "--no-cache", "build", "+Mathlib:olean"], cwd=mathlib)
+            finally:
+                await asyncio.to_thread(drop_setup_files, mathlib)  # As for a package.
             roots = _available_library_roots(mathlib, dependencies)
             if not await preparation.import_mathlib(lean, roots):
                 raise CacheError(f"The prepared cache cannot import Mathlib; see {directory / 'last-command.json'}")

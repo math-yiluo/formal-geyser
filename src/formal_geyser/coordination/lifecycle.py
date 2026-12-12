@@ -12,13 +12,20 @@ import re
 import sqlite3
 from typing import TYPE_CHECKING, Any
 
-from .collaboration import Collaboration, contract_substance, new_id, standing_requirements
+from .collaboration import (
+    Collaboration,
+    contract_substance,
+    new_id,
+    replaced_requirements,
+    standing_requirements,
+)
 from .commands import CommandTable
 from .errors import HubError
 from .models import BACKENDS, Actor, Checkpoint, Role, TaskContract, file_name_fields
 from .session_settings import SESSION_BACKEND
 from .stall_watchdog import watched
 from .storage import canonical, digest
+from .team_mode import SINGLE_WORKER_REASON
 from .text_bounds import shorten
 from .wait_graph import Awaited, awaited_place, awaited_tasks
 from .worker_names import kept_worker_number, next_worker_number, unkept_number, worker_identity
@@ -60,6 +67,8 @@ LIFECYCLE = CommandTable()
 
 class Lifecycle(Collaboration):
     if TYPE_CHECKING:
+        _requirements_gate: Any
+        _unmet_requirements: Any
         _ledger_task: Any
         _workspace_snapshot: Any
         prepare_workspace_snapshots: Any
@@ -80,8 +89,10 @@ class Lifecycle(Collaboration):
         _creation_backend: Any
         _worker_plan: Any
         _adopt_requested_backend: Any
+        _role_backend: Any
         _admission_backend: Any
         _prepare_backend_switch: Any
+        _session_backend: Any
         _session_limit: Any
         _saturated: set[str]
         _ramp_started: int | None
@@ -109,6 +120,7 @@ class Lifecycle(Collaboration):
         _versions_named_by: Any
         _run_controls: Any
         _recompute_task: Any
+        _two_workers: Any
 
     def _lifecycle(self, c, task_id, *, persist=True):
         row = c.execute("SELECT * FROM task_lifecycle WHERE task_id=?", (task_id,)).fetchone()
@@ -141,7 +153,7 @@ class Lifecycle(Collaboration):
             "artifact.record_replacement": (Role.OPERATOR,),
             "artifact.register": (Role.OPERATOR, Role.WORKER),
             "artifact.withdraw": (Role.OPERATOR, Role.VALIDATOR, Role.WORKER),
-            "task.retire": (Role.OPERATOR,),
+            "task.retire": (Role.OPERATOR, Role.WORKER),
             "task.set_priority": (Role.OPERATOR,),
             "task.set_pinned": (Role.OPERATOR,),
             "task.claim": (Role.OPERATOR, Role.RUNNER),
@@ -202,6 +214,9 @@ class Lifecycle(Collaboration):
         affected_closures: dict[str, set[str]] = {}
         dependents: dict[str, set[str]] = {}  # By the task a closure requires, at whatever revision.
         invalidated: set[str] = set()  # The tasks whose completion this call invalidates.
+        replacements: dict[str, list[Any]] = {}  # The operator's replacements of first requirements, by task.
+        for row in c.execute("SELECT task_id,key,original_json,replacement_json FROM requirement_replacements").fetchall():
+            replacements.setdefault(row["task_id"], []).append(row)
         for declaration in c.execute("SELECT d.* FROM task_completion_declarations d JOIN tasks t ON t.id=d.task_id "
                                      "WHERE d.state='closed' AND t.state='done'").fetchall():
             # Every closure is read, for the dependencies among them: from the ledger alone.
@@ -212,7 +227,12 @@ class Lifecycle(Collaboration):
             references.update(self._required_contributions(c, task["id"]).values())
             affected = lost.intersection(references)
             original = self._ledger_task(c, task["id"], 1)["contract"]
-            for requirement in original["requirements"] + task["contract"]["requirements"]:
+            # A first requirement the operator replaced is none of the closure's: it closed on the
+            # requirement put in its place (replaced_requirements).
+            replaced = replaced_requirements(replacements.get(task["id"], ()), original["requirements"],
+                                             task["contract"]["requirements"])
+            for requirement in ([item for item in original["requirements"] if item.get("key") not in replaced]
+                                + task["contract"]["requirements"]):
                 if requirement.get("artifact_id") in lost_versions:
                     affected.add(lost_versions[requirement["artifact_id"]])
                 required_version = (requirement.get("task_id"), requirement.get("task_revision"))
@@ -578,6 +598,11 @@ class Lifecycle(Collaboration):
         if task["state"] in TERMINAL or lifecycle["suspended"] or worker["work_intention"] != "working":
             self._cancel_recruitment(c, task_id, "inactive_at_first_turn")
             return None
+        if not self._two_workers(c):
+            # Single-worker (team_mode.py): no decision asks whether the task needs a second
+            # worker, and its one-time recruitment ends here, as a pause would end it.
+            self._cancel_recruitment(c, task_id, SINGLE_WORKER_REASON)
+            return None
         if (worker["state"] == "recovery_required" or not worker["run_id"]
                 or self._effective_run_state(c, self._get(c, "runs", worker["run_id"]), worker["id"]) != "running"
                 or c.execute("SELECT state FROM project_lifecycle WHERE id=1").fetchone()["state"] != "running"):
@@ -620,8 +645,8 @@ class Lifecycle(Collaboration):
                 scope = self._admission_scope(c, run_id)
             except HubError:
                 return []
-            if "codex" in set(self._dispatch_holds(c)):
-                return []  # Decisions use the Codex account, whatever the worker's backend.
+            if self._role_backend(c, "dispatcher") in self._dispatch_holds(c):
+                return []  # Decisions use the Dispatcher's account, whatever the worker's backend.
             for row in c.execute("SELECT l.task_id,l.initial_worker_id FROM task_lifecycle l JOIN workers w ON w.id=l.initial_worker_id "
                                  "WHERE l.recruitment_decision='pending' AND l.first_turn_id IS NOT NULL AND l.decision_helper_id IS NULL "
                                  "AND w.active_attempt IS NULL AND w.state='idle' AND w.work_intention='working' AND w.run_id=?", (run_id,)).fetchall():
@@ -690,9 +715,11 @@ class Lifecycle(Collaboration):
         task = self._task(c, helper["source_task_id"])
         state = self._lifecycle(c, task["id"])
         worker = self._get(c, "workers", helper["source_worker_id"])
+        # The single-worker mode closed every pending recruitment when it began (team_mode.py);
+        # a decision that answers after that opens no place.
         valid = (state["recruitment_decision"] == "pending" and state["opportunity_state"] == "closed"
                  and not state["suspended"] and task["state"] not in TERMINAL
-                 and worker["work_intention"] == "working")
+                 and worker["work_intention"] == "working" and self._two_workers(c))
         if valid:
             if decision and (not isinstance(invitation, str) or not invitation.strip() or len(invitation) > 5000):
                 raise HubError("INVITATION_REQUIRED", "An open opportunity needs a brief bounded invitation", 422)
@@ -702,17 +729,23 @@ class Lifecycle(Collaboration):
                        self.clock() if decision else None, task["id"]))
         c.execute("UPDATE helper_intents SET state='completed',result_json=?,ended_at=? WHERE id=?",
                   (canonical(result), self.clock(), intent_id))
+        # In the single-worker mode no recruitment reaches the task's workers: an answer that
+        # comes after the mode closed the task's recruitment is recorded apart from the task.
+        heard = self._two_workers(c)
         self._event(c, "recruitment.decided", task["id"], {**result, "applied": valid,
-                    **self._default_answer(helper)}, task["id"], worker["id"])
+                    **self._default_answer(helper)}, task["id"] if heard else None,
+                    worker["id"] if heard else None)
         return self._lifecycle(c, task["id"])
 
     async def decide_recruitment(self, intent_id, decision, invitation=""):
         return await self.db.call(lambda c: self._decide_recruitment(c, intent_id, decision, invitation), write=True)
 
     _OPPORTUNITY_ROWS = ("SELECT t.id,l.suspended,l.initial_worker_id,l.opportunity_state,r.task_id AS review_id,"
-                  "r.candidate_id,r.state AS review_state,p.priority AS operator_priority,p.pinned_at FROM tasks t "
+                  "r.candidate_id,r.state AS review_state,v.review_task_id AS waived_review,"
+                  "p.priority AS operator_priority,p.pinned_at FROM tasks t "
                   "LEFT JOIN task_lifecycle l ON l.task_id=t.id "
                   "LEFT JOIN review_requests r ON r.task_id=t.id "
+                  "LEFT JOIN review_waivers v ON v.review_task_id=t.id AND v.state='waived' "
                   "LEFT JOIN task_admission p ON p.task_id=t.id "
                   "WHERE t.state NOT IN ('done','retired','draining','recovery_required')")
 
@@ -721,11 +754,11 @@ class Lifecycle(Collaboration):
         row = c.execute(self._OPPORTUNITY_ROWS + " AND t.id=?", (task_id,)).fetchone()
         return self._opportunity(c, row) if row else None
 
-    def _opportunities(self, c):
+    def _opportunities(self, c, unready=None):
         candidates = []
         for row in c.execute(self._OPPORTUNITY_ROWS + " ORDER BY t.created_at,t.id").fetchall():
             try:
-                candidate = self._opportunity(c, row)
+                candidate = self._opportunity(c, row, unready)
             except ITEM_FAULTS as error:
                 # One unreadable task must not hide every other opportunity.
                 self._admission_fault(c, row["id"], row["id"], error)
@@ -734,13 +767,18 @@ class Lifecycle(Collaboration):
                 candidates.append(candidate)
         return candidates
 
-    def _opportunity(self, c, row):
+    def _opportunity(self, c, row, unready=None):
+        """`unready`, when given, collects the tasks whose requirements do not all hold: where
+        requirements are hints (_requirements_gate) such a task is open all the same, and
+        admission puts it after the others (_admission_key)."""
         # These durable exclusions cannot grant admission. Apply them before
         # opening task files or rechecking every pinned Lean dependency.
         if row["suspended"] or c.execute("SELECT 1 FROM integrator_control WHERE task_id=?", (row["id"],)).fetchone():
             return None
         if row["review_id"]:
-            if (row["review_state"] not in {"pending", "integrating"}
+            # A waived review has no place to take: its candidate goes to the Integrator
+            # without a reviewer (review_scope.py).
+            if (row["waived_review"] is not None or row["review_state"] not in {"pending", "integrating"}
                     or c.execute("SELECT 1 FROM attempts WHERE task_id=? AND ended_at IS NULL AND execution_mode<>'message_only'",
                                  (row["id"],)).fetchone()
                     or c.execute("SELECT 1 FROM task_members WHERE task_id=? AND executor=1 "
@@ -759,6 +797,8 @@ class Lifecycle(Collaboration):
             self._valid_inputs(c, task["contract"])
         except HubError:
             return None
+        if unready is not None and not self._requirements_gate() and self._unmet_requirements(c, task["contract"]):
+            unready.add(task["id"])
         review = task["contract"]["kind"] in REVIEW_KINDS
         if review:
             request = c.execute("SELECT candidate_id,state FROM review_requests WHERE task_id=?", (task["id"],)).fetchone()
@@ -793,7 +833,7 @@ class Lifecycle(Collaboration):
         row = c.execute("SELECT id FROM workers WHERE kind='dispatcher'").fetchone()
         if row is not None:
             return row["id"]
-        worker_id = self._new_worker(c, kind="dispatcher", backend="codex")
+        worker_id = self._new_worker(c, kind="dispatcher")
         c.execute("UPDATE workers SET work_intention='retired' WHERE id=?", (worker_id,))
         return worker_id
 
@@ -909,7 +949,8 @@ class Lifecycle(Collaboration):
         order (_admission_key). `pinned` keeps only the pinned tasks' (True) or only the others'
         (False): a task that a pinned task waits on is not itself pinned, and goes first among
         the others. `worth`, given a task ID, says whether the task is worth reading in full."""
-        result = []
+        result: list[dict] = []
+        unready: set[str] = set()
         pin = "" if pinned is None else " AND p.pinned_at IS NOT NULL" if pinned else " AND p.pinned_at IS NULL"
         # Reviews get their own new reviewers (_select_task); a suspended task, or one whose first
         # executor came and whose opportunity is closed, has none (_opportunity). Left out here,
@@ -920,7 +961,7 @@ class Lifecycle(Collaboration):
             if worth is not None and not worth(row["id"]):
                 continue
             try:
-                candidate = self._opportunity(c, row)
+                candidate = self._opportunity(c, row, unready)
             except ITEM_FAULTS as error:
                 # One unreadable task must not hide every other opportunity.
                 self._admission_fault(c, row["id"], row["id"], error)
@@ -931,24 +972,32 @@ class Lifecycle(Collaboration):
         # and only when it can decide something: pinned tasks go by their pins, and one task has
         # no order.
         awaited = awaited_tasks(c) if not pinned and len(result) > 1 else {}
-        return sorted(result, key=lambda candidate: self._admission_key(candidate, awaited))
+        return sorted(result, key=lambda candidate: self._admission_key(
+            candidate, awaited, ready=candidate["task_id"] not in unready))
 
     @staticmethod
-    def _admission_key(candidate, awaited: dict[str, Awaited] | None = None):
+    def _admission_key(candidate, awaited: dict[str, Awaited] | None = None, ready: bool = True):
         """Admission order of open opportunities. Tasks the operator pinned go first, as they
         were pinned. Then the tasks another task waits on, by a worker's live wait or by its
         contract's requirement (`awaited`, by task: awaited_tasks): first those a pinned task
         waits on, directly or through other waits, by the earliest such pin, then the others;
         among them the task more tasks wait on goes first. Then the tasks nobody waits on.
         Within each of these: priority, 0 first (the operator's, else the contract's), then the
-        earliest published."""
+        earliest published.
+
+        `ready`: whether the task's requirements all hold. Where requirements are hints
+        (_requirements_gate) a task whose requirements do not hold is open too; among the tasks
+        the operator did not pin, every such task goes after every task that can be worked on
+        now, in the same order among themselves. A pin is the operator's word and goes first
+        either way."""
         order = (candidate["priority"], candidate["published_at"], candidate["task_id"])
         if candidate["pinned_at"] is not None:
             return (0, candidate["pinned_at"], 0, *order)
+        later = 0 if ready else 3
         waiting = (awaited or {}).get(candidate["task_id"])
         if waiting is None:
-            return (3, 0, 0, *order)
-        return (2 if waiting.pinned_at is None else 1, waiting.pinned_at or 0, -len(waiting.by), *order)
+            return (3 + later, 0, 0, *order)
+        return ((2 if waiting.pinned_at is None else 1) + later, waiting.pinned_at or 0, -len(waiting.by), *order)
 
     # An assignment decision that ended in an error, or whose claim failed.
     _FAILED_DECISION = ("kind='assignment' AND ((state='cancelled' AND COALESCE(reason,'') NOT IN "
@@ -985,7 +1034,7 @@ class Lifecycle(Collaboration):
         of the cheap decision model chooses an idle worker or none, and none means a new
         worker. One decision runs at a time, so each sees the workers still idle; the
         opportunities that need a decision wait for theirs. Decisions that keep failing,
-        or cannot run while the Codex account they use is held, give way to a new worker.
+        or cannot run while the account they use is held, give way to a new worker.
         Workers paused on their own or with their group, or outside the `scope` of a paused
         run, take none, and no new worker starts on an account whose workers are paused.
         """
@@ -1007,6 +1056,7 @@ class Lifecycle(Collaboration):
         # own.
         exhausted, offers = self._exhausted_decisions(c), self._new_worker_offers(c)
         executed = self._executors_among(c, [worker["id"] for worker in idle])
+        deciding_on = self._role_backend(c, "dispatcher")  # The account the decisions run on.
         # A task that keeps its number has a new worker as its first executor, never an idle one.
         keeping = {row[0] for row in c.execute("SELECT task_id FROM kept_worker_numbers WHERE worker_id IS NULL")}
 
@@ -1015,7 +1065,7 @@ class Lifecycle(Collaboration):
             worker takes it without one (the decisions' account is held, or they kept failing,
             or the task keeps its number for its first executor)."""
             available = [worker for worker in idle if worker["id"] not in executed.get(task_id, ())]
-            if available and "codex" not in held and task_id not in exhausted and task_id not in keeping:
+            if available and deciding_on not in held and task_id not in exhausted and task_id not in keeping:
                 return available
             return []
 
@@ -1243,8 +1293,8 @@ class Lifecycle(Collaboration):
                 self._assignment_scope(c, run_id)
             except HubError:
                 return []
-            if "codex" in set(self._dispatch_holds(c)):
-                return []  # Decisions use the Codex account.
+            if self._role_backend(c, "dispatcher") in self._dispatch_holds(c):
+                return []  # Decisions use the Dispatcher's account.
             return [self._helper(c, row["id"]) for row in c.execute(
                 "SELECT id FROM helper_intents WHERE kind='assignment' AND run_id=? "
                 "AND (state='prepared' OR (state='running' AND raw_result_json IS NOT NULL)) "
@@ -1730,7 +1780,11 @@ class Lifecycle(Collaboration):
                 if not worker_id:
                     return assignment
                 worker = self._get(c, "workers", worker_id)
-                backend = self._admission_backend(c, worker_id, worker["kind"], worker["backend"])
+                # A resumed interruption continues its own conversation, on the account its worker
+                # is on: a request to move stays for the worker's next activation, and nothing is
+                # prepared here (_admission_backend, which no longer sees the interruption parked).
+                backend = (worker["backend"] if assignment.get("interruption_id")
+                           else self._admission_backend(c, worker_id, worker["kind"], worker["backend"]))
                 if backend is None:
                     raise HubError("SWITCH_WAITING", "This worker waits to move to the backend it asked for", 409)
                 if backend in held:
@@ -1881,7 +1935,11 @@ class Lifecycle(Collaboration):
         original = self._original_task(c, task["id"])["contract"]
         conditions = {"objective": original["objective"]}
         conditions.update({f"constraint:{index}": value for index, value in enumerate(original["constraints"])})
-        conditions.update({f"requirement:{item['key']}": canonical(item) for item in original["requirements"]})
+        # A first requirement the operator replaced is no condition any more: the requirement put
+        # in its place is one, as a current requirement (replaced_requirements).
+        replaced = self._replaced_requirements(c, task["id"], original["requirements"], task["contract"]["requirements"])
+        conditions.update({f"requirement:{item['key']}": canonical(item) for item in original["requirements"]
+                           if item["key"] not in replaced})
         # Later additions strengthen the obligation. Earlier requirements remain
         # historical obligations even when execution instructions are narrowed.
         conditions.update({f"current-requirement:{item['key']}": canonical(item)
@@ -1989,10 +2047,15 @@ class Lifecycle(Collaboration):
                     result["review_receipt_id"] for result in normalized[key]["results"]):
                 raise HubError("INDEPENDENT_EVIDENCE_REQUIRED", "Objective fulfillment needs independently accepted results")
         original = self._original_task(c, task["id"])["contract"]
-        # A first requirement the current revision re-pointed to a later revision of its task
-        # is met through the current one (standing_requirements).
-        if any(not self._requirement(c, requirement) for requirement in standing_requirements(
-                original["requirements"], task["contract"]["requirements"])):
+        # A first requirement the current revision re-pointed to a later revision of its task, or
+        # the operator replaced by one on another task, is met through the current one
+        # (standing_requirements).
+        # Where requirements are hints (_requirements_gate), a completion owes its conditions only.
+        if self._requirements_gate() and any(
+                not self._requirement(c, requirement) for requirement in standing_requirements(
+                    original["requirements"], task["contract"]["requirements"],
+                    self._replaced_requirements(c, task["id"], original["requirements"],
+                                                task["contract"]["requirements"]))):
             raise HubError("PREREQUISITES_MISSING", "Original and current acceptance dependencies must remain satisfied")
         return conditions, normalized
 
@@ -2127,21 +2190,24 @@ class Lifecycle(Collaboration):
                     self._wake(c)
 
     def _capture_completion_drain(self, c, task, declaration_id):
-        root = c.execute("SELECT root_task_id FROM project_lifecycle WHERE id=1").fetchone()["root_task_id"] == task["id"]
+        """What a completion's drain changes of its own task, to restore it if the completion
+        fails. Task 0's drains only its own task too: its completion does not stop the
+        project. `root` and `run_ids` stay in the record, false and empty; a stored record that
+        has them set is of a completion of Task 0 that paused every run."""
         workers = []
         for row in c.execute("SELECT id,current_task_id,active_attempt,state,work_intention FROM workers "
-                             "WHERE current_task_id=? OR (? AND active_attempt IS NOT NULL)", (task["id"], root)).fetchall():
+                             "WHERE current_task_id=?", (task["id"],)).fetchall():
             worker = dict(row)
             member = c.execute("SELECT runnable,work_reason FROM task_members WHERE task_id=? AND worker_id=?",
                                (worker["current_task_id"], worker["id"])).fetchone()
             worker["member"] = dict(member) if member else None
             workers.append(worker)
-        snapshot = {"task_id": task["id"], "task_revision": task["revision"], "root": root,
+        snapshot = {"task_id": task["id"], "task_revision": task["revision"], "root": False,
                     "event_sequence": c.execute("SELECT COALESCE(MAX(sequence),0) FROM events").fetchone()[0],
-                    "workers": workers, "lifecycle": self._lifecycle(c, task["id"]),
-                    "run_ids": [row["id"] for row in c.execute("SELECT id FROM runs WHERE state='running'")] if root else [],
+                    "workers": workers, "lifecycle": self._lifecycle(c, task["id"]), "run_ids": [],
                     "helpers": [dict(row) for row in c.execute(
-                        "SELECT id,state FROM helper_intents WHERE state IN ('prepared','running','uncertain') AND (? OR source_task_id=?)", (root, task["id"]))]}
+                        "SELECT id,state FROM helper_intents WHERE state IN ('prepared','running','uncertain') "
+                        "AND source_task_id=?", (task["id"],))]}
         c.execute("INSERT INTO completion_drains(declaration_id,snapshot_json) VALUES(?,?)", (declaration_id, canonical(snapshot)))
 
     def _rollback_completion_drain(self, c, declaration_id):
@@ -2263,15 +2329,7 @@ class Lifecycle(Collaboration):
             self._cancel_recruitment(c, task["id"], "task_completion")
             self._drain_task(c, task["id"], "task_completion")
             c.execute("UPDATE task_members SET runnable=0 WHERE task_id=?", (task["id"],))
-            project = c.execute("SELECT root_task_id FROM project_lifecycle WHERE id=1").fetchone()
-            if project["root_task_id"] == task["id"]:
-                c.execute("UPDATE project_lifecycle SET state='shutting_down',shutdown_reason='task_0_complete' WHERE id=1")
-                c.execute("UPDATE runs SET state='paused' WHERE state='running'")
-                c.execute("DELETE FROM worker_controls")
-                c.execute("DELETE FROM group_controls")
-                for active in c.execute("SELECT DISTINCT task_id FROM attempts WHERE ended_at IS NULL").fetchall():
-                    self._drain_task(c, active["task_id"], "project_shutdown")
-                c.execute("UPDATE helper_intents SET state='cancelled',reason='project_shutdown',ended_at=? WHERE state='prepared'", (self.clock(),))
+            # Task 0 closes as any task does: the other tasks go on, and only the operator stops a run.
             self._recompute_collaborative(c, task["id"])
         else:
             c.execute("UPDATE task_completion_declarations SET state='continued',decision_reason=?,resolution_json=?,decided_at=? WHERE id=?",
@@ -2720,7 +2778,7 @@ class Lifecycle(Collaboration):
             return False
         run = self._get(c, "runs", attempt["run_id"])
         return (self._effective_run_state(c, run, worker["id"]) != "running"
-                or worker["backend"] in set(self._dispatch_holds(c)))
+                or self._session_backend(c, worker["id"]) in set(self._dispatch_holds(c)))
 
     @LIFECYCLE.handles("helper.")
     def _on_helper(self, c, name, p, actor):
@@ -2771,7 +2829,9 @@ class Lifecycle(Collaboration):
                 raise HubError("USAGE_CONFLICT", "A helper usage sample cannot change")
             if not prior:
                 c.execute("INSERT INTO helper_usage_samples VALUES(?,?,?,?,?)", (helper["id"], p["sample_id"], delta, sample_json, self.clock()))
-                self._charge_backend(c, helper["run_id"], "codex", delta)  # Decisions run on Codex.
+                # The account its conversation ran on, as its runner says; Codex before that was said.
+                self._charge_backend(c, helper["run_id"], p["backend"] if p.get("backend") in BACKENDS else "codex",
+                                     delta)
         elif name == "helper.result":
             if p.get("process_quiet") is not True or helper["state"] not in {"running", "completed"}:
                 raise HubError("QUIESCENCE_REQUIRED", "A helper result needs a confirmed quiet native execution")
@@ -2841,6 +2901,41 @@ class Lifecycle(Collaboration):
                            "(such as objective.md). Write the Markdown text itself in the contract, or, in a "
                            "task file, the path of an adjacent Markdown file that holds it", 422)
 
+    def _requirement_replacements(self, c, task, contract, replaces, actor):
+        """What `replaces` of a `task.revise` asks for: for each key it names, the requirement of
+        the task's first contract under that key and the requirement on another task that the
+        revised contract puts in its place, as (key, first, current).
+
+        Only the operator may replace a requirement of the first contract, and only a requirement
+        on a task by a requirement on another task: a completion must otherwise meet what the
+        task's publisher first asked (standing_requirements), and the executors of a task, who may
+        revise it, are the ones a first requirement binds."""
+        if replaces is None:
+            return []
+        self._role(actor, Role.OPERATOR)
+        if (not isinstance(replaces, list) or not replaces or len(replaces) > 128
+                or not all(isinstance(key, str) and key for key in replaces) or len(set(replaces)) != len(replaces)):
+            raise HubError("INVALID_INPUT", "`replaces` lists the keys of the first contract's requirements that this "
+                           "revision replaces, each once", 422)
+        original = self._original_task(c, task["id"])["contract"]["requirements"]
+        found = []
+        for key in replaces:
+            first = [item for item in original if item["key"] == key]
+            now = [item for item in contract["requirements"] if item["key"] == key]
+            if len(first) != 1 or not first[0].get("task_id") or first[0].get("artifact_id"):
+                raise HubError("REQUIREMENT_NOT_REPLACEABLE", f"The task's first contract has no requirement on a task "
+                               f"under the key {key[:128]!r}", 422)
+            if (len(now) != 1 or not now[0].get("task_id") or now[0].get("artifact_id")
+                    or now[0]["task_id"] == first[0]["task_id"]):
+                raise HubError("REQUIREMENT_NOT_REPLACEABLE", f"Under the key {key[:128]!r} the revised contract must "
+                               "have one requirement, on another task than the first contract's (a later revision of "
+                               "the same task is named without `replaces`)", 422)
+            if now[0]["task_id"] == task["id"] or self._task(c, now[0]["task_id"])["state"] == "retired":
+                raise HubError("REQUIREMENT_NOT_REPLACEABLE", f"The task named under the key {key[:128]!r} is this task "
+                               "or a retired one", 422)
+            found.append((key, first[0], now[0]))
+        return found
+
     @LIFECYCLE.handles("task.revise")
     def _on_task_revise(self, c, name, p, actor):
         task = self._task(c, p["task_id"])
@@ -2864,11 +2959,17 @@ class Lifecycle(Collaboration):
             raise HubError("DOMAIN_MISMATCH", "Maintenance keeps the ordinary task in its domain", 422)
         from .plugins import load_plugin
         load_plugin(contract.domain).validate_contract(contract)
+        replacements = self._requirement_replacements(c, task, contract.model_dump(), p.get("replaces"), actor)
         result = self._apply_revision(c, task, contract.model_dump())
         before, after = contract_substance(task["contract"]), contract_substance(result["contract"])
         material = any(before.get(key) != after.get(key) for key in ("objective", "constraints", "requirements", "acceptance_policy"))
         c.execute("INSERT INTO task_revision_history VALUES(?,?,?,?,?,?,?)", (task["id"], result["revision"], task["revision"],
                   actor.worker_id or "operator", reason, int(material), self.clock()))
+        for key, first, now in replacements:
+            c.execute("INSERT OR REPLACE INTO requirement_replacements VALUES(?,?,?,?,?,?,?)",
+                      (task["id"], key, result["revision"], canonical(first), canonical(now), reason, self.clock()))
+            self._event(c, "task.requirement_replaced", task["id"],
+                        {"key": key, "revision": result["revision"], "replaced": first, "by": now}, task["id"])
         c.execute("UPDATE task_completion_declarations SET state='invalidated',decision_reason='task_revision_changed' "
                   "WHERE task_id=? AND state IN ('pending','finalizing')", (task["id"],))
         if material:

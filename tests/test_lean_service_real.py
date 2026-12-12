@@ -9,6 +9,7 @@ import os
 import shutil
 import subprocess
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 import pytest
 
@@ -26,6 +27,45 @@ LEAN = Path(os.environ.get("FORMAL_GEYSER_TEST_LEAN", "missing"))
 pytestmark = pytest.mark.skipif(not LEAN.is_file() or CODEX is None,
                                 reason="set FORMAL_GEYSER_TEST_LEAN; the audited Codex in .tools")
 SOURCE = "def Probe.value : Nat := 2 + 2\n\ntheorem Probe.fact : Probe.value = 4 := rfl\n"
+
+
+async def test_real_integrator_groups_share_exact_replay_markers_with_ordinary_validation():
+    with TemporaryDirectory(prefix=".integrator-replay-", dir=Path(__file__).resolve().parents[1]) as directory:
+        root = Path(directory)
+        blobs = BlobStore(root / ".task-based" / "objects" / "sha256")
+        service = LeanService(root, LeanServiceConfig(threads=2, integrator_threads=2, integrator_min_threads=2,
+                                                      sessions=0, bookkeeping_processes=0),
+                              sandbox=CodexSandbox(str(CODEX), root / "sandbox-home"))
+        modules = [f"Pool.M{i:02d}" for i in range(20)]
+        entries = []
+        for name in modules:
+            stem = name.replace(".", "/")
+            entries.append({"path": stem + ".lean", "sha256": blobs.put(f"theorem {name}.fact : True := trivial\n".encode())})
+            entries.append({"path": stem + ".md", "sha256": blobs.put(b"Synthetic replay test theorem.\n")})
+        frozen = blobs.put_json({"files": entries})
+        env = environment()
+
+        async def check(lane, targets, inspected):
+            job = spec(env, blobs, lane=lane, snapshot=frozen)
+            job["request"].update(modules=targets, inspections=[{"module": inspected, "declaration": inspected + ".fact"}])
+            result = await client.run(LocalClient(service), job)
+            assert result["compilation"]["ok"] and result["inspections"][0]["ok"], result
+            return result["compilation"]["kernel_replay"]
+
+        await service.start()
+        try:
+            original = await check("official", modules[:4], modules[0])
+            assert original["replayed_modules"] == modules[:4] and "pool_size" not in original
+            replay = await check("integrator", modules, modules[-1])
+            assert replay["ok"] and replay["pool_size"] == 2
+            assert replay["replayed_modules"] == modules[4:] and replay["previously_replayed_modules"] == modules[:4]
+            assert [g["modules"] for g in replay["groups"]] == [4] * 4
+            # Changing the inspection forces a new service job on the same compiled closure.
+            cached = await check("integrator", modules, modules[0])
+            assert cached["ok"] and cached["pool_size"] == 0 and cached["replayed_modules"] == []
+            assert cached["previously_replayed_modules"] == modules
+        finally:
+            await service.close()
 
 
 def environment():
@@ -69,6 +109,19 @@ async def test_real_checks_build_replay_and_inspect_in_the_sandbox():
         assert official["inspections"][0]["ok"] and official["definitive"]
         rows = service.store.telemetry(0)["lanes"]
         assert rows["official"]["jobs"] == 1 and rows["interactive"]["jobs"] == 1
+        # A routine proof adds a module in a new directory of the warm slot. Real Lake and the
+        # real sandbox both create temporary names that synthetic build runners do not create.
+        leaf = {"path": "Extra/Nested/Leaf.lean", "sha256": blobs.put(b"def Extra.leaf : Nat := 4\n")}
+        updated = {"path": "Probe.lean", "sha256": blobs.put(("import Extra.Nested.Leaf\n" + SOURCE).encode())}
+        warm = spec(record, blobs, lane="official", snapshot=blobs.put_json({"files": [leaf, updated]}))
+        warm["request"]["modules"] = ["Extra.Nested.Leaf", "Probe"]
+        again = await client.run(LocalClient(service), warm)
+        compiled = again["compilation"]
+        assert compiled["ok"] and compiled["kernel_replay"]["ok"] and again["inspections"][0]["ok"]
+        filesystem = subprocess.check_output(["stat", "-f", "-c", "%T", root], text=True).strip()
+        if filesystem in {"ext2/ext3", "xfs", "btrfs", "tmpfs"}:
+            io = compiled["slot_io"]
+            assert io["full_inventories"] == 1 and io["fallback"] is None, io
     finally:
         await service.close()
         shutil.rmtree(root, ignore_errors=True)

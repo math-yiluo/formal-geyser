@@ -13,11 +13,13 @@ from collections import OrderedDict
 from contextlib import contextmanager
 from importlib.resources import files
 from pathlib import Path
-from typing import Callable, Literal, Sequence
+from typing import Awaitable, Callable, Literal, Sequence
 from uuid import uuid4
 
+from . import offload
 from .coordination.content import ContentConflict, _handle, _normal_path, _plain, _read
 from .coordination.models import ValidationReport
+from .coordination.storage import BlobStore
 from .paths import lean_module_name, lean_name
 from .process import ProcessResult, ProcessRunner, process_environment
 from .registry import (
@@ -55,6 +57,30 @@ def registered_modules(blobs, manifest_sha: str) -> frozenset[str]:
         while len(_MODULE_SETS) > 16:
             _MODULE_SETS.popitem(last=False)
         return cached
+
+
+def _check_prebuilt_paths(sources: Sequence[str], roots: Sequence[Path], store: Path | None,
+                          manifests: Sequence[str]) -> None:
+    registered: set[str] = set()
+    if store is not None and manifests:
+        blobs = BlobStore(store)
+        for sha in manifests:
+            registered.update(registered_modules(blobs, sha))
+    # A project usually has its own top-level namespace. Probe that directory once per root
+    # for this check, then examine individual files only in roots that could contain them.
+    namespaces: dict[str, Sequence[Path]] = {}
+    for source in sources:
+        module = source[:-5]
+        namespace, slash, _ = module.partition("/")
+        if namespace.casefold() in {"lean", "init", "std"} or module.casefold() in registered:
+            raise RegistryError(f"Project source shadows a registered module: {source}")
+        candidates = roots
+        if slash:
+            if namespace not in namespaces:
+                namespaces[namespace] = [root for root in roots if (root / namespace).is_dir()]
+            candidates = namespaces[namespace]
+        if any((root / (module + ".olean")).is_file() for root in candidates):
+            raise RegistryError(f"Project source shadows a registered module: {source}")
 
 
 def parse_diagnostics(result: ProcessResult) -> dict:
@@ -118,6 +144,28 @@ def error_report(error: Exception, policy: str, details: dict | None = None) -> 
     return ValidationReport(verdict=verdict, policy=policy, details={**(details or {}), "reason": str(error)})
 
 
+ENDED_EARLY = (
+    "The build was ended {minutes} after its first module failed to compile, so this report holds the errors "
+    "it met until then and not every error of the tree: {failed} failed ({modules}), and no compile was "
+    "started after that ({refused} that were ready, and everything behind them and behind the failed "
+    "modules). All that it compiled is kept: the next build of this tree goes on from there. Correct "
+    "these errors, look for the same mistake wherever you made the same edit, and validate again.")
+
+
+def ended_early(compilation: dict) -> str | None:
+    """What a check's author is told when its build was ended after an error (the compilation
+    report's `ended_early`, from lean_service/permits.py); None for a build that ran to its end."""
+    ended = compilation.get("ended_early")
+    if not isinstance(ended, dict):
+        return None
+    seconds = float(ended.get("after_seconds") or 0)
+    minutes = f"{seconds / 60:.0f} minutes" if seconds >= 90 else f"{seconds:.0f} seconds"
+    failed, names = int(ended.get("failed") or 0), [str(item) for item in ended.get("failed_modules") or []]
+    modules = ", ".join(names[:5]) + (f" and {failed - 5} more" if failed > 5 else "")
+    return ENDED_EARLY.format(minutes=minutes, failed=f"{failed} module" + ("" if failed == 1 else "s"),
+                              modules=modules or "not named", refused=int(ended.get("refused") or 0))
+
+
 def service_failure(result: dict, details: dict, policy: str,
                     inspection_key: str | None = None) -> ValidationReport | None:
     """Record the Lean service's doctor, compilation and (as `inspection_key`) first inspection
@@ -127,6 +175,10 @@ def service_failure(result: dict, details: dict, policy: str,
         return ValidationReport(verdict="unavailable", policy=policy, details=details)
     details["compilation"] = result["compilation"]
     if not result["compilation"]["ok"]:
+        note = ended_early(result["compilation"])
+        if note is not None:
+            # As `reason`, which a compacted report keeps beside its file (reports.compact).
+            details["reason"] = note
         return ValidationReport(verdict=failed_check_verdict(result["compilation"]), policy=policy, details=details)
     if inspection_key is not None:
         inspection = details[inspection_key] = result["inspections"][0]
@@ -183,6 +235,10 @@ def replay_helper() -> Path:
     return Path(str(files("formal_geyser").joinpath("lean_tools/KernelReplay.lean")))
 
 
+def names_helper() -> Path:
+    return Path(str(files("formal_geyser").joinpath("lean_tools/ModuleNames.lean")))
+
+
 def _reports_finding(report: dict) -> bool:
     """Whether a failed Lean process positively reported a defect in its input.
 
@@ -228,9 +284,10 @@ def registered_executable(location: str, expected_sha256: str) -> Path:
     return executable.resolve()
 
 
-# Identity digests from full checks run on behalf of this process (see registry).
+# Identity digests from full checks run on behalf of this process (see registry), each
+# library's under its own key (registry.library_key).
 _VERIFIED_LIBRARY_DIGESTS: dict[tuple[str, str], str] = {}
-# Checks in flight: concurrent requests for one library share a single child process.
+# Checks in flight: concurrent requests for the same libraries share a single child process.
 _LIBRARY_CHECKS: dict[tuple, asyncio.Future] = {}
 
 
@@ -248,36 +305,63 @@ async def _run_library_check(request: dict) -> dict:
     return response
 
 
-async def validate_library_isolated(blobs, location: str, manifest_sha256: str, *,
-                                    reuse_unchanged: bool = False) -> Path:
-    """registry.validate_library, run in a child process.
+async def validate_libraries_isolated(blobs, libraries: Sequence[tuple[str, str]], *,
+                                      reuse_unchanged: bool = False) -> list[Path]:
+    """registry.validate_library for each library of `libraries`, a location and the hash of
+    its manifest, all in one child process; their resolved roots, in the same order.
 
     Hashing a multi-gigabyte library on this process's threads would hold the GIL
     against the coordination database thread and event loop, so every request
-    would stall while validations run. The check itself is the same. Concurrent
-    requests for the same library share one running check instead of each
-    reading it again.
+    stalled while validations ran. The check itself is unchanged. Concurrent
+    requests for the same libraries share one running check instead of each
+    reading them again.
+
+    The child answers library by library (library_check). Each one that passed keeps its
+    identity digest under its own key, whatever the others did; the first that did not is the
+    error, which names its root.
     """
-    key = library_key(location, manifest_sha256)
+    if not libraries:
+        return []
+    keys = tuple(library_key(location, manifest_sha256) for location, manifest_sha256 in libraries)
     blob_root = str(Path(blobs.root).resolve())
-    flight = (asyncio.get_running_loop(), key, blob_root, reuse_unchanged)
+    flight = (asyncio.get_running_loop(), keys, blob_root, reuse_unchanged)
     pending = _LIBRARY_CHECKS.get(flight)
     if pending is None:
-        async def check() -> Path:
+        async def check() -> list[Path]:
             try:
-                response = await _run_library_check({
-                    "blobs": blob_root, "location": location, "manifest_sha256": manifest_sha256,
-                    "reuse_digest": _VERIFIED_LIBRARY_DIGESTS.get(key) if reuse_unchanged else None})
-                if not response.get("ok"):
-                    raise RegistryError(str(response.get("error") or "Library integrity check failed"))
-                _VERIFIED_LIBRARY_DIGESTS[key] = response["digest"]
-                return Path(response["root"])
+                response = await _run_library_check({"blobs": blob_root, "libraries": [
+                    {"location": location, "manifest_sha256": manifest_sha256,
+                     "reuse_digest": _VERIFIED_LIBRARY_DIGESTS.get(key) if reuse_unchanged else None}
+                    for (location, manifest_sha256), key in zip(libraries, keys)]})
+                answers = response.get("libraries")
+                if not isinstance(answers, list) or len(answers) != len(keys) or not all(
+                        isinstance(answer, dict) and (not answer.get("ok") or (
+                            isinstance(answer.get("root"), str) and isinstance(answer.get("digest"), str)))
+                        for answer in answers):
+                    raise RegistryError("The library integrity check did not complete: it did not answer "
+                                        "for each library")
+                for key, answer in zip(keys, answers):
+                    if answer.get("ok"):
+                        _VERIFIED_LIBRARY_DIGESTS[key] = answer["digest"]
+                for (location, _), answer in zip(libraries, answers):
+                    if not answer.get("ok"):
+                        raise RegistryError(f"{answer.get('error') or 'Library integrity check failed'} "
+                                            f"(library root {location})")
+                return [Path(answer["root"]) for answer in answers]
             finally:
                 _LIBRARY_CHECKS.pop(flight, None)
         pending = _LIBRARY_CHECKS[flight] = asyncio.ensure_future(check())
         # A check whose callers were all cancelled still completes; its outcome is retrieved here.
         pending.add_done_callback(lambda done: done.cancelled() or done.exception())
-    return await asyncio.shield(pending)
+    return list(await asyncio.shield(pending))
+
+
+async def validate_library_isolated(blobs, location: str, manifest_sha256: str, *,
+                                    reuse_unchanged: bool = False) -> Path:
+    """validate_libraries_isolated for one library: registering an environment checks each of
+    its libraries this way, every byte."""
+    return (await validate_libraries_isolated(blobs, [(location, manifest_sha256)],
+                                              reuse_unchanged=reuse_unchanged))[0]
 
 
 def _stream_sha256(path: Path, *, chunk_bytes: int = 1 << 20) -> tuple[str, int]:
@@ -358,6 +442,10 @@ class LeanTooling:
         # recorded compiled outputs (lake_build) while their files keep their identities.
         # Keep expensive library integrity checks off the coordination event loop.
         self.isolate_library_checks = isolate_library_checks
+        # The registered libraries' paths as the last check made through this object returned
+        # them (library_paths); None before its first check and after one that failed. The
+        # object is made for one job, so no job reads what another's check returned.
+        self._library_paths: list[Path] | None = None
 
     def process_timeout(self) -> float | None:
         """A Lean or Lake process's timeout: the environment's limit, or the check's remaining
@@ -420,35 +508,84 @@ class LeanTooling:
         report.update(reason="Kernel replay did not complete", unreadable_output=True)
         return report
 
+    async def module_names(self, build_directory: Path, modules: Sequence[str], dependencies: Sequence[str],
+                           library_paths: Sequence[Path], *, list_dependencies: bool,
+                           record: Callable[[str, str], Awaitable[dict]]) -> dict:
+        """Read the names that each compiled module of `modules` and of `dependencies` declares,
+        each module by itself (lean_tools/ModuleNames.lean), with the names that two of them
+        declare and that Lean's import would refuse. `record(output, request)` keeps what the
+        helper wrote (name_index.record_names) and returns the summary, which the result
+        carries. A helper that did not complete, or whose result cannot be read, is no finding:
+        `ok` is false and the check is not definitive."""
+        executable = self.executable()
+        helper = names_helper()
+        with _result_directory(self.scratch, "names-") as temporary:
+            request, output = temporary / "request.json", temporary / "result.jsonl"
+            body = json.dumps({"modules": list(modules), "dependencies": list(dependencies),
+                               "list_dependencies": list_dependencies})
+            await asyncio.to_thread(request.write_text, body, encoding="utf-8")
+            result = await self.runner.run(
+                [str(executable), "--run", str(helper), str(executable.parent.parent), str(request), str(output)],
+                cwd=build_directory, timeout=self.process_timeout(),
+                output_limit=self.environment.limits.output_bytes,
+                env={**process_environment([build_directory, *library_paths]), "LEAN_NUM_THREADS": "1"})
+            report: dict = {"ok": False, "process": result.to_dict(), "validation_method": "module-names",
+                            "helper_sha256": file_sha256(helper)}
+            if not result.ok:
+                report.update(reason="Reading the names of the compiled modules did not complete",
+                              unreadable_output=True)
+                return report
+            try:
+                summary = await record(str(output), str(request))
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                report.update(reason=f"The names of the compiled modules could not be read: {error}",
+                              unreadable_output=True)
+                return report
+        return {**report, "ok": True, **summary}
+
     def check_module_paths(self, sources: Sequence[str], libraries: Sequence[Path]) -> None:
-        registered: set[str] = set()
-        if self.blobs:
-            for root in self.environment.library_roots:
-                registered.update(registered_modules(self.blobs, root.manifest_sha256))
         prebuilt = [self.executable().parent.parent / "lib/lean", *libraries]
-        for source in sources:
-            module = source[:-5]
-            if (module.split("/")[0].casefold() in {"lean", "init", "std"}
-                    or module.casefold() in registered
-                    or any((root / (module + ".olean")).is_file() for root in prebuilt)):
-                raise RegistryError(f"Project source shadows a registered module: {source}")
+        offload.run(_check_prebuilt_paths, sources, prebuilt, self.blobs.root if self.blobs else None,
+                    [root.manifest_sha256 for root in self.environment.library_roots])
 
     async def library_paths(self) -> list[Path]:
-        """Check each registered library. After one full re-hash in this process, a library is
-        reused while every one of its files keeps its size, modification time and file ID;
-        any difference sends it through the full re-hash again (registry.check_library)."""
+        """Check each registered library, at every call and all in one child process; a call
+        made while such a check of the same libraries runs shares it. After one full re-hash in
+        this process, a library is reused while every one of its files keeps its size,
+        modification time and file ID; any difference sends it through the full re-hash again
+        (registry.check_library).
+
+        A job checks before its build (lake_build, a session's check) and after its last
+        process (lean_service.executor.run_check). What it runs in between reads the paths the
+        first of these returned (checked_library_paths)."""
+        self._library_paths = None
         if self.environment.library_roots and self.blobs is None:
             raise RegistryError("Registered libraries need the project blob store")
         try:
             if not self.isolate_library_checks:
-                return [await asyncio.to_thread(validate_library, self.blobs, root.path, root.manifest_sha256,
-                                                reuse_unchanged=True)
-                        for root in self.environment.library_roots]
-            return [await validate_library_isolated(self.blobs, root.path, root.manifest_sha256,
-                                                    reuse_unchanged=True)
-                    for root in self.environment.library_roots]
+                paths = [await asyncio.to_thread(validate_library, self.blobs, root.path, root.manifest_sha256,
+                                                 reuse_unchanged=True)
+                         for root in self.environment.library_roots]
+            else:
+                # One child process for all of them.
+                paths = await validate_libraries_isolated(
+                    self.blobs, [(root.path, root.manifest_sha256) for root in self.environment.library_roots],
+                    reuse_unchanged=True)
         except RegistryError as error:
             raise EnvironmentUnavailable(str(error)) from error
+        self._library_paths = paths
+        return list(paths)
+
+    async def checked_library_paths(self) -> list[Path]:
+        """The registered libraries' paths as the job's last check returned them, without
+        another check: for what a job runs between the check before its build and the one
+        after it, an inspection or the reading of the built modules' names. A check walks
+        every file of the roots, and a validation's inspections would make one for each
+        declaration while they hold the build slot.
+        A check is made here only when none was made through this object, or the last failed."""
+        if self._library_paths is None:
+            return await self.library_paths()
+        return list(self._library_paths)
 
     async def doctor(self) -> dict:
         executable = await asyncio.to_thread(self.executable)
@@ -464,17 +601,20 @@ class LeanTooling:
                 "proof_accepted": False}
 
     async def compile(self, source: Path | dict[str, bytes], modules: Sequence[str], *,
-                      kernel_replay: bool = True, threads: int = 1) -> dict:
+                      kernel_replay: bool = True, threads: int = 1, adopt: Sequence[Path] = ()) -> dict:
         """Build-only convenience. Use compilation() to inspect outputs under its lock."""
-        async with self.compilation(source, modules, kernel_replay=kernel_replay, threads=threads) as report:
+        async with self.compilation(source, modules, kernel_replay=kernel_replay, threads=threads,
+                                    adopt=adopt) as report:
             return report
 
     def compilation(self, source: Path | dict[str, bytes], modules: Sequence[str], *,
-                    kernel_replay: bool = True, threads: int = 1):
+                    kernel_replay: bool = True, threads: int = 1, adopt: Sequence[Path] = ()):
         """Build, then replay the built modules through the kernel unless this is only a
-        development check (kernel_replay=False), which confers no acceptance."""
+        development check (kernel_replay=False), which confers no acceptance. `adopt`: earlier
+        builds whose compiled outputs are taken for the modules they compiled from the same
+        source (lake_adopt.py)."""
         from .lake_build import compilation
-        return compilation(self, source, modules, kernel_replay=kernel_replay, threads=threads)
+        return compilation(self, source, modules, kernel_replay=kernel_replay, threads=threads, adopt=adopt)
 
     async def inspect(self, directory: Path, module: str, declaration: str,
                       *, statement: str | None = None) -> dict:
@@ -485,7 +625,8 @@ class LeanTooling:
         for name in (declaration, *([statement] if statement else [])):
             utf8_argument(lean_name(name))
         executable = self.executable()
-        library_paths = await self.library_paths()
+        # The build's own check of the libraries, not one more for each declaration.
+        library_paths = await self.checked_library_paths()
         helper = Path(str(files("formal_geyser").joinpath("lean_tools/Inspect.lean")))
         # Expr.repr spells out every shared subterm, so an instance-heavy statement's exact
         # expressions can run past any bound on a result; past a million nodes the helper writes

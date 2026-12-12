@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import stat
@@ -34,6 +35,7 @@ from .storage import BlobStore, canonical, digest, trust_directories, trusted_di
 if TYPE_CHECKING:
     from .repository import RepositoryStore
 
+logger = logging.getLogger(__name__)
 PRIVATE_DIRECTORY = ".private"
 PUBLIC_WIKI_DIRECTORY = "wiki"
 TASK_DIRECTORY = "tasks"
@@ -591,6 +593,42 @@ class FreshTree:
                 raise ContentError(f"Native file integrity failure: {item.path}")
 
 
+def stage_view_files(parent: str, claim: str, blobs: BlobStore | str,
+                     entries: Sequence[tuple[str, str]], metadata: Mapping[str, Any],
+                     commit: str | None) -> tuple[str, tuple[FileReference, ...], bytes]:
+    """Write and verify a Library view's tree in a fresh folder of `parent` whose name begins
+    `.native-content-<claim>-`: each of `entries` (a validated path and the hash of its blob)
+    copied out of the blob store, then the manifest, one flush, and every file read back
+    against its hash. `blobs` is the store, or its root in a bookkeeping worker process
+    (offload), which keeps no cache. Returns the folder, the files' references and the
+    manifest's bytes; one file is held in memory at a time.
+
+    A module-level function of plain values, so that such a process can run it: in TaskHub's
+    own thread the few system calls a file are made under the interpreter lock that its other
+    threads use. A call made again after its process died writes another
+    folder; the caller removes every folder of its claim that it does not install."""
+    store = BlobStore(Path(blobs)) if isinstance(blobs, str) else blobs
+    temporary = _plain(Path(parent) / f".native-content-{claim}-{uuid4().hex[:12]}")
+    os.mkdir(_normal_path(temporary))  # Exclusive: nothing else is in a folder of this name.
+    refs = []
+    total = 0
+    with FreshTree(temporary) as tree:
+        tree.directory("files")  # An empty tree still has it.
+        for name, sha in entries:
+            body = store.read(sha)  # Verified against its hash, and not kept in the store's cache.
+            total += len(body)
+            if total > _MAX_BYTES:
+                raise ContentError("Native content tree exceeds the supported byte limit")
+            tree.write("files/" + name, body)
+            refs.append(FileReference(name, sha, len(body), commit))
+        manifest = {"schema_version": 1, **metadata, "files": [item.as_dict() for item in refs]}
+        manifest_body = canonical(manifest).encode("utf-8")
+        tree.write("manifest.json", manifest_body)
+        _flush(tree.written)
+        tree.verify([FileReference("files/" + item.path, item.sha256, item.size) for item in refs])
+    return str(temporary), tuple(refs), manifest_body
+
+
 class NativeContentStore:
     def __init__(self, state_dir: Path):
         self.state_dir = _plain(state_dir)
@@ -606,6 +644,9 @@ class NativeContentStore:
         self._task_cache: dict[tuple[str, int, str], tuple[list[Path], tuple, dict[str, Any]]] = {}
         # A view's last entry is its watched paths and identity as watch_marks packs them.
         self._views: dict[str, tuple[list[Path], tuple, PinnedPublicView, tuple[bytes, bytes] | None]] = {}
+        # Per view, the identity last found unchanged and when the walk that found it began
+        # (monotonic): callers that asked before then need no walk of their own (_view_reusable).
+        self._view_checked: dict[str, tuple[tuple, int]] = {}
 
     @contextmanager
     def _locked(self) -> Iterator[None]:
@@ -656,6 +697,53 @@ class NativeContentStore:
             self._discard_temporary(temporary)
             raise
         return _StagedTree(directory, refs, manifest_body, temporary)
+
+    def _stage_view(self, directory: Path, entries: Sequence[tuple[str, str]],
+                    metadata: Mapping[str, Any], commit: str, blobs: BlobStore) -> _StagedTree:
+        """A Library view's tree for `directory`, as `_stage_tree` gives one, without its
+        files' bytes passing through this process when TaskHub has bookkeeping worker
+        processes (stage_view_files). A view already in place is described by its own
+        manifest, which must be the one these entries make: no blob is read for it."""
+        directory = _plain(directory)
+        if _normal_path(directory).exists():
+            differs = ContentConflict("An immutable native content manifest already differs")
+            body = _read(directory / "manifest.json")
+            try:
+                refs = tuple(FileReference.from_dict(item) for item in json.loads(body)["files"])
+            except (ValueError, KeyError, TypeError) as error:
+                raise differs from error
+            if [(item.path, item.sha256, item.commit) for item in refs] != [(name, sha, commit) for name, sha in entries]:
+                raise differs
+            manifest = {"schema_version": 1, **metadata, "files": [item.as_dict() for item in refs]}
+            if canonical(manifest).encode("utf-8") != body:
+                raise differs
+            # Its sizes are the manifest's own; the files are read against them and their hashes
+            # when the tree is installed (_install_tree).
+            return _StagedTree(directory, refs, body, None)
+        from .. import offload  # offload imports storage, which this module imports.
+
+        parent = _directory(directory.parent)
+        claim = uuid4().hex
+        prefix = f".native-content-{claim}-"
+        staged = None
+        try:
+            written, refs, manifest_body = offload.run(
+                stage_view_files, str(parent), claim, str(blobs.root) if offload.configured() else blobs,
+                tuple(entries), dict(metadata), commit)
+            temporary = _plain(Path(written))
+            if temporary.parent != parent or not temporary.name.startswith(prefix):
+                raise ContentError("A staged Library view is not in the folder it was asked for")
+            staged = _StagedTree(directory, tuple(refs), manifest_body, temporary)
+            return staged
+        finally:
+            # A call that failed, or was made again after its worker process died, leaves folders.
+            kept = staged.temporary.name if staged is not None and staged.temporary is not None else None
+            for name in os.listdir(_normal_path(parent)):
+                if name.startswith(prefix) and name != kept:
+                    try:
+                        self._discard_temporary(parent / name)
+                    except (OSError, ValueError) as error:
+                        logger.warning("An unfinished Library view folder was not removed: %s: %s", parent / name, error)
 
     def _install_tree(self, staged: _StagedTree) -> NativeFileView:
         """Rename a staged tree into place, or verify the identical one already there (another
@@ -766,14 +854,24 @@ class NativeContentStore:
             identity = _file_identity(paths)
         return identity
 
-    def _remember_view(self, watched: list[Path], identity: tuple | None,
-                       view: PinnedPublicView) -> None:
+    def _remember_view(self, watched: list[Path], identity: tuple | None, view: PinnedPublicView,
+                       begun: int | None = None) -> tuple[bytes, bytes] | None:
+        """Keep a verified view with the identity its files had; `begun` is when the walk that
+        took that identity began, if callers that asked before then may be given the view
+        without a walk of their own. Returns the identity as watch_marks packs it."""
         if identity is None:
-            return
+            return None
+        marks = watch_marks(watched, identity)
         with self._mutex:
             if len(self._views) >= 64:
                 self._views.clear()
-            self._views[view.commit] = (watched, identity, view, watch_marks(watched, identity))
+                self._view_checked.clear()
+            self._views[view.commit] = (watched, identity, view, marks)
+            if begun is None:
+                self._view_checked.pop(view.commit, None)
+            else:
+                self._view_checked[view.commit] = (identity, begun)
+        return marks
 
     @staticmethod
     def _view_unchanged(cached: tuple[list[Path], tuple, PinnedPublicView, tuple[bytes, bytes] | None]) -> bool:
@@ -789,25 +887,53 @@ class NativeContentStore:
 
         return bool(offload.run(watch_unchanged, *marks))
 
-    def public_view(self, repository: RepositoryStore, blobs: BlobStore, commit: str
-                    ) -> PinnedPublicView:
+    def _view_reusable(self, commit: str,
+                       cached: tuple[list[Path], tuple, PinnedPublicView, tuple[bytes, bytes] | None],
+                       asked: int | None) -> bool:
+        """Whether a verified view can be given out: its files and folders keep their identity
+        (_view_unchanged), by a walk that began since the caller asked at `asked` (monotonic
+        nanoseconds) if there was one, and otherwise by a walk made now. Such a walk is as new
+        as that caller needs, so sessions that waited together for a new view share one walk."""
+        if asked is not None:
+            with self._mutex:
+                checked = self._view_checked.get(commit)
+            if checked is not None and checked[0] is cached[1] and checked[1] >= asked:
+                return True
+        begun = time.monotonic_ns()
+        unchanged = self._view_unchanged(cached)
+        with self._mutex:
+            checked = self._view_checked.get(commit)
+            if not unchanged:
+                if checked is not None and checked[0] is cached[1]:
+                    del self._view_checked[commit]
+            elif checked is None or checked[0] is not cached[1] or checked[1] < begun:
+                self._view_checked[commit] = (cached[1], begun)
+        return unchanged
+
+    def public_view(self, repository: RepositoryStore, blobs: BlobStore, commit: str,
+                    asked: int | None = None) -> PinnedPublicView:
         """Materialize a caller-authorized accepted commit without moving Lean modules.
 
-        A view is immutable. Once verified, it is reused while every file and folder in it keeps its
-        size, modification time and ID: no blob or view file is read again and no lock is taken. Any
-        change sends the read through full materialization again. A new view is written and flushed
-        outside the content lock, which it takes only to rename the tree into place. A view that is
-        already in place is verified without the lock. Its identity is remembered once its files'
-        metadata has settled, so the pointer move that follows reads nothing again.
+        A view is immutable. Once verified, it is reused while every file and folder in it
+        keeps its size, modification time and ID: no blob or view file is read again and
+        no lock is taken. Any change sends the read through full materialization again.
+        A new view is written and flushed outside the content lock, which it takes only to
+        rename the tree into place. A view that
+        is already in place is verified without the lock. Its identity is remembered once its
+        files' metadata has settled, so the pointer move that follows reads nothing again.
+        A new view's files are copied out of the blob store, flushed and read back in a
+        bookkeeping worker process when TaskHub has them (_stage_view), and a view found in
+        place is described by its own manifest. `asked` is when the caller began to wait for
+        this call (time.monotonic_ns): a walk of the view begun since then answers it too.
         """
         if not isinstance(commit, str) or not _COMMIT.fullmatch(commit):
             raise ContentError("An exact public Git commit is required")
         cached = self._views.get(commit)
-        if cached is not None and self._view_unchanged(cached):
+        if cached is not None and self._view_reusable(commit, cached, asked):
             return cached[2]
         with self._view_lock:
             cached = self._views.get(commit)  # Written meanwhile by the reader this one waited for.
-            if cached is not None and self._view_unchanged(cached):
+            if cached is not None and self._view_reusable(commit, cached, asked):
                 return cached[2]
             snapshot = repository.snapshot(commit, blobs)
             entries = blobs.get_json(snapshot)["files"]
@@ -817,24 +943,29 @@ class NativeContentStore:
             if any(is_graph_path(name) for name in names):
                 raise ContentError("Shared graphs cannot enter a published Library view")
             hashes = {item["path"]: _hash(item["sha256"]) for item in entries}
-            files = {name: blobs.get(hashes[name]) for name in names}
-            staged = self._stage_tree(_path(self.project_root, f"library/{commit}"), files,
-                                      {"kind": "public", "commit": commit, "snapshot": snapshot},
-                                      commit=commit, bulk=True)
+            staged = self._stage_view(_path(self.project_root, f"library/{commit}"),
+                                      [(name, hashes[name]) for name in names],
+                                      {"kind": "public", "commit": commit, "snapshot": snapshot}, commit, blobs)
             if staged.temporary is None:
                 # Already in place: an immutable view is read without the lock. The view at
                 # the repository head is the newest one, which pruning never removes.
                 pending = NativeFileView(staged.directory / "files", staged.refs, _sha(staged.manifest_body))
                 watched = self._view_watch(pending)
+                begun = time.monotonic_ns()
                 identity = _file_identity(watched)  # Taken first: a later change cannot be missed.
                 view = self._install_tree(staged)
             else:
-                with self._locked():
-                    view = self._install_tree(staged)
+                try:
+                    with self._locked():
+                        view = self._install_tree(staged)
+                finally:  # The content lock was not had in time: the staged tree is not left behind.
+                    if _normal_path(staged.temporary).exists():
+                        self._discard_temporary(staged.temporary)
                 watched = self._view_watch(view)
+                begun = time.monotonic_ns()
                 identity = self._settled_identity(watched, len(view.files))
             result = PinnedPublicView(view.root, view.files, view.manifest_sha256, commit, snapshot)
-            self._remember_view(watched, identity, result)
+            self._remember_view(watched, identity, result, begun)
             return result
 
     def prune_public_views(self, *, now: float | None = None) -> list[str]:
@@ -862,6 +993,7 @@ class NativeContentStore:
                     continue
                 os.replace(view, _normal_path(temporary))
                 self._views.pop(view.name, None)
+                self._view_checked.pop(view.name, None)
             self._discard_temporary(temporary)
             removed.append(view.name)
         return removed
@@ -871,9 +1003,10 @@ class NativeContentStore:
         """Update navigation only after accepted publication; this never updates Git.
 
         The view's files are read before the content lock is taken, and not at all when
-        `public_view` verified it and every file keeps its identity; under the lock only that
-        identity is checked. Pointer moves run one at a time, and a caller that waited for another
-        one moving the pointer to the same view returns without reading.
+        `public_view` verified it and every file keeps its identity; under the lock only
+        that identity is checked, for a large view by a walk in a bookkeeping worker process
+        (_view_unchanged). Pointer moves run one at a time, and a caller that waited
+        for another one moving the pointer to the same view returns without reading.
         """
         if expected_commit is not None and (
                 not isinstance(expected_commit, str) or not _COMMIT.fullmatch(expected_commit)):
@@ -887,9 +1020,9 @@ class NativeContentStore:
         with self._pointer_lock:
             if self._names_view(target, body):
                 return target
-            watched, identity = self._verified_view(view)
+            watched, identity, marks = self._verified_view(view)
             with self._locked():
-                if identity is None or _file_identity(watched) != identity:
+                if identity is None or not self._view_unchanged((watched, identity, view, marks)):
                     self._verify_view(view)  # Changed or unsettled since it was read: read it again.
                 return self._move_pointer(target, body, expected_commit)
 
@@ -901,22 +1034,20 @@ class NativeContentStore:
         except (OSError, ContentError):
             return False  # The locked move below reads it again and reports a fault.
 
-    def _verified_view(self, view: PinnedPublicView) -> tuple[list[Path], tuple | None]:
-        """The paths and identity of a view whose files are known to match it, reading them
-        unless `public_view` verified it and none changed since."""
+    def _verified_view(self, view: PinnedPublicView
+                       ) -> tuple[list[Path], tuple | None, tuple[bytes, bytes] | None]:
+        """The paths and identity (also as watch_marks packs it) of a view whose files are known
+        to match it, reading them unless `public_view` verified it and none changed since."""
         cached = self._views.get(view.commit)
-        if cached is not None and (cached[2] is view or cached[2] == view):
-            identity = _file_identity(cached[0])
-            if identity is not None and identity == cached[1]:
-                return cached[0], identity
+        if cached is not None and (cached[2] is view or cached[2] == view) and self._view_unchanged(cached):
+            return cached[0], cached[1], cached[3]
         watched = self._view_watch(view)
         # Taken before the read: a change after it cannot be missed.
         identity = self._settled_identity(watched, len(view.files))
         if identity is None:
-            return watched, None  # Just written and small: read once, under the lock.
+            return watched, None, None  # Just written and small: read once, under the lock.
         self._verify_view(view)
-        self._remember_view(watched, identity, view)
-        return watched, identity
+        return watched, identity, self._remember_view(watched, identity, view)
 
     def _move_pointer(self, target: Path, body: bytes, expected_commit: str | None) -> Path:
         """Replace the Library pointer under the content lock."""

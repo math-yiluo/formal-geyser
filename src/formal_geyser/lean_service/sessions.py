@@ -27,7 +27,7 @@ from uuid import uuid4
 
 from .. import offload
 from ..coordination.runtime.process import OwnedProcessHost, ProcessHostError
-from ..coordination.storage import digest
+from ..coordination.storage import collected_thread_call, digest
 from ..lake_build import _synchronize, environment_key, private_compilation
 from ..mathematical_artifacts import module_imports
 from ..paths import module_name, module_path
@@ -333,7 +333,7 @@ class SessionPool:
         executable = await asyncio.to_thread(tooling.executable)
         lake = await asyncio.to_thread(tooling.lake_executable)
         libraries = await tooling.library_paths()
-        tooling.check_module_paths(list(sources), libraries)
+        await collected_thread_call(tooling.check_module_paths, list(sources), libraries)
         key = environment_key(tooling, lake)
         try:
             session = await self._session(tooling, owner, self.directory_of(request), key, executable, lake,
@@ -626,13 +626,27 @@ class SessionPool:
             logger.exception("Closing a Lean session failed")
         await asyncio.to_thread(shutil.rmtree, discarded, True)
 
-    async def evict(self, *, idle_seconds: float | None = None, one: bool = False) -> int:
+    @property
+    def closing(self) -> bool:
+        """Whether a session is still being closed in the background: its memory is not back yet."""
+        return bool(self._closing)
+
+    async def evict(self, *, idle_seconds: float | None = None, one: bool = False, largest: bool = False,
+                    keep=()) -> int:
         """Close sessions idle for longer than `idle_seconds` (the pool's own limit by default),
-        or, with `one`, the least recently used idle session. Their directories are kept for a
-        while (_close_later); those kept too long, or too many, are removed."""
-        idle = sorted((session for session in self.sessions.values() if not session.lock.locked()),
+        or, with `one`, the least recently used idle session, or with `largest` too the idle one
+        that holds the most memory: the fewest workers then lose a session for the memory it
+        gives back. None of the workers' files in `keep` (worker and directory). Their
+        directories are kept for a while (_close_later); those kept too long, or too many, are
+        removed."""
+        idle = sorted((session for session in self.sessions.values()
+                       if not session.lock.locked() and (session.owner, session.directory) not in keep),
                       key=lambda session: session.last_used)
-        if one:
+        if one and largest and idle:
+            held = await asyncio.to_thread(lambda: [session.group.usage().private_memory for session in idle])
+            idle = [session for _, session in sorted(zip(held, idle), key=lambda pair: -pair[0])
+                    if not session.lock.locked() and self.sessions.get(session.key) is session][:1]
+        elif one:
             idle = idle[:1]
         else:
             limit = self.idle_seconds if idle_seconds is None else idle_seconds
@@ -647,6 +661,9 @@ class SessionPool:
         """Wait for the sessions being closed, and the directories being removed, in the background."""
         while self._closing or self._removals:
             await asyncio.gather(*self._closing.values(), *self._removals, return_exceptions=True)
+            # On Python 3.13 gather can finish inline when every task is already done.
+            # Let their scheduled callbacks remove the entries before checking again.
+            await asyncio.sleep(0)
 
     async def close(self) -> None:
         for session in list(self.sessions.values()):

@@ -51,11 +51,11 @@ def test_general_domain_retains_inherited_home_default(tmp_path):
     assert harness.process_environment() is None
 
 
-def test_profiles_differ_by_home_and_version_but_not_by_frame_size():
+def test_profiles_differ_by_home_but_not_by_frame_size_or_codex_version():
     current = CodexConfig().model_dump(mode="json")
     assert codex_profiles_equal({**current, "max_frame_bytes": 8388608}, current)
     assert not codex_profiles_equal(current, {**current, "home": "/new-profile"})
-    assert not codex_profiles_equal({**current, "version": "different"}, current)
+    assert codex_profiles_equal({**current, "version": "different", "executable": "/other/codex"}, current)
     assert not codex_profiles_equal(None, current)
 
 
@@ -82,7 +82,7 @@ for line in sys.stdin:
     message=json.loads(line)
     method=message.get('method')
     if method=='initialize':
-        value={'userAgent':'Codex Desktop/0.167.2'}
+        value={'userAgent':'Codex Desktop/0.177.3'}
     elif method in ('thread/start','thread/resume'):
         home=Path(os.environ['CODEX_HOME'])
         with log.open('a',encoding='utf-8') as output:
@@ -111,7 +111,7 @@ async def test_real_child_uses_same_home_for_start_resume_and_all_workspaces(tmp
     log = tmp_path / "seen.jsonl"
     for index, thread in enumerate((None, "native-thread", None)):
         workspace = tmp_path / f"worker-{index}"
-        config = CodexConfig(home=str(home), version="0.167.2")
+        config = CodexConfig(home=str(home), version="0.177.3")
         harness = CodexHarness(config, command=[sys.executable, "-u", str(script), str(log)])
         try:
             await harness.open(workspace=workspace, thread_id=thread, tools=[], instructions="Runtime rules.")

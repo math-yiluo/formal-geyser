@@ -1,9 +1,11 @@
 """Resident incremental sessions for development checks, with a stand-in Lean server."""
 from __future__ import annotations
 
+import asyncio
 import json
 import sys
 from pathlib import Path
+from types import SimpleNamespace
 
 from formal_geyser.coordination.models import LeanServiceConfig
 from formal_geyser.lean_service import client, executor
@@ -11,6 +13,7 @@ from formal_geyser.lean_service.executor import stopped_at
 from formal_geyser.lean_service.osjobs import JobGroup
 from formal_geyser.lean_service.scheduler import GIB
 from formal_geyser.lean_service.service import JobRunner, LeanService
+from formal_geyser.lean_service.sessions import SessionPool
 from tests.conftest import FakeRunner
 from tests.lean_service_helpers import LocalClient
 from tests.test_lean_service import spec, workspace
@@ -94,8 +97,10 @@ async def test_checks_no_server_answers_build_in_the_workers_own_directory(proof
         # Its own directory, not a build slot, with the module and what it imports and nothing else.
         root = Path(compilation["workspace"])
         assert root.parent == sessions and sources_of(compilation) == ["Other.lean", "Probe.lean"]
-        assert {"synchronize", "outputs", "build", "unchanged", "release_check"} <= compilation["timings"].keys()
+        assert {"synchronize", "outputs", "build", "setup_files", "unchanged",
+                "release_check"} <= compilation["timings"].keys()
         assert "slot" not in compilation["timings"] and "recover" not in compilation["timings"]
+        assert list(root.rglob("*.olean")) and not list(root.rglob("*.setup.json"))
         build, inspect = [(argv, kwargs) for argv, kwargs in service.process_runner.calls
                           if "build" in argv or "--output" in argv]
         assert build[1]["cwd"] == root and inspect[1]["cwd"] == root / ".lake/build/lib/lean"
@@ -280,6 +285,24 @@ async def test_kept_directories_are_bounded_by_number_and_time(proof_case, tmp_p
         await service.close()
 
 
+async def test_settled_yields_to_an_already_finished_sessions_cleanup(monkeypatch):
+    pool = SessionPool(sandbox=None)
+    done = asyncio.get_running_loop().create_future()
+    pool._closing["finished"] = done
+    done.set_result(None)
+    done.add_done_callback(lambda _: pool._closing.pop("finished"))
+    gather, calls = asyncio.gather, []
+
+    def bounded_gather(*tasks, **options):
+        calls.append(True)
+        assert len(calls) <= 2, "settled is spinning before the done callback can run"
+        return gather(*tasks, **options)
+
+    monkeypatch.setattr(asyncio, "gather", bounded_gather)
+    await pool.settled()
+    assert not pool.closing
+
+
 async def test_what_an_earlier_service_left_is_removed_when_the_first_session_starts(proof_case, tmp_path):
     hub, _, _ = proof_case
     sessions = Path(hub.blobs.root).parent / "lake" / "sessions"
@@ -317,6 +340,31 @@ async def test_a_new_session_closes_one_nobody_waits_for_and_the_longest_idle_fi
         await check(service, hub, work, owner="w4")
         assert names["w1"] not in pool.sessions and {names["w2"], names["w3"]} <= set(pool.sessions)
         assert pool.warm("w2", str(work)) and not pool.warm("w1", str(work)) and not pool.warm("w2", "elsewhere")
+    finally:
+        await service.close()
+
+
+async def test_the_idle_session_that_holds_the_most_is_closed_for_memory_and_none_that_is_kept(proof_case, tmp_path):
+    hub, _, _ = proof_case
+    work = workspace(tmp_path, files={"Probe.lean": "def probe : Nat := 1\n"})
+    service = await started(hub, tmp_path / "server.jsonl", sessions=3)
+    pool = service.sessions
+    try:
+        names = {owner: Path((await check(service, hub, work, owner=owner))["compilation"]["workspace"]).name
+                 for owner in ("w1", "w2", "w3")}
+        for owner, held in (("w1", 2), ("w2", 9), ("w3", 5)):
+            usage = SimpleNamespace(private_memory=held * GIB)
+            pool.sessions[names[owner]].group.usage = lambda usage=usage: usage
+        assert not pool.closing
+        # Not the least recently used (w1) but the one that holds the most, of those not kept.
+        assert await pool.evict(one=True, largest=True, keep={("w2", str(work))}) == 1
+        assert sorted(pool.sessions) == sorted([names["w1"], names["w2"]])
+        await pool.settled()
+        assert not pool.closing
+        assert await pool.evict(one=True, largest=True) == 1 and list(pool.sessions) == [names["w1"]]
+        # One that serves a check is not idle.
+        async with pool.sessions[names["w1"]].lock:
+            assert await pool.evict(one=True, largest=True) == 0
     finally:
         await service.close()
 
@@ -367,12 +415,19 @@ async def test_a_waiting_check_is_marked_warm_and_its_session_expected(proof_cas
         assert service._session_places() == (1, 1)  # The live session is kept for its worker's check.
         assert service.jobs[warm["id"]].sched.warm and not service.jobs[cold["id"]].sched.warm
         assert service.sessions.expected == {("w1", str(work))}
+        [session] = service.sessions.sessions.values()
+        session.last_used -= service.sessions.idle_seconds + 1
+        await service._evict_idle_sessions()
+        assert service.sessions.warm("w1", str(work))
         # A check that started and has not reached its session takes a place until it does.
         starting = service.jobs[cold["id"]]
         starting.sched.state, starting.session_claim = "running", True
         assert service._session_places() == (0, 1)
         starting.session_claim = False
         assert service._session_places() == (1, 1)
+        service._last["memory_available"] = 0
+        await service._evict_idle_sessions()
+        assert not service.sessions.warm("w1", str(work))  # Pressure takes precedence.
         starting.sched.state = "queued"
         service._closing = False
         for job in (warm, cold):

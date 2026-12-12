@@ -225,6 +225,14 @@ async def test_the_operator_selects_profiles_and_takes_them_out_of_the_rotation(
         await command(hub, "runtime.select_codex_profile", {"profile": "second"}, role=Role.RUNNER)
 
 
+async def test_the_models_codex_offers_are_read_from_the_selected_profile(hub):
+    config = hub.config.codex
+    assert await hub.codex_selected_account() == {"name": "main", "home": str(profile_home(config, "main"))}
+    await command(hub, "runtime.select_codex_profile", {"profile": "third"})
+    assert await hub.codex_selected_account() == {"name": "third", "home": str(profile_home(config, "third"))}
+    assert (await hub.codex_profiles())["selected"] == "third"
+
+
 async def test_the_operators_priority_decides_the_first_profile_and_each_switch(hub):
     async def chosen():
         return (await hub.codex_session_profile())["name"]
@@ -264,6 +272,7 @@ async def test_without_codex_profiles_a_usage_limit_holds_codex_until_resume(tmp
     hub = Hub(tmp_path / "project")
     try:
         assert await hub.codex_session_profile() is None and await hub.codex_profiles() is None
+        assert await hub.codex_selected_account() is None
         assert (await hub.backend_status())["codex_profiles"] is None
     finally:
         await hub.close()
@@ -376,7 +385,7 @@ for line in sys.stdin:
     message = json.loads(line)
     if message.get("method") == "initialize":
         print(json.dumps({{"method": "remoteControl/status/changed", "params": {{}}}}), flush=True)
-        print(json.dumps({{"id": message["id"], "result": {{"userAgent": "fake/0.167.2"}}}}), flush=True)
+        print(json.dumps({{"id": message["id"], "result": {{"userAgent": "fake/0.177.3"}}}}), flush=True)
     elif message.get("method") == "account/rateLimits/read":
         if os.environ["CODEX_HOME"].endswith("silent"):
             time.sleep(60)

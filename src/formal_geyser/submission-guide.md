@@ -58,6 +58,10 @@ the required pair is `Project/Definitions.lean` and `Project/Definitions.md`.
 contributed, whether or not they belong to this task. Attribution grants no task
 membership or permissions. A reused draft whose author has no identity here (for
 example from a previous instance) needs no coauthor entry and no other attribution step.
+Authorship stays in this record: the Lean file and its Markdown carry no author
+line and no credit to a worker. The introduction is for the reviewer: say there
+what concerns this instance (a clause you arranged, a draft you reused); the files
+say only what holds without it (`.private/instructions/library-files.md`).
 
 Optional `data.qualifications` holds author scope notes for the reviewer to assess
 against the task. It does not automatically block machine validation. Explain
@@ -165,16 +169,19 @@ Every new note has an ordinary source file. Private exploration notes stay in
 `.private/notes` without registration. Public notes and wiki share `wiki/README.md`.
 Write public Markdown under `notes/` or `wiki/`; add or update its title, relative
 link and one-sentence purpose in the README. Keep the Essential section short;
-long literature audits and theory surveys belong in Reference notes.
+long literature audits and theory surveys belong in Reference notes. A public note
+and its README entry are Library files: they describe the mathematics, its sources
+and the Library, and name no worker, task or request; a task's progress, owners
+and evidence stay in its handoff, draft, contract and the planning DAGs.
 
-Use `wiki_submit` with the edited Markdown `paths`, a short `summary`, and all
-actual contributing `coauthors`. Include `wiki/README.md` when updating entries;
+Use `wiki_submit` with the edited Markdown `paths`, a short `summary`, and optional
+`coauthors` (existing workers of this instance who contributed). Include `wiki/README.md` when updating entries;
 supply `replaces` when correcting a rejected candidate. If the Library has no
 README yet, copy the starter at `paths.knowledge_readme` and its linked starter
 guides into your workspace and include them in the first submission. Preserve
 existing entries when updating the README. Literature follows its linked guide.
 
-Independent review is required. The existing Integrator merges public notes in a
+Independent review is required unless the project waives it. The existing Integrator merges public notes in a
 separate batch and maintains links. A public Markdown-only diff skips Lean;
 notes cannot publish Lean or its paired Markdown. File edits alone do not publish.
 No inline note bodies, extra knowledge schema or reading acknowledgments are needed.
@@ -196,7 +203,13 @@ Reviewers use `paths.semantic_review_guide`,
 format. Exact paired paths and line ranges and all cited-source tuples are
 mandatory for mathematical acceptance.
 
-Only successful review and integration publish to the current Library and retain
+The project may give some candidates no reviewer (its review scope: every
+candidate reviewed, only one that adds, changes or removes a definition or a
+statement, or none). Such a candidate goes to the Integrator once machine
+validation accepts it. Its Lean, its Markdown and their agreement with the
+literature are then checked by nobody but you.
+
+Only successful review, or its waiver, and integration publish to the current Library and retain
 the accepted artifact archive. Required unresolved submissions block completion.
 Correct a rejected candidate in your files and submit a new manifest with
 `replaces`; frozen prior submissions and their recorded findings remain intact.

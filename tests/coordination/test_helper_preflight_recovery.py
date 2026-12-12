@@ -3,11 +3,13 @@ import pytest
 
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.maintenance import require_quiet_project
+from tests.coordination.lifecycle_helpers import two_workers
 from tests.coordination.publication_helpers import new_hub
 from tests.coordination.test_collaborative_core import claim, command, publish, start
 
 
 async def prepared(hub):
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     run = await start(hub)
     task = await publish(hub)
     attempt = await claim(hub, task, run)

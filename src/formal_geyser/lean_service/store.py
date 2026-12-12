@@ -56,6 +56,13 @@ CREATE TABLE IF NOT EXISTS jobs(
 CREATE INDEX IF NOT EXISTS jobs_live ON jobs(state);
 CREATE INDEX IF NOT EXISTS jobs_content ON jobs(content_key, finished_at);
 CREATE INDEX IF NOT EXISTS jobs_finished ON jobs(finished_at);
+CREATE TABLE IF NOT EXISTS validation_attempts(
+  attempt TEXT PRIMARY KEY,
+  inputs TEXT NOT NULL,
+  kernel_replay INTEGER NOT NULL,
+  job_id TEXT NOT NULL
+);
+CREATE INDEX IF NOT EXISTS validation_attempts_job ON validation_attempts(job_id);
 CREATE TABLE IF NOT EXISTS estimates(
   key TEXT PRIMARY KEY,
   memory INTEGER NOT NULL,
@@ -97,10 +104,15 @@ CREATE TABLE IF NOT EXISTS settings(
 """
 # Columns of `jobs` that a database without them takes when it is opened. A job queued again keeps
 # there what each of its processes held, how many processes that run could have, and the threads it
-# may start with; and the operator's controls of one job: when it was pinned, whether it is paused,
-# and the most threads it may hold.
+# may start with; the operator's controls of one job: when it was pinned, whether it is paused,
+# and the most threads it may hold; whether the rule that pins a development check after a long
+# wait leaves it alone: it pinned it once, or the operator took a pin away from it; and the replay
+# setting its submission named (`replay_proofs`, say): while the job waits, its replay choice is
+# that setting's (LeanService._follow). It is a column, not a field of the specification, so that
+# a service whose code does not know the column reads the jobs of this one.
 ADDED_COLUMNS = {"held_each": "INTEGER", "thread_limit": "INTEGER", "held_processes": "INTEGER",
-                 "pinned_at": "REAL", "paused": "INTEGER", "thread_cap": "INTEGER"}
+                 "pinned_at": "REAL", "paused": "INTEGER", "thread_cap": "INTEGER", "pin_rule_done": "INTEGER",
+                 "replay_setting": "TEXT"}
 RESULT_DAYS = 2.0  # The default of [lean_service] result_days.
 TELEMETRY_DAYS = 90
 PRUNE_ROWS = 500  # Jobs the expiry finds in one hold of the lock: it is let go between them.
@@ -112,6 +124,12 @@ PACKED = b"z1"
 
 def pack(text: str) -> bytes:
     return PACKED + zlib.compress(text.encode("utf-8"), 6)
+
+
+def prepare_result(result: dict) -> tuple[dict, bytes]:
+    """One serialization for the waiting clients' JSON view and the database's compressed record."""
+    text = json.dumps(result)
+    return json.loads(text), pack(text)
 
 
 def unpack(value: Any) -> str | None:
@@ -126,6 +144,20 @@ def _decoded(row: dict[str, Any]) -> dict[str, Any]:
         if name in row:
             row[name] = unpack(row[name])
     return row
+
+
+def _result_for_waiter(row: dict, kernel_replay: bool | None = None) -> dict:
+    from .executor import check_replay_evidence
+
+    result = json.loads(row["result_json"])
+    compilation = result.get("compilation")
+    if isinstance(compilation, dict):
+        if kernel_replay is None:
+            spec = json.loads(row["spec_json"]) if row.get("spec_json") else {}
+            kernel_replay = spec.get("request", {}).get("kernel_replay", True) is not False
+        if not check_replay_evidence(compilation, kernel_replay):
+            result["definitive"] = False
+    return result
 
 
 def _expire(db: sqlite3.Connection, since: float, before: float, hold: threading.Lock) -> int:
@@ -165,6 +197,10 @@ def _prune(db: sqlite3.Connection, now: float, result_days: float, lock: threadi
     hold = lock or threading.Lock()
     expired = _expire(db, since, now - result_days * 86400, hold)
     with hold:
+        # A validation attempt is bound to its job: the binding goes with the job's row. Nothing
+        # else removes them, one row for every validation there ever was.
+        db.execute("DELETE FROM validation_attempts WHERE job_id IN (SELECT id FROM jobs WHERE finished_at<?)",
+                   (now - TELEMETRY_DAYS * 86400,))
         deleted = db.execute("DELETE FROM jobs WHERE finished_at<?", (now - TELEMETRY_DAYS * 86400,)).rowcount
         db.execute("DELETE FROM machine_samples WHERE at<?", (now - TELEMETRY_DAYS * 86400,))
         db.execute("DELETE FROM reuses WHERE at<?", (now - TELEMETRY_DAYS * 86400,))
@@ -248,14 +284,51 @@ class Store:
         assignments = ",".join(f"{name}=?" for name in fields)
         self._db.execute(f"UPDATE jobs SET {assignments} WHERE id=?", (*fields.values(), job_id))
 
-    def get(self, job_id: str) -> dict[str, Any] | None:
+    def get(self, job_id: str, *, for_waiter: bool = False) -> dict[str, Any] | None:
         rows = self._rows("SELECT * FROM jobs WHERE id=?", (job_id,))
+        if rows and for_waiter and rows[0].get("result_json"):
+            rows[0]["result"] = _result_for_waiter(rows[0])
         return rows[0] if rows else None
 
     def live(self) -> list[dict[str, Any]]:
         return self._rows("SELECT * FROM jobs WHERE state IN ('queued','running','suspended') ORDER BY submitted_at,id")
 
-    def reusable(self, content_key: str, since: float | None = None) -> dict[str, Any] | None:
+    def validation_attempt(self, attempt: str) -> dict[str, Any] | None:
+        rows = self._rows("SELECT * FROM validation_attempts WHERE attempt=?", (attempt,))
+        return rows[0] if rows else None
+
+    def reserve_validation(self, attempt: str, inputs: str, replay: bool, job_id: str) -> None:
+        with self._lock:
+            self._db.execute("INSERT INTO validation_attempts VALUES(?,?,?,?)", (attempt, inputs, replay, job_id))
+
+    def bind_validation_job(self, attempt: str, job_id: str, replay: bool | None = None) -> None:
+        """The attempt's job from now on, and that job's replay choice when it is another."""
+        with self._lock:
+            if replay is None:
+                self._db.execute("UPDATE validation_attempts SET job_id=? WHERE attempt=?", (job_id, attempt))
+            else:
+                self._db.execute("UPDATE validation_attempts SET job_id=?,kernel_replay=? WHERE attempt=?",
+                                 (job_id, replay, attempt))
+
+    def follow_validations(self, job_id: str, replay: bool) -> None:
+        """The attempts bound to a job take its replay choice (LeanService._follow)."""
+        with self._lock:
+            self._db.execute("UPDATE validation_attempts SET kernel_replay=? WHERE job_id=? AND kernel_replay<>?",
+                             (replay, job_id, replay))
+
+    def job_identity(self, job_id: str) -> dict[str, Any] | None:
+        rows = self._rows("SELECT content_key,state,outcome,result_json IS NOT NULL AS has_result FROM jobs WHERE id=?",
+                          (job_id,))
+        return rows[0] if rows else None
+
+    def job_spec(self, job_id: str):
+        from .executor import JobSpec
+
+        rows = self._rows("SELECT spec_json FROM jobs WHERE id=?", (job_id,))
+        return JobSpec.model_validate_json(rows[0]["spec_json"]) if rows and rows[0]["spec_json"] else None
+
+    def reusable(self, content_key: str, since: float | None = None, *,
+                 kernel_replay: bool | None = None) -> dict[str, Any] | None:
         """The latest definitive completed result of this content still kept (finished since `since`,
         by default within result_days); each reuse is counted, with the result's age."""
         now = time.time()
@@ -265,6 +338,11 @@ class Store:
                           (content_key, now - self.result_days * 86400 if since is None else since))
         if not rows:
             return None
+        if kernel_replay is not None:
+            result = _result_for_waiter(rows[0], kernel_replay)
+            if result.get("definitive") is False:
+                return None
+            rows[0]["result"] = result
         try:
             with self._lock:
                 self._db.execute("INSERT INTO reuses(at,job_id,lane,age_seconds) VALUES(?,?,?,?)",
@@ -299,13 +377,24 @@ class Store:
 
     def set_setting(self, name: str, value: Any) -> None:
         """Keep the operator's value of a setting; None gives it back to project.toml."""
+        self.set_settings({name: value})
+
+    def set_settings(self, values: dict[str, Any]) -> None:
+        """Persist one application of the dashboard controls as a single transaction."""
         with self._lock:
-            if value is None:
-                self._db.execute("DELETE FROM settings WHERE name=?", (name,))
-            else:
-                self._db.execute("INSERT INTO settings(name,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(name) "
-                                 "DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
-                                 (name, json.dumps(value), time.time()))
+            self._db.execute("BEGIN")
+            try:
+                for name, value in values.items():
+                    if value is None:
+                        self._db.execute("DELETE FROM settings WHERE name=?", (name,))
+                    else:
+                        self._db.execute("INSERT INTO settings(name,value_json,updated_at) VALUES(?,?,?) ON CONFLICT(name) "
+                                         "DO UPDATE SET value_json=excluded.value_json,updated_at=excluded.updated_at",
+                                         (name, json.dumps(value), time.time()))
+                self._db.execute("COMMIT")
+            except BaseException:
+                self._db.execute("ROLLBACK")
+                raise
 
     def module_sizes(self) -> dict[str, tuple[int, float]]:
         """What each module's compile held at its peak, in bytes, and the seconds it ran, when it

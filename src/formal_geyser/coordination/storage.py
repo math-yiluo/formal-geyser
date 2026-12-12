@@ -13,12 +13,16 @@ import time
 from collections import OrderedDict, deque
 from collections.abc import Iterable, Iterator, Mapping
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
+from stat import S_ISREG
 from time import monotonic, thread_time
 from typing import Any, Callable, TypeVar
 
-from . import instruments
+import portalocker
+
+from . import instruments, tree_blobs
 from .draft_paths import is_draft_path, is_shared_draft_directory
 from .graph_paths import is_graph_path, is_shared_graph_directory
 from .instruments import CountingConnection
@@ -132,6 +136,44 @@ def atomic_write(path: Path, body: bytes, *, prefix: str = "tmp") -> None:
     finally:
         if os.path.exists(temporary):
             os.unlink(temporary)
+
+
+def exclusive_write(path: Path, body: bytes, *, prefix: str = "tmp") -> bool:
+    """Give `path` the content `body` in one step unless a file is there, which then stays as it
+    is. Returns whether this call's file is the one stored. The bytes are on disk before the name
+    points at them."""
+    descriptor, temporary = tempfile.mkstemp(dir=path.parent, prefix=prefix)
+    try:
+        with os.fdopen(descriptor, "wb") as stream:
+            stream.write(body)
+            stream.flush()
+            os.fsync(stream.fileno())
+        try:
+            os.link(temporary, path)
+        except FileExistsError:
+            return False
+        except OSError:  # A file system without links: the look and the step are then two.
+            if os.path.exists(path):
+                return False
+            os.replace(temporary, path)
+        return True
+    finally:
+        if os.path.exists(temporary):
+            os.unlink(temporary)
+
+
+def sync_directory(path: Path) -> None:
+    """Put a directory's entries on disk, where the system lets a directory be opened (not Windows)."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY)
+    except OSError:
+        return
+    try:
+        os.fsync(descriptor)
+    except OSError:
+        pass
+    finally:
+        os.close(descriptor)
 
 
 def atomic_json(path: Path, value: dict) -> None:
@@ -324,26 +366,176 @@ class BlobStore:
         target = self.root / sha[:2] / sha
         if not target.exists():
             target.parent.mkdir(parents=True, exist_ok=True)
+            # A large tree manifest is stored packed while the store's switch stands (tree_blobs).
+            if tree_blobs.packable(body):
+                if tree_blobs.packed_path(self.root, sha).exists():
+                    return sha
+                if tree_blobs.packing(self.root):
+                    self.pack(sha, body)
+                    return sha
             atomic_write(target, body)
         return sha
 
     def has(self, sha: str) -> bool:
         if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
             return False
-        return (self.root / sha[:2] / sha).is_file()
+        return (self.root / sha[:2] / sha).is_file() or tree_blobs.packed_path(self.root, sha).is_file()
+
+    def size(self, sha: str) -> int:
+        """The bytes of a stored blob, without reading them."""
+        try:
+            return os.stat(self.root / sha[:2] / sha).st_size
+        except FileNotFoundError:
+            try:
+                return tree_blobs.header(tree_blobs.packed_path(self.root, sha))["bytes"]
+            except FileNotFoundError:
+                return os.stat(self.root / sha[:2] / sha).st_size  # Unpacked meanwhile, or missing.
+
+    def pack(self, sha: str, body: bytes, recent: list[str] | None = None) -> str | None:
+        """Store the blob `body`, whose SHA-256 is `sha`, as a packed manifest, unless a packed file
+        of it is there: its difference from the recent base it is nearest to, if near enough, else
+        whole, and then, if it is a canonical manifest, it is the newest base. A difference is
+        written only on a manifest that is packed whole at that moment, and a packed file is never
+        replaced by another, so a base stays whole for as long as it is packed and no two
+        manifests come to rest on each other. The recent bases are the store's (`tree-bases`), or
+        the caller's list `recent`, which is then the one brought up to date. Returns the base the
+        stored manifest rests on."""
+        tree = tree_blobs.tree_of(body)
+        if tree is not None and not tree_blobs.exact(tree, body):
+            tree = None
+        packed = tree_blobs.packed_path(self.root, sha)
+        packed.parent.mkdir(parents=True, exist_ok=True)
+        names = tree_blobs.bases(self.root) if recent is None else list(recent)
+        if tree is not None:
+            best: tuple[str, list[str], list[int]] | None = None
+            limit = tree_blobs.DIFFERENCE_ENTRIES
+            for name in names:
+                if name == sha or not self._packed_whole(name):
+                    continue  # A listed name that was unpacked since, or stored another way.
+                try:
+                    base = self._base(name)
+                except (OSError, ValueError):
+                    continue  # A base that cannot be read serves no new manifest.
+                found = tree_blobs.difference(base, tree, limit)
+                if found is None:
+                    continue
+                removed, changed = found
+                digests = tree.digests
+                entries = [(tree.paths[index], digests[32 * index:32 * index + 32]) for index in changed]
+                if tree_blobs.apply(base, removed, entries) != tree:
+                    continue  # Never stored unless it gives the manifest back.
+                best = (name, removed, changed)
+                limit = len(removed) + len(changed) - 1  # Only a nearer base replaces this one.
+                if limit < tree_blobs.NEAR_ENTRIES:
+                    break
+            if best is not None:
+                name, removed, changed = best
+                if exclusive_write(packed, tree_blobs.pack_difference(len(body), name, tree, removed, changed)):
+                    return name
+                return self._rests_on(sha)
+        if not exclusive_write(packed, tree_blobs.pack_whole(body, -1 if tree is None else len(tree.paths))):
+            return self._rests_on(sha)  # Another writer stored it meanwhile, in its own way.
+        if tree is not None:
+            tree_blobs.TREES.keep(str(self.root), sha, tree_blobs.Tree(
+                tuple(sys.intern(path) for path in tree.paths), tree.digests))
+            names = [sha, *(name for name in names if name != sha)][:tree_blobs.BASES_KEPT]
+            if recent is None:
+                atomic_write(self.root / tree_blobs.BASES, "".join(name + "\n" for name in names).encode("ascii"),
+                             prefix=tree_blobs.BASES + ".")
+            else:
+                recent[:] = names
+        return None
+
+    def _packed_whole(self, sha: str) -> bool:
+        """Whether the manifest is packed whole now: what a new difference may rest on."""
+        try:
+            return tree_blobs.header(tree_blobs.packed_path(self.root, sha))["base"] is None
+        except (OSError, ValueError):
+            return False
+
+    def _rests_on(self, sha: str) -> str | None:
+        """The base of the manifest's packed file; None when it is whole or cannot be told."""
+        try:
+            return tree_blobs.header(tree_blobs.packed_path(self.root, sha))["base"]
+        except (OSError, ValueError):
+            return None
+
+    def _base(self, sha: str, depth: int = 0) -> tree_blobs.Tree:
+        """The entries of the manifest a difference rests on. It was packed whole when the
+        difference was written. A read takes it in the form it is stored in now: a plain file
+        after `unpack_stored`, and after a later `pack_stored` perhaps a difference itself, which
+        is followed tree_blobs.CHAIN deep at most."""
+        root = str(self.root)
+        tree = tree_blobs.TREES.get(root, sha)
+        if tree is None:
+            if depth >= tree_blobs.CHAIN:
+                raise tree_blobs.PackedError("Packed manifests rest on one another too deep")
+            body = b""
+            for second in (False, True):
+                try:
+                    body = (self.root / sha[:2] / sha).read_bytes()
+                    break
+                except FileNotFoundError:
+                    pass
+                try:
+                    body = self._packed_body(sha, depth + 1)
+                    break
+                except FileNotFoundError:
+                    if second:
+                        raise  # Else packed or unpacked between the two looks: look once more.
+            tree = tree_blobs.tree_of(body, intern=True)
+            if tree is None or hashlib.sha256(body).hexdigest() != sha:
+                raise tree_blobs.PackedError("A base of packed manifests is not the manifest it is named for")
+            tree_blobs.TREES.keep(root, sha, tree)
+        return tree
+
+    def _packed_body(self, sha: str, depth: int = 0) -> bytes:
+        """The bytes of a packed manifest, rebuilt from its packed file and checked against its
+        name. FileNotFoundError when no packed file is there."""
+        value, payload = tree_blobs.unpack(tree_blobs.packed_path(self.root, sha).read_bytes())
+        if value["base"] is None:
+            body = payload
+        else:
+            removed, entries = tree_blobs.difference_of(payload)
+            try:
+                base = self._base(value["base"], depth)
+            except OSError as error:
+                raise ValueError("Blob integrity failure: the base of a packed manifest is missing") from error
+            body = tree_blobs.encode(tree_blobs.apply(base, removed, entries))
+        if hashlib.sha256(body).hexdigest() != sha:
+            raise ValueError("Blob integrity failure")
+        return body
+
+    def _unpacked(self, sha: str) -> bytes:
+        """The bytes of a blob that has no plain file: a packed manifest's, or the plain file's
+        after all when the manifest was unpacked since the caller looked (unpack_stored).
+        FileNotFoundError, naming the plain file, when the blob is not stored."""
+        try:
+            return self._packed_body(sha)
+        except FileNotFoundError:
+            body = (self.root / sha[:2] / sha).read_bytes()
+        if hashlib.sha256(body).hexdigest() != sha:
+            raise ValueError("Blob integrity failure")
+        return body
 
     def get(self, sha: str) -> bytes:
         if len(sha) != 64 or any(c not in "0123456789abcdef" for c in sha):
             raise ValueError("Invalid content hash")
         path = self.root / sha[:2] / sha
-        info = os.stat(path)
+        try:
+            info = os.stat(path)
+        except FileNotFoundError:
+            return self._unpacked(sha)
         identity = (info.st_size, info.st_mtime_ns, info.st_ino)
         with self._lock:
             cached = self._cache.get(sha)
             if cached is not None and cached[0] == identity:
                 self._cache.move_to_end(sha)
                 return cached[1]
-        body = path.read_bytes()
+        try:
+            body = path.read_bytes()
+        except FileNotFoundError:  # Packed since the look above (tree_blobs.pack_stored).
+            return self._unpacked(sha)
         if hashlib.sha256(body).hexdigest() != sha:
             raise ValueError("Blob integrity failure")
         settled = time.time_ns() - info.st_mtime_ns >= 2_000_000_000
@@ -371,10 +563,216 @@ class BlobStore:
         (library_rest), which would otherwise evict the cache."""
         if not self.has(sha):
             raise ValueError("Missing or invalid content hash")
-        body = (self.root / sha[:2] / sha).read_bytes()
+        try:
+            body = (self.root / sha[:2] / sha).read_bytes()
+        except FileNotFoundError:
+            return self._unpacked(sha)
         if hashlib.sha256(body).hexdigest() != sha:
             raise ValueError("Blob integrity failure")
         return body
+
+    def manifest_files(self) -> Iterator[tuple[bool, int, int, str]]:
+        """(packed, modification time in ns, bytes of the file, name) of every packed manifest
+        and of every blob stored plain that `put` would pack. One pass over the store, which
+        stats every blob."""
+        prefix, suffix = tree_blobs.PREFIX, tree_blobs.SUFFIX
+        try:
+            folders = sorted(os.listdir(self.root))
+        except FileNotFoundError:
+            return
+        for folder in folders:
+            if len(folder) != 2:
+                continue
+            try:
+                entries = os.scandir(self.root / folder)
+            except (NotADirectoryError, FileNotFoundError):
+                continue
+            with entries:
+                for entry in entries:
+                    name = entry.name
+                    packed = len(name) == 64 + len(suffix) and name.endswith(suffix)
+                    if packed:
+                        name = name[:64]
+                    if len(name) != 64 or not name.startswith(folder) or any(c not in "0123456789abcdef" for c in name):
+                        continue
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                        if not S_ISREG(info.st_mode):
+                            continue
+                        if not packed:
+                            if info.st_size < tree_blobs.PACK_FROM_BYTES:
+                                continue
+                            with open(entry.path, "rb") as stream:
+                                if stream.read(len(prefix)) != prefix:
+                                    continue
+                    except FileNotFoundError:
+                        continue
+                    yield packed, info.st_mtime_ns, info.st_size, name
+
+    def pack_stored(self, *, limit: int | None = None, seconds: float | None = None,
+                    report: Callable[[dict[str, int]], None] | None = None) -> dict[str, int]:
+        """Pack the manifests stored plain, the oldest first, each as `put` does while the switch
+        stands, but against this conversion's own recent bases (kept in `tree-bases-stored` from
+        one run to the next), so that the manifests written meanwhile keep theirs. A plain file
+        goes only after its packed file, read back, gave the same bytes, and after the directory
+        is synced. Stops after `limit` manifests or `seconds`; the next run finds what is left.
+        It may run beside a service whose processes all read packed manifests. A process of
+        older code does not read them: see tree_blobs. One conversion runs at a time."""
+        with self._converting():
+            return self._pack_stored(limit, seconds, report)
+
+    @contextmanager
+    def _converting(self) -> Iterator[None]:
+        """One conversion of the stored manifests at a time, over all processes: two that ran
+        together could each rest a manifest on one the other is storing another way."""
+        self.root.mkdir(parents=True, exist_ok=True)
+        lock = portalocker.Lock(str(self.root / tree_blobs.LOCK), timeout=0, fail_when_locked=True)
+        try:
+            lock.acquire()
+        except portalocker.LockException as error:
+            raise ValueError("Another conversion of the store's manifests is running") from error
+        try:
+            yield
+        finally:
+            lock.release()
+
+    def _pack_stored(self, limit: int | None, seconds: float | None,
+                     report: Callable[[dict[str, int]], None] | None) -> dict[str, int]:
+        started = monotonic()
+        found = sorted(item[1:] for item in self.manifest_files() if not item[0])
+        counts = {"found": len(found), "packed": 0, "whole": 0, "damaged": 0, "refused": 0, "left": 0,
+                  "bytes_before": 0, "bytes_after": 0}
+        recent = tree_blobs.bases(self.root, tree_blobs.STORED_BASES)
+        seen = 0
+        try:
+            for _, _, sha in found:
+                if (limit is not None and counts["packed"] >= limit) or (
+                        seconds is not None and monotonic() - started >= seconds):
+                    break
+                seen += 1
+                path = self.root / sha[:2] / sha
+                try:
+                    info = os.stat(path)
+                    body = path.read_bytes()
+                except FileNotFoundError:
+                    continue  # Packed by another run since the listing.
+                if hashlib.sha256(body).hexdigest() != sha:
+                    counts["damaged"] += 1  # Left as it is: a read of it fails as it did.
+                    continue
+                packed = tree_blobs.packed_path(self.root, sha)
+                if not self._packs(sha, body):  # Else an interrupted run left a good packed file.
+                    # A packed file that does not give the blob serves no manifest; pack keeps
+                    # whatever packed file it finds.
+                    packed.unlink(missing_ok=True)
+                    self.pack(sha, body, recent)
+                    if not self._packs(sha, body):
+                        packed.unlink(missing_ok=True)
+                        counts["refused"] += 1
+                        continue
+                # The read above may have had the base from memory: it has to be in the store.
+                base = self._rests_on(sha)
+                if base is not None and not self.has(base):
+                    packed.unlink(missing_ok=True)
+                    counts["refused"] += 1
+                    continue
+                os.utime(packed, ns=(info.st_atime_ns, info.st_mtime_ns))
+                sync_directory(packed.parent)
+                path.unlink(missing_ok=True)
+                counts["packed"] += 1
+                counts["whole"] += base is None
+                counts["bytes_before"] += len(body)
+                counts["bytes_after"] += os.stat(packed).st_size
+                if report is not None and counts["packed"] % 100 == 0:
+                    report(dict(counts, left=len(found) - seen))
+        finally:
+            if recent:
+                atomic_write(self.root / tree_blobs.STORED_BASES,
+                             "".join(name + "\n" for name in recent).encode("ascii"),
+                             prefix=tree_blobs.STORED_BASES + ".")
+        counts["left"] = len(found) - seen
+        return counts
+
+    def _packs(self, sha: str, body: bytes) -> bool:
+        """Whether the blob's packed file is there and gives exactly `body`."""
+        try:
+            return self._packed_body(sha) == body
+        except (OSError, ValueError):
+            return False
+
+    def unpack_stored(self, *, limit: int | None = None, seconds: float | None = None,
+                      report: Callable[[dict[str, int]], None] | None = None) -> dict[str, int]:
+        """Store every packed manifest plain again, as code older than tree_blobs reads it: the
+        differences first and the manifests packed whole after them, so that a run that stops
+        leaves every difference with its base as it was written. A packed file goes only after
+        the plain file is written and the directory synced. Refused while the store packs what it
+        writes. The plain files take the manifests' full bytes. One conversion runs at a time."""
+        with self._converting():
+            return self._unpack_stored(limit, seconds, report)
+
+    def _unpack_stored(self, limit: int | None, seconds: float | None,
+                       report: Callable[[dict[str, int]], None] | None) -> dict[str, int]:
+        refusal = "The store packs the manifests it writes: turn that off before unpacking"
+        if tree_blobs.packing(self.root):
+            raise ValueError(refusal)
+        started = monotonic()
+        found = sorted((self._packed_whole(item[3]), *item[1:]) for item in self.manifest_files() if item[0])
+        counts = {"found": len(found), "unpacked": 0, "damaged": 0, "left": 0, "bytes_before": 0, "bytes_after": 0}
+        seen = 0
+        for _, _, size, sha in found:
+            if (limit is not None and counts["unpacked"] >= limit) or (
+                    seconds is not None and monotonic() - started >= seconds):
+                break
+            if tree_blobs.packing(self.root):
+                raise ValueError(refusal)  # Turned on under this run: what is unpacked stays so.
+            seen += 1
+            packed = tree_blobs.packed_path(self.root, sha)
+            try:
+                info = os.stat(packed)
+                body = self._packed_body(sha)
+            except FileNotFoundError:
+                continue  # Unpacked by another run since the listing.
+            except ValueError:
+                counts["damaged"] += 1  # Left as it is: a read of it fails as it did.
+                continue
+            path = self.root / sha[:2] / sha
+            try:
+                stored = path.read_bytes() == body
+            except FileNotFoundError:
+                stored = False
+            if not stored:
+                atomic_write(path, body)
+                os.utime(path, ns=(info.st_atime_ns, info.st_mtime_ns))
+            sync_directory(path.parent)
+            packed.unlink(missing_ok=True)
+            counts["unpacked"] += 1
+            counts["bytes_before"] += size
+            counts["bytes_after"] += len(body)
+            if report is not None and counts["unpacked"] % 100 == 0:
+                report(dict(counts, left=len(found) - seen))
+        counts["left"] = len(found) - seen
+        return counts
+
+    def packing_status(self) -> dict[str, Any]:
+        """Whether the store packs what it writes, its recent bases, and how many manifests it
+        holds in each form with their bytes."""
+        plain = {"manifests": 0, "bytes": 0}
+        packed = {"manifests": 0, "whole": 0, "differences": 0, "unreadable": 0, "stored_bytes": 0, "bytes": 0}
+        for is_packed, _, size, sha in self.manifest_files():
+            if not is_packed:
+                plain["manifests"] += 1
+                plain["bytes"] += size
+                continue
+            packed["manifests"] += 1
+            packed["stored_bytes"] += size
+            try:
+                value = tree_blobs.header(tree_blobs.packed_path(self.root, sha))
+            except (OSError, ValueError):
+                packed["unreadable"] += 1
+                continue
+            packed["whole" if value["base"] is None else "differences"] += 1
+            packed["bytes"] += value["bytes"]
+        return {"packing": tree_blobs.packing(self.root), "bases": tree_blobs.bases(self.root),
+                "plain": plain, "packed": packed}
 
     def snapshot(self, directory: Path, *, max_files: int | None = None,
                  max_bytes: int | None = None, exact: bool = False,

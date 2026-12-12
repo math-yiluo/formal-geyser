@@ -107,6 +107,7 @@ class ProofVerifier:
         # inspecting it left its sources unchanged.
         result = await lean_service.check(
             Path(hub.root), environment, hub.blobs, snapshot=candidate_snapshot, modules=modules,
+            kernel_replay="replay_proofs",
             inspections=[{"module": candidate.entry_module, "declaration": candidate.declaration,
                           "statement": candidate.statement_declaration}],
             lane="official", owner=artifact.get("producer") or "validation", label="Proof candidate " + artifact["id"])

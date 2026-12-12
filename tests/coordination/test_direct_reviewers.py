@@ -43,7 +43,10 @@ async def test_fresh_review_starts_once_without_source_and_retires(tmp_path, acc
         assert reviewers[0]["display_name"] == "Reviewer 1"
         assert reviewers[0]["worker_number"] is None
         assert len(await hub.list_workers()) == 2
-        # The reserved review has exactly one executor, even with another poll.
+        # The reserved review has exactly one executor, even with another poll; the author's own
+        # task goes on meanwhile (in the single-worker mode no first-turn decision holds it).
+        again = await hub.next_assignment(run["id"])
+        assert again["worker_id"] == submitted["worker_id"] and again["task_id"] != review["id"]
         assert await hub.next_assignment(run["id"]) is None
 
         class Reviewer(ScriptedHarness):

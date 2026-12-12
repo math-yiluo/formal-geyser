@@ -7,6 +7,7 @@ import json
 
 import pytest
 
+from formal_geyser.coordination import waker as waker_module
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.runtime import ScriptedHarness, ScriptedTurn, WorkerRunner
 from formal_geyser.coordination.runtime import helpers as decision_helpers
@@ -242,6 +243,66 @@ async def test_waits_on_one_task_share_its_listing(hub):
     [task] = packet["tasks"]
     assert task["task"] == "task_1" and len(task["published"]) == 1
     assert [(pair["pair"], pair["task"]) for pair in packet["pairs"]] == [("pair_1", "task_1"), ("pair_2", "task_1")]
+
+
+def counting_reads(hub, monkeypatch):
+    """Count what a wake packet reads: records, whole artifacts, coordination calls."""
+    records, artifacts, calls = [], [], []
+    record_body, artifact, call = hub._record_body, hub._artifact, hub.db.call
+
+    def counted_body(c, record, **options):
+        records.append(record["id"])
+        return record_body(c, record, **options)
+
+    def counted_artifact(c, key):
+        artifacts.append(key)
+        return artifact(c, key)
+
+    async def counted_call(function, *args, **options):
+        calls.append(function)
+        return await call(function, *args, **options)
+    monkeypatch.setattr(hub, "_record_body", counted_body)
+    monkeypatch.setattr(hub, "_artifact", counted_artifact)
+    monkeypatch.setattr(hub.db, "call", counted_call)
+    return records, artifacts, calls
+
+
+async def test_the_listing_reads_each_record_once_and_takes_no_coordination_call(hub, monkeypatch):
+    """The decision's input takes the record of each publication it lists, once for all the
+    waits, on a read connection: no publication is fetched as a whole artifact in a
+    coordination call of its own."""
+    _, parked = await two_waits_on_one_publication(hub)
+    [intent] = await wake_intents(hub)
+    records, artifacts, calls = counting_reads(hub, monkeypatch)
+    packet = await hub.wake_packet(intent)
+    [task] = packet["tasks"]
+    assert len(task["published"]) == 1 and len(packet["pairs"]) == 2
+    assert len(records) == 1 and artifacts == [] and calls == []
+
+
+async def test_a_long_listing_is_read_in_parts_and_keeps_its_order(hub, monkeypatch):
+    providers = [await publish(hub, "First provider"), await publish(hub, "Second provider")]
+    waiting = await publish(hub, "Waiting work")
+    run = await start(hub)
+    authors = [(await claim(hub, provider, await worker(hub), run))[1] for provider in providers]
+    _, waiter = await claim(hub, waiting, await worker(hub), run)
+    parked = await command(hub, "task.pause", {
+        "reason": "Wait for both providers.", "checkpoint": checkpoint(),
+        "predicate": {"subscriptions": [{"task_id": provider["id"], "need": NEED} for provider in providers]}}, waiter)
+    results = [await submit(hub, authors[0], result="ready"),
+               await submit(hub, authors[1], result="ready too", declaration="Langlands.Test.secondResult")]
+    for result in results:
+        await accept(hub, result["artifact_id"])
+    # One decision about both subscriptions of the wait, as a batch that published from both asks.
+    intent = {"candidates": {"pairs": [{"continuation_id": parked["continuation_id"], "task_id": provider["id"]}
+                                       for provider in providers]}}
+    monkeypatch.setattr(waker_module, "WAKE_RECORDS_PER_READ", 1)
+    records, artifacts, calls = counting_reads(hub, monkeypatch)
+    packet = await hub.wake_packet(intent)
+    assert [task["title"] for task in packet["tasks"]] == ["First provider", "Second provider"]
+    assert [[item.get("declaration") for item in task["published"]] for task in packet["tasks"]] == [
+        [None], ["Langlands.Test.secondResult"]]
+    assert records == [result["artifact_id"] for result in results] and artifacts == [] and calls == []
 
 
 def test_wake_parts_keep_a_task_with_its_pairs_and_split_only_when_too_long():

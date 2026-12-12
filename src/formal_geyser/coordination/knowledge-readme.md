@@ -8,6 +8,9 @@ your conversation.
 
 - Check existing work before repeating an exploration. Record reusable successes,
   failed approaches, assumptions and limitations.
+- Notes and pages are read by people and by later instances: they name modules,
+  declarations and sources, never workers, tasks or the process. A task's progress
+  stays in its handoff, draft and the planning DAGs.
 - Keep drafts and private notes in your workspace. Publish stable public notes
   through independent review; a note is not an accepted Lean result.
 - Keep this section short. Link only broadly useful instructions and important

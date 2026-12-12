@@ -20,7 +20,7 @@ from formal_geyser.coordination.runtime import (
 from formal_geyser.coordination.runtime.model_view import NOTHING_NEW
 from tests.coordination.communication_helpers import native_text
 from tests.coordination.gateway_helpers import file_arguments
-from tests.coordination.lifecycle_helpers import open_collaboration
+from tests.coordination.lifecycle_helpers import open_collaboration, two_workers
 from tests.coordination.publication_helpers import file_payload, new_hub
 
 
@@ -54,6 +54,7 @@ async def project(tmp_path):
 
 async def test_runtime_initial_continuation_and_helper_sessions_keep_exact_visible_history(project):
     hub, task, run = project
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     initial = ScriptedHarness([ScriptedTurn([ScriptedAction("taskhub_call", {
         "operation": "sync", "arguments": {}})], visible_output="First visible reply\n∀ x.")])
     choice = ScriptedHarness([ScriptedTurn([], visible_output='{"decision":false}')])

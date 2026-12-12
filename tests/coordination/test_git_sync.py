@@ -109,7 +109,7 @@ class MemoryTransport:
         return {"head": head, "changed": True}
 
     async def publish_project(self, repository, source_commit, branch, state_files,
-                              expected_head, message, on_prepared):
+                              expected_head, message, on_prepared, *, generated=None):
         self.calls.append(("publish_project", branch))
         with repository._locked():
             entries, bodies = repository._entries(repository.path,
@@ -117,6 +117,9 @@ class MemoryTransport:
         files = {name: bodies[sha] for name, (_, sha) in entries.items()}
         if any(name.split("/", 1)[0].casefold() == "taskhub" for name in files):
             raise GitSyncError("Reviewed source uses reserved taskhub/")
+        if generated is not None:  # As the real transport: the source's own file of a name stands.
+            for name, body in generated(sorted(files), {}).items():
+                files.setdefault(name, body)
         files.update({"taskhub/" + name: body for name, body in state_files.items()})
         head = hashlib.sha1(json_bytes({"parent": expected_head, "message": message,
                                        "files": sync_state.file_digest(files)})).hexdigest()

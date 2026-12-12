@@ -91,7 +91,11 @@ caches. A native tree of 512 files or more (a Library view) is verified in such 
 too. A verified view is reused while its manifest, folders and files keep their size,
 modification time and file ID; for a view of 512 paths or more that walk also runs in such
 a process (`content.watch_unchanged`), which is passed the paths and identities as two byte
-strings and answers yes or no.
+strings and answers yes or no. A new Library view is written in such a process as well
+(`content.stage_view_files`): it is passed the view's paths and the hashes of their blobs,
+copies each file out of the blob store, writes the manifest, flushes once, reads every file
+back against its hash and returns the folder, which TaskHub renames into place. Callers that
+waited together for a view share the walk that shows it unchanged (`public_view`'s `asked`).
 
 The per-file work of a checkout runs there as well (`library_checkout.refresh_files`,
 `library_rest.rest_files`, `library_rest.restore_files`). For a refresh, TaskHub compares
@@ -174,6 +178,49 @@ by meanwhile, only that sample's own request is charged and counted for its turn
 
 Assignment decisions keep their small offer (the idle workers and their previous task
 titles) inline.
+
+## Tree manifests
+
+A snapshot's manifest lists every file of its directory, so each snapshot of a workspace that
+holds the Library is a blob of the whole Library's paths and hashes. For a large Library
+these manifests come to be most of what `.task-based/objects/sha256` holds, while two manifests
+made within the hour differ in a few entries.
+
+The store can keep a manifest of at least 256 KiB packed, in the file `<sha256>.tree` beside
+where the blob would be (`coordination/tree_blobs.py`): the entries in which it differs from a
+base, another manifest stored whole and compressed, or itself whole and compressed when no
+recent base is within 512 entries of it. The blob's name stays the SHA-256 of its bytes. Every
+read rebuilds the bytes and checks them against the name, so a damaged packed file or a missing
+base is a blob integrity failure and never another manifest. Blobs that are not manifests, and
+smaller manifests, are stored as plain files.
+
+- `taskctl store status` reports whether the store packs what it writes and how many manifests
+  it holds in each form. It stats every blob of the store.
+- `taskctl store packing on` makes the store pack the manifests written from then on; `off`
+  returns to plain files. The switch is the file `pack-trees` in the store's directory and
+  takes effect at once. Both forms are read whether it stands or not.
+- `taskctl store pack` packs the manifests already stored, the oldest first, and may be stopped
+  and run again (`--limit`, `--seconds`). A plain file is removed only after its packed file
+  was read back and gave the same bytes.
+- `taskctl store unpack` stores every packed manifest whole again. It is refused while packing
+  is on and needs the manifests' full bytes of free space.
+
+These commands work on the store's directory, take no project lock and may run beside the
+service. One `store pack` or `store unpack` runs at a time (the lock file `tree-convert.lock` in
+the store's directory); a second one is refused.
+
+A difference is written only on a manifest that is packed whole at that moment, and a packed
+file is never replaced by another, so no two manifests come to rest on each other. `store
+unpack` unpacks the differences before the bases, and a read takes a base in the form it has
+now. The store never removes a blob. Whoever removes manifests by hand must keep those that
+packed differences name as their base: the `base` in the second line of a `.tree` file.
+
+**Order at a deployment.** A process whose code is older than this reads no packed manifest: to
+it the blob is missing. Deploy the code with the switch off, which changes nothing that is
+stored. Turn packing on, and run `store pack`, only when TaskHub, its bookkeeping processes and
+the Lean service all run the new code. Scripts that read manifests from the store's files must
+read them through `BlobStore`. Before a return to older code, turn packing off and run
+`store unpack` to its end.
 
 ## Maintenance and rollout
 

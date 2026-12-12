@@ -199,7 +199,9 @@ async def test_worker_development_execution_disabled_by_default(active_worker, l
     assert lean_service.specs == []  # Nothing reached the Lean service.
 
 
-async def test_worker_development_report_is_immutable_candidate_evidence(active_worker, lean_service):
+@pytest.mark.parametrize("replay", [False, True])
+async def test_worker_development_report_is_immutable_candidate_evidence(active_worker, lean_service, replay):
+    lean_service.config.replay_dev_checks = replay
     hub, actor = active_worker
     environment = await _approved_environment(hub, enabled=True)
     workspace = hub.workspace(actor.worker_id)
@@ -216,8 +218,7 @@ async def test_worker_development_report_is_immutable_candidate_evidence(active_
     assert spec.request.snapshot is None and Path(spec.request.directory) == workspace.resolve()
     assert result["sources_sha256"] == digest({"Utility.lean": hashlib.sha256(source).hexdigest()})
     assert "snapshot" not in result
-    # Development checks confer no acceptance: no kernel replay.
-    assert spec.request.kernel_replay is False and lean_service.runner.replays == []
+    assert spec.request.kernel_replay is replay and bool(lean_service.runner.replays) is replay
     # Lake built the workspace's file in the service's own slot; no compiled output reaches the workspace.
     [build] = [Path(kwargs["cwd"]) for argv, kwargs in lean_service.runner.calls if "build" in argv]
     assert not build.resolve().is_relative_to(workspace.resolve())
@@ -267,6 +268,126 @@ async def test_a_development_check_stopped_for_its_memory_tells_the_worker_why(a
         "environment_artifact": environment["id"], "modules": ["Utility"]}, actor, key="check-memory")
     assert result["ok"] is False and result["sources_sha256"] == "0" * 64
     assert result["reason"].startswith("The development check was stopped: one of its Lean processes held 13.0 GiB")
+
+
+def _message(severity, line, text):
+    return {"severity": severity, "fileName": "Utility.lean", "pos": {"line": line, "column": 0},
+            "endPos": {"line": line, "column": 4}, "data": text}
+
+
+def test_a_check_gives_its_errors_first_and_long_messages_in_part():
+    from formal_geyser.worker_tools import (
+        MESSAGE_CHARACTERS,
+        MESSAGES_CHARACTERS,
+        MESSAGES_GIVEN,
+        WARNING_CHARACTERS,
+        given_messages,
+    )
+    # Short messages are given whole, and nothing is counted as cut.
+    plain = [_message("warning", 1, "unused variable"), _message("error", 2, "unknown identifier")]
+    given, partial = given_messages(plain)
+    assert partial == 0 and [item["pos"]["line"] for item in given] == [2, 1]
+    assert given == [plain[1], plain[0]] and not any("whole_characters" in item for item in given)
+    # A module's linter warnings, first in the file's order, must not fill the messages given and
+    # leave its errors out: errors come first, then what the file printed, then warnings, each
+    # kind in the file's order.
+    mixed = ([_message("warning", line, "linter") for line in range(1, 31)]
+             + [_message("information", 40, "#check output"), _message("error", 50, "type mismatch"),
+                _message("info", 60, "Try this"), _message("error", 70, "unsolved goals")])
+    given, partial = given_messages(mixed)
+    assert len(given) == MESSAGES_GIVEN and partial == len(mixed) - MESSAGES_GIVEN
+    assert [item["pos"]["line"] for item in given[:5]] == [50, 70, 40, 60, 1]
+    # A goal printed in full keeps its beginning and its end, with a note of what is left out.
+    goal = "unsolved goals\n" + "h : " + "x" * 9000 + "\n⊢ the end of the goal"
+    [long], partial = given_messages([_message("error", 3, goal)])
+    assert partial == 1 and long["whole_characters"] == len(goal)
+    assert long["data"].startswith("unsolved goals\nh : xxx") and long["data"].endswith("⊢ the end of the goal")
+    assert f"[... {len(goal) - MESSAGE_CHARACTERS} characters left out ...]" in long["data"]
+    assert len(long["data"]) < MESSAGE_CHARACTERS + 60 and long["pos"] == {"line": 3, "column": 0}
+    # A linter's warning is cut sooner: its first lines say what it is about.
+    [warning], _ = given_messages([_message("warning", 4, "w" * 1000)])
+    assert len(warning["data"]) < WARNING_CHARACTERS + 60 and warning["whole_characters"] == 1000
+    # Once the messages given hold the result's share, a further one keeps its place and first line.
+    many = [_message("error", line, f"error {line}\n" + "y" * 1900) for line in range(1, 11)]
+    given, partial = given_messages(many)
+    whole = [item for item in given if "whole_characters" not in item]
+    assert sum(len(item["data"]) for item in whole) >= MESSAGES_CHARACTERS > sum(
+        len(item["data"]) for item in whole[:-1])
+    brief = given[len(whole):]
+    assert partial == len(brief) == len(many) - len(whole) and brief
+    assert all(item["data"] == f"error {item['pos']['line']}" and set(item) == {
+        "severity", "fileName", "pos", "data", "whole_characters"} for item in brief)
+    # What is no message with a text passes as it is.
+    assert given_messages(["raw", {"severity": "error"}]) == ([{"severity": "error"}, "raw"], 0)
+
+
+def test_a_check_gives_what_the_file_printed_at_greater_length_than_an_error():
+    # The worker asked for what the file prints, so a print is cut later than an error.
+    from formal_geyser.worker_tools import (
+        MESSAGE_CHARACTERS,
+        MESSAGES_CHARACTERS,
+        PRINTED_CHARACTERS,
+        PRINTED_MESSAGES_CHARACTERS,
+        given_messages,
+    )
+    assert PRINTED_CHARACTERS > MESSAGE_CHARACTERS and PRINTED_MESSAGES_CHARACTERS > PRINTED_CHARACTERS
+    signature = "theorem base_change " + "(x : Type) " * 500 + ": the conclusion"
+    assert MESSAGE_CHARACTERS < len(signature) < PRINTED_CHARACTERS
+    # A print within its length arrives whole, also after errors that fill the errors' share.
+    errors = [_message("error", line, f"error {line}\n" + "y" * 1900) for line in range(1, 11)]
+    given, partial = given_messages([*errors, _message("information", 40, signature)])
+    printed = next(item for item in given if item["severity"] == "information")
+    assert printed["data"] == signature and "whole_characters" not in printed
+    assert partial == sum(1 for item in given if "whole_characters" in item) > 0
+    assert sum(len(item["data"]) for item in given if item["severity"] == "error") < MESSAGES_CHARACTERS + 2100
+    # A longer one keeps its beginning and its end.
+    table = "constants:\n" + "c" * 30000 + "\nthe last line"
+    [long], partial = given_messages([_message("information", 5, table)])
+    assert partial == 1 and long["whole_characters"] == len(table)
+    assert long["data"].startswith("constants:\nccc") and long["data"].endswith("the last line")
+    assert PRINTED_CHARACTERS <= len(long["data"]) < PRINTED_CHARACTERS + 60
+    # Prints have a share of their own: past it a further print keeps its first line, and an
+    # error after them is still given at an error's length.
+    prints = [_message("information", line, f"print {line}\n" + "p" * 5000) for line in range(1, 6)]
+    given, partial = given_messages([*prints, _message("error", 9, "type mismatch\n" + "z" * 1000)])
+    assert given[0]["severity"] == "error" and "whole_characters" not in given[0]
+    whole = [item for item in given[1:] if "whole_characters" not in item]
+    brief = [item for item in given[1:] if "whole_characters" in item]
+    assert sum(len(item["data"]) for item in whole) >= PRINTED_MESSAGES_CHARACTERS > sum(
+        len(item["data"]) for item in whole[:-1])
+    assert brief and partial == len(brief) and all(item["data"] == f"print {item['pos']['line']}" for item in brief)
+
+
+async def test_a_development_check_names_its_record_instead_of_carrying_it(active_worker, monkeypatch):
+    # The record's file entry (two absolute paths, a digest and three ids) and long messages
+    # would be much of what these results put into a conversation.
+    from formal_geyser import worker_tools
+    hub, actor = active_worker
+    environment = await _approved_environment(hub, enabled=True)
+    workspace = hub.workspace(actor.worker_id)
+    (workspace / "Utility.lean").write_bytes(b"-- Software metadata fixture only.\n")
+    messages = ([_message("warning", line, "linter") for line in range(1, 25)]
+                + [_message("error", 30, "type mismatch\n" + "z" * 5000)])
+
+    async def checked(*args, **kwargs):
+        return {"doctor": {"ok": True}, "sources_sha256": "0" * 64, "inspections": [], "compilation": {
+            "ok": False, "validation_method": "lean-server", "modules": [{"module": "Utility"}],
+            "process": {"returncode": 1},
+            "diagnostics": {"messages": messages, "other_output": [], "errors": 1, "warnings": 24}}}
+    monkeypatch.setattr(worker_tools.lean_service, "check", checked)
+    result = await handle_worker_tool(hub, "lean_check", {
+        "environment_artifact": environment["id"], "modules": ["Utility"]}, actor, key="check-messages")
+    assert result["ok"] is False and "content_file" not in result
+    assert result["record"] == f".private/notes/records/{result['diagnostic_id']}.json"
+    diagnostics = result["diagnostics"]
+    assert (diagnostics["errors"], diagnostics["warnings"], len(diagnostics["messages"])) == (1, 24, 20)
+    first = diagnostics["messages"][0]
+    assert first["severity"] == "error" and first["whole_characters"] == len(messages[-1]["data"])
+    assert diagnostics["not_whole"].startswith("6 of 25 messages are shortened or left out here")
+    # The record keeps every message whole, in the file's order.
+    record = json.loads((workspace / result["record"]).read_text(encoding="utf-8"))
+    assert record["diagnostics"]["messages"] == messages
+    assert len(json.dumps(result)) < 6000
 
 
 async def test_development_checks_never_read_private_notes(active_worker, lean_service):

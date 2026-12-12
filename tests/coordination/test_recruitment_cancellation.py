@@ -21,7 +21,7 @@ RUNNER = Actor(role=Role.RUNNER)
 
 
 async def recruitment(native_runtime):
-    case = await native_runtime()
+    case = await native_runtime(team_mode="two-worker")  # A first turn's recruitment decision.
     first = ScriptedHarness([ScriptedTurn([])])
     source = await WorkerRunner(case.hub, lambda: first).run_once(case.run["id"])
     intent = (await case.hub.due_recruitment_intents(case.run["id"]))[0]

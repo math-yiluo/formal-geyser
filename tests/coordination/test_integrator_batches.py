@@ -7,7 +7,7 @@ from uuid import uuid4
 
 import pytest
 
-from formal_geyser.coordination.batch_integration import BATCH_DELAY_MS
+from formal_geyser.coordination.batch_integration import BATCH_DELAY_MS, NOTES_BATCH_REST_MS
 from formal_geyser.coordination.content import NativeContentStore
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.models import Actor, Role
@@ -405,6 +405,70 @@ async def test_a_batch_of_public_notes_does_not_restart_the_mathematics_delay(ba
     assert await choose(hub, run) is not None
     batch = await hub.db.call(lambda c: hub._batch(c))
     assert [item["review_task_id"] for item in batch["items"]] == [mathematics["task_id"]]
+
+
+async def note_ready(hub, run, title):
+    note = await ready(hub, run, title)
+    note_id = note["task"]["collaboration"]["review"]["candidate_id"]
+    # Synthetic kind for the admission rule only.
+    await hub.db.call(lambda c: c.execute("UPDATE artifacts SET kind='note.wiki' WHERE id=?", (note_id,)), write=True)
+    return note_id
+
+
+async def end_empty(hub, run):
+    """Admit the batch that is due and end it empty, its contributions deferred."""
+    assignment = await choose(hub, run)
+    batch = await hub.db.call(lambda c: hub._batch(c))
+    for item in batch["items"]:
+        await command(hub, "integrator.defer", {"candidate_id": item["candidate_id"],
+                                                "reason": "Waiting for its source page."}, worker_actor(assignment))
+    await command(hub, "integrator.finish_empty", {}, worker_actor(assignment))
+    await quiet(hub, assignment)
+    return batch
+
+
+async def test_a_new_batch_of_public_notes_waits_out_the_rest_after_the_previous_one(batch_case):
+    hub, run, now = batch_case
+    await note_ready(hub, run, "First public note")
+    assert (await end_empty(hub, run))["content_kind"] == "public-notes"
+    second = await note_ready(hub, run, "Second public note")
+    assert await choose(hub, run) is None  # The previous batch of notes has just ended.
+    now[0] += NOTES_BATCH_REST_MS - 1
+    assert await choose(hub, run) is None
+    now[0] += 1
+    assert await choose(hub, run) is not None
+    batch = await hub.db.call(lambda c: hub._batch(c))
+    assert batch["content_kind"] == "public-notes"
+    assert [item["candidate_id"] for item in batch["items"]] == [second]
+
+
+async def test_mathematics_starts_under_its_own_rule_while_the_notes_rest(batch_case):
+    hub, run, now = batch_case
+    await note_ready(hub, run, "First public note")
+    assert (await end_empty(hub, run))["content_kind"] == "public-notes"
+    mathematics = await ready(hub, run, "Waiting mathematical contribution")
+    note = await note_ready(hub, run, "Second public note")
+    await command(hub, "runtime.set_integrator_batch", {"threshold": 2})
+    assert await choose(hub, run) is None  # Two wait, but the resting note counts for nothing.
+    assert BATCH_DELAY_MS < NOTES_BATCH_REST_MS
+    now[0] += BATCH_DELAY_MS
+    assert await choose(hub, run) is not None
+    batch = await hub.db.call(lambda c: hub._batch(c))
+    assert batch["content_kind"] != "public-notes"
+    assert [item["review_task_id"] for item in batch["items"]] == [mathematics["task_id"]]
+    waiting = await hub.db.call(hub._batch_eligible)
+    assert [item["candidate_id"] for item in waiting] == [note]
+
+
+async def test_the_rest_follows_a_batch_of_public_notes_only(batch_case):
+    hub, run, now = batch_case
+    await ready(hub, run, "Mathematical contribution")
+    now[0] += BATCH_DELAY_MS
+    assert (await end_empty(hub, run))["content_kind"] != "public-notes"
+    note = await note_ready(hub, run, "Public note")
+    assert await choose(hub, run) is not None  # No batch of notes has ended: the note goes at once.
+    batch = await hub.db.call(lambda c: hub._batch(c))
+    assert [item["candidate_id"] for item in batch["items"]] == [note]
 
 
 async def test_admitting_a_batch_writes_its_task_files_off_the_coordination_thread(batch_case, monkeypatch):

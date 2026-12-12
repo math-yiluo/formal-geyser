@@ -3,6 +3,8 @@ from __future__ import annotations
 import asyncio
 import json
 import shutil
+import sqlite3
+import subprocess
 from pathlib import Path
 from typing import Annotated
 from uuid import uuid4
@@ -206,7 +208,8 @@ def check(
         record, _ = await ObjectRegistry(hub).get(environment, "environment", approved=True)
         checked = await lean_service.check(
             hub.root, record, hub.blobs, directory=source_directory(hub, directory), modules=module,
-            kernel_replay=False, inspections=[{"module": module[-1], "declaration": declaration}] if declaration else [],
+            kernel_replay="replay_dev_checks",
+            inspections=[{"module": module[-1], "declaration": declaration}] if declaration else [],
             lane="interactive", owner="operator", label="formalizectl check " + ", ".join(module[:3]))
         if not checked["doctor"]["ok"]:
             return {"ok": False, "doctor": checked["doctor"], "proof_accepted": False}
@@ -281,6 +284,47 @@ def revalidate_candidate(ctx: typer.Context, artifact_id: str, record: bool = Fa
     result = _run(run(ctx.obj, artifact_id, record=record))
     _emit(result)
     if result["report"]["verdict"] != "accepted" or result["report"]["qualifications"]:
+        raise typer.Exit(1)
+
+
+@app.command("duplicate-names")
+def duplicate_names(ctx: typer.Context):
+    """The names more than one module of the Library declares, as the latest Integrator build
+    read them from the compiled modules, and the count of each earlier indexed build. Reads the
+    name index only: TaskHub and the Lean service may be running."""
+    from .name_index import library_duplicates
+    _emit(library_duplicates(ctx.obj))
+
+
+@app.command("instance-wording")
+def instance_wording(ctx: typer.Context,
+                     directory: Annotated[Path | None, typer.Option(
+                         help="Read this tree on disk (a core bundle's library/, a checkout) instead.")] = None,
+                     summary: Annotated[bool, typer.Option(
+                         "--summary", help="Print the counts only, without the files and lines.")] = False):
+    """The lines of the Library's Lean and Markdown files that name workers, reviewers or tasks by
+    number, ids of records, or worker authors, with counts by area and by sign: what validation does
+    not let a change write, and what the Library already holds. Reads the last published Library
+    from the repository without changing anything: TaskHub and the Lean service may be running."""
+    from formal_geyser.coordination.instance_wording import library_listing
+    try:
+        result = library_listing(ctx.obj, directory=directory, files=not summary)
+    except (OSError, ValueError, sqlite3.Error, subprocess.CalledProcessError) as error:
+        _emit({"error": type(error).__name__, "message": str(error)})
+        raise typer.Exit(1) from error
+    _emit(result)
+
+
+@app.command("index-names")
+def index_names(ctx: typer.Context, environment: Annotated[str | None, typer.Option(
+        help="Approved environment artifact ID; the root task's by default.")] = None):
+    """With the service stopped: record the name index of the published Library, which an
+    Integrator build otherwise records only when it publishes. Run it once where the check of
+    duplicate names is new, so that the first batch is compared with the Library."""
+    from .maintenance import index_names as perform
+    result = _run(perform(ctx.obj, environment))
+    _emit(result)
+    if not result["ok"]:
         raise typer.Exit(1)
 
 

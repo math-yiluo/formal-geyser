@@ -179,6 +179,20 @@ async def test_resume_rejects_changed_original_basis(hub, change, code):
     assert (await hub.worker(worker["id"]))["active_attempt"] is None
 
 
+async def test_a_turn_interrupted_before_a_codex_version_change_resumes_after_it(hub):
+    _, _, worker, origin, payload = await interrupted(hub)
+    parked = await command(hub, "runtime.park_interrupted", payload, RUNNER)
+    hub.config.codex.version = "9.9.9"
+    hub.config.codex.executable = "/elsewhere/codex-9.9.9/bin/codex"
+    [ticket] = await hub.list_interruptions()
+    assert ticket["state"] == "parked"
+    resumed = await command(hub, "interruption.resume", {
+        "interruption_id": parked["interruption_id"], "run_id": (await start(hub))["id"]}, RUNNER)
+    assert resumed["worker_id"] == worker["id"] and resumed["id"] != origin["id"]
+    assert resumed["fencing_token"] == origin["fencing_token"] + 1
+    assert (await hub.list_interruptions())[0]["state"] == "resumed"
+
+
 @pytest.mark.parametrize("operation", ["task.revise", "task.retire"])
 async def test_task_revision_or_retirement_supersedes_interruption(hub, operation):
     _, task, worker, _, payload = await interrupted(hub)

@@ -37,6 +37,32 @@ def test_the_state_packet_lists_records_files_replies_and_errors(tmp_path):
     assert (tmp_path / relative).read_text(encoding="utf-8") == text
 
 
+def test_the_listed_files_carry_their_sizes(tmp_path):
+    # With its number of lines, a long file is seen to be one to open in part, not to read whole
+    # on starting.
+    workspace = tmp_path / "work"
+    (workspace / "Valuation").mkdir(parents=True)
+    (workspace / "Valuation" / "Bound.lean").write_bytes(b"theorem a : True := trivial\n" * 1240)
+    (workspace / "Valuation" / "Open.lean").write_bytes(b"import Valuation.Bound\n-- no line break at the end")
+    (workspace / "paper.pdf").write_bytes(b"%PDF\0\n\n\n")
+    (tmp_path / "outside.lean").write_bytes(b"-- another worker's file\n")
+    files = [{"path": "Valuation/Bound.lean", "use": "edited", "at": "t"},
+             {"path": "Valuation/Open.lean", "use": "used in a command"},
+             {"path": "paper.pdf", "use": "read"}, {"path": "../outside.lean", "use": "read"},
+             {"path": str(tmp_path / "outside.lean"), "use": "read"}, {"path": "Valuation", "use": "read"},
+             {"path": "gone/Missing.lean", "use": "read"}, {"use": "read"}]
+    sized = state_packet.with_sizes(workspace, files)
+    assert [item.get("lines") for item in sized] == [1240, 2, None, None, None, None, None, None]
+    assert sized[0] == {**files[0], "lines": 1240} and "lines" not in files[0]
+    text = state_packet.render(state=STATE, history={"files": sized[:3]}, reason="context", mode="aggressive",
+                               handoff=None)
+    assert ("## Files the earlier conversation worked with (most recent first)\n\n"
+            "For lookup: open the part of a file that a step needs, by a search or a line range.\n\n"
+            "- `Valuation/Bound.lean` (edited, 1,240 lines)\n"
+            "- `Valuation/Open.lean` (used in a command, 2 lines)\n"
+            "- `paper.pdf` (read)\n") in text
+
+
 def test_an_unusable_handoff_is_named_and_an_empty_task_says_so():
     broken = HandoffCheck(".private/tasks/task-1/handoff.md", False, None, 0, ("The handoff file does not exist",))
     state = {**STATE, "candidates": [], "members": [], "messages": {}, "checkpoint": None}

@@ -37,8 +37,11 @@ class BuildRunner:
                              timed_out=self.timed_out)
 
 
-async def test_build_acceptance_has_narrow_explicit_scope(build_case, lean_service):
+@pytest.mark.parametrize("replay", [True, False])
+async def test_build_acceptance_has_narrow_explicit_scope(build_case, lean_service, replay):
     hub, task, artifact = build_case
+    lean_service.config.replay_builds = replay
+    lean_service.config.replay_integrations = not replay
     LeanPlugin().validate_contract(TaskContract.model_validate(task["contract"]))
     lean_service.runner = BuildRunner()
     report = await BuildVerifier().validate(hub, task, artifact)
@@ -51,11 +54,11 @@ async def test_build_acceptance_has_narrow_explicit_scope(build_case, lean_servi
     assert report.details["mathematical_fidelity_reviewed"] is False
     assert not report.qualifications
     assert not hub.commands
-    # One official Lean service check builds the frozen snapshot and replays it through the kernel.
+    # One official Lean service check builds the frozen snapshot.
     [spec] = lean_service.specs
     assert (spec.lane, spec.owner, spec.label) == ("official", "validation", "Build candidate build-1")
     assert (spec.request.snapshot, spec.request.directory) == (artifact["snapshot"], None)
-    assert spec.request.modules == report.details["checked_modules"] and spec.request.kernel_replay
+    assert spec.request.modules == report.details["checked_modules"] and spec.request.kernel_replay is replay
     assert not spec.request.inspections
     assert report.details["doctor"]["ok"]
 
@@ -154,10 +157,13 @@ async def test_build_rejects_precompiled_candidate_files(build_case, lean_servic
     assert not lean_service.specs
 
 
-async def test_final_tree_is_one_scan_and_one_build_recorded_for_every_item(build_case, lean_service):
+@pytest.mark.parametrize("replay", [True, False])
+async def test_final_tree_is_one_scan_and_one_build_recorded_for_every_item(build_case, lean_service, replay):
     from formal_geyser.batch_validation import validate_batch
 
     hub, task, artifact = build_case
+    lean_service.config.replay_integrations = replay
+    lean_service.config.replay_builds = not replay
     lean_service.runner = runner = BuildRunner()
     items = [{"task": task, "artifact": artifact}, {"task": task, "artifact": {**artifact, "id": "build-2"}}]
     reports = await validate_batch(LeanPlugin(), hub, items, artifact["snapshot"])
@@ -166,6 +172,7 @@ async def test_final_tree_is_one_scan_and_one_build_recorded_for_every_item(buil
         assert report["verdict"] == "accepted" and report["policy"] == BUILD_POLICY
         assert set(report["details"]["checked_modules"]) == {"Baseline", "Candidate"}
         assert report["details"]["integration_snapshot"] == artifact["snapshot"]
+        assert ("kernel_replay" in report["details"]["compilation"]) is replay
     assert len([argv for argv, _ in runner.calls if "build" in argv]) == 1
     # The Integrator's build is one check in its own lane of the Lean service.
     [spec] = lean_service.specs

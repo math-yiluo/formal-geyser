@@ -29,6 +29,12 @@ def _function(name: str, description: str, properties: dict, required: list[str]
 MESSAGE_ID = ("Optional. Omitted, each call sends its own message. An ID you choose makes retrying the "
               "identical send safe; reusing it for a different message fails.")
 
+# The two-worker mode's own operations and words (team_mode.py): an executor edits or withdraws
+# the invitation of its task's collaborator place, and a pause cancels the place while unused. The
+# single-worker mode offers neither (actions.ActionCatalog).
+TWO_WORKER_OPERATIONS = frozenset({"invitation_update", "invitation_withdraw"})
+PAUSE_RECRUITMENT = " and cancels unused recruitment"
+
 
 def dynamic_tools() -> list[dict[str, Any]]:
     """Return the stable native entrypoints, independent of available operations."""
@@ -83,7 +89,7 @@ def operation_tools() -> list[dict[str, Any]]:
                        "decision; answers lists the ids of questions you asked with talk_send, and external_response_id "
                        "is the id returned by request; a wait for an answer also ends at the project's answer deadline. "
                        "mode (all, the default, or any) combines all but subscriptions, each of which ends the wait by "
-                       "itself. Pausing keeps membership and context and cancels unused recruitment.")}},
+                       "itself. Pausing keeps membership and context" + PAUSE_RECRUITMENT + ".")}},
                   ["checkpoint", "reason", "predicate"]),
         _function("taskhub_leave_task", "Leave your ordinary-task executor membership with a reason. This ends your execution relationship, preserves history and work, and retires the task if all executors leave; while another executor remains, it can invite you back (invite_back). Use pause for a temporary suspension. Leaving the current assignment drains this turn.",
                   {"task_id": {"type": "string", "minLength": 1},
@@ -98,6 +104,14 @@ def operation_tools() -> list[dict[str, Any]]:
                                  "description": "The worker that left, by ID or name, such as Worker 12."},
                    "reason": {"type": "string", "minLength": 1, "maxLength": 4000}},
                   ["task_id", "worker_id", "reason"]),
+        _function("taskhub_retire_task", "Retire a task that you published and that is no longer wanted: its "
+                  "target was proved elsewhere, its route was given up, or it was published by mistake. Give its "
+                  "current revision and the reason; its executors read the reason and are free for other work. "
+                  "Refused while the task has a candidate staged or accepted and not yet published. A task you "
+                  "execute but did not publish is left with leave_task; only the operator retires a task without "
+                  "a publisher on record.",
+                  {**task_revision, "reason": {"type": "string", "minLength": 1, "maxLength": 4000}},
+                  ["task_id", "revision", "reason"]),
         _function("taskhub_invitation_update", "Edit the already authorized, unused collaborator invitation.",
                   {**task_revision, "invitation": {"type": "string", "minLength": 1}}, ["task_id", "revision", "invitation"]),
         _function("taskhub_invitation_withdraw", "Permanently cancel an unused collaborator invitation.",
@@ -113,7 +127,7 @@ def operation_tools() -> list[dict[str, Any]]:
                   {"declaration_id": {"type": "string"}, "conditions": {"type": "array", "items": {"type": "string"}},
                    "reason": {"type": "string"}, "checkpoint": Checkpoint.model_json_schema()},
                   ["declaration_id", "conditions", "reason", "checkpoint"]),
-        _function("taskhub_completion_finalize", "Resolve feedback with evidence and decide whether to close the task. Task 0 closure stops autonomous project work.",
+        _function("taskhub_completion_finalize", "Resolve feedback with evidence and decide whether to close the task.",
                   {"declaration_id": {"type": "string"}, "decision": {"type": "string", "enum": ["close", "continue"]},
                    "reason": {"type": "string", "minLength": 1},
                    "evidence": {"type": "object", "description": "Use the operation_schemas and operation_examples listed in paths.reference_index for the exact acceptance map."},
@@ -138,7 +152,7 @@ def operation_tools() -> list[dict[str, Any]]:
                    "message_id": {"type": "string", "minLength": 1, "description": MESSAGE_ID}},
                   ["request_id", "outcome", "source_id", "text"]),
         _function("taskhub_contribute",
-                  "Freeze the manifest's candidate for validation and independent review and end this activation; "
+                  "Freeze the manifest's candidate for validation and the review the project asks for and end this activation; "
                   "stage is the same but lets you keep working. Neither declares task completion. Only the record's "
                   "Lean/Markdown pair and the manifest's repository_paths are integrated.",
                   candidate, ["manifest_path"]),
@@ -149,13 +163,16 @@ def operation_tools() -> list[dict[str, Any]]:
         _function("taskhub_stage",
                   "Stage an immutable contribution and workspace snapshot for validation while "
                   "continuing this activation. The manifest's coauthors are optional: existing workers of this "
-                  "instance who contributed. "
+                  "instance who contributed. TaskHub keeps authorship with the candidate; its files name no worker "
+                  "or task. "
                   "The snapshot covers your workspace outside .private: every Lean file there needs a nonempty "
                   "Markdown file with the same path and name and no proof holes. Only the record's Lean/Markdown pair "
                   "and the manifest's repository_paths are integrated.",
                   candidate, ["manifest_path"]),
         _function("taskhub_wiki_submit",
-                  "Submit public notes/wiki Markdown for independent review while continuing work. Update wiki/README.md with titles, links and purposes. "
+                  "Submit public notes/wiki Markdown for the review the project asks for while continuing work. Update wiki/README.md with titles, links and purposes. "
+                  "Public notes describe the mathematics and the Library for later readers: they name no worker, "
+                  "task or request and keep no progress record. "
                   "Private notes are ordinary files in .private/notes and need no registration.",
                   {"paths": {"type": "array", "items": {"type": "string"}, "minItems": 1, "maxItems": 200},
                    "summary": {"type": "string", "minLength": 1},
@@ -181,7 +198,8 @@ def operation_tools() -> list[dict[str, Any]]:
         _function("taskhub_draft_update",
                   "Share a complete task draft revision from .private/drafts. Lean files need "
                   "same-stem Markdown but may reference missing definitions. This does not "
-                  "compile, submit an artifact, request review, or publish to the Library.",
+                  "compile, submit an artifact, request review, or publish to the Library. A draft may "
+                  "speak of tasks and workers; files copied from it into the Library may not.",
                   {"task_id": {"type": "string", "minLength": 1},
                    "source_dir": {"type": "string", "minLength": 1,
                                   "description": "Workspace-relative .private/drafts directory, or a child containing the complete next draft revision."},
@@ -271,13 +289,14 @@ state within your authority. The runtime closes all execution at each turn end.
 """
 
 
-WORKER_INSTRUCTIONS = """Work on the assigned task using native files and commands. Use the supplied Worker N, Reviewer N, or Integrator name.
+WORKER_INSTRUCTIONS = """Work on the assigned task using native files and commands. Use the supplied Worker N, Reviewer N, or Integrator name
+in coordination (messages, coauthors), never in Library files: they name no worker, reviewer or task.
 Your required guides and the operations you can call follow below; read an on-demand guide when its subject comes up.
 paths.knowledge_readme locates public knowledge. Use taskhub_call to act, and taskhub_actions for an exact schema.
-A normal turn end starts the next turn at once, so never wait by ending turns. Pause instead: with a
-predicate for a review, a publication, a machine validation or an answer to your request, and without one
-for a peer's reply, which brings a message turn where resume_work continues the task. The Integrator
-defers instead of pausing. Respect user run controls, assigned authority and independent review. Never
+A normal turn end starts the next turn at once, so never wait by ending turns. Pause instead, with a
+predicate naming what ends the wait: another task's results, your candidate's validation or publication
+(a rejection ends that wait too), or an answer (a worker's to your question, the operator's to your
+request). The Integrator defers instead of pausing. Respect user run controls, assigned authority and independent review. Never
 self-review or launch other agents.
 Only trusted sender_role=operator marks a human message; read its complete referenced file.
 All project-authored prose is English.

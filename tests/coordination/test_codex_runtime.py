@@ -174,7 +174,7 @@ for line in sys.stdin:
         f.write(json.dumps(msg)+'\\n')
     method=msg.get('method')
     if method=='initialize':
-        emit({'id':msg['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}})
+        emit({'id':msg['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}})
     elif method in ('thread/start','thread/resume'):
         emit({'id':msg['id'],'result':{'thread':{'id':msg['params'].get('threadId','original-thread')},'model':'scripted-model'}})
     elif method=='turn/start':
@@ -276,7 +276,7 @@ from pathlib import Path
 for line in sys.stdin:
     m=json.loads(line)
     if m.get('method')=='initialize':
-        print(json.dumps({'id':m['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}}),flush=True)
+        print(json.dumps({'id':m['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}}),flush=True)
     elif m.get('method')=='thread/start':
         print(json.dumps({'id':m['id'],'result':{'thread':{'id':'t'},'model':'fake'}}),flush=True)
     elif m.get('method')=='turn/start':
@@ -336,7 +336,7 @@ from pathlib import Path
 for line in sys.stdin:
     m=json.loads(line)
     if m.get('method')=='initialize':
-        print(json.dumps({'id':m['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}}),flush=True)
+        print(json.dumps({'id':m['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}}),flush=True)
     elif m.get('method')=='thread/start':
         print(json.dumps({'id':m['id'],'result':{'thread':{'id':'t'},'model':'fake'}}),flush=True)
     elif m.get('method')=='turn/start':
@@ -638,13 +638,13 @@ async def test_shutdown_drains_usage_and_surfaces_late_ledger_errors(tmp_path, f
 async def test_protocol_version_mismatch_stops_before_creating_a_thread(tmp_path):
     script = tmp_path / "different_version.py"
     script.write_text(
-        FAKE_CODEX.replace("Codex Desktop/0.167.2", "Codex Desktop/0.999.0"), encoding="utf-8")
+        FAKE_CODEX.replace("Codex Desktop/0.177.3", "Codex Desktop/0.999.0"), encoding="utf-8")
     log = tmp_path / "protocol.jsonl"
     harness = CodexHarness(
         CodexConfig(stop_grace_seconds=0.2),
         command=[sys.executable, "-u", str(script), str(log)],
     )
-    with pytest.raises(RpcProtocolError, match="audited 0.167.2"):
+    with pytest.raises(RpcProtocolError, match="audited 0.177.3"):
         await harness.open(workspace=tmp_path, thread_id=None, tools=[], instructions="test")
     assert harness.process_quiet
     methods = [json.loads(line).get("method") for line in log.read_text().splitlines()]
@@ -1253,7 +1253,7 @@ for line in sys.stdin:
     message=json.loads(line)
     method=message.get('method')
     if method=='initialize':
-        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}})
+        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}})
     elif method in ('thread/start','thread/resume'):
         emit({'id':message['id'],'result':{'thread':{'id':'error-thread'},'model':'scripted'}})
     elif method=='turn/start':
@@ -1428,7 +1428,7 @@ for line in sys.stdin:
         f.write(json.dumps(message)+'\n')
     method=message.get('method')
     if method=='initialize':
-        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}})
+        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}})
     elif method=='thread/start':
         emit({'id':message['id'],'result':{'thread':{'id':'long-thread'},'model':'scripted'}})
     elif method=='turn/start':
@@ -1455,7 +1455,7 @@ async def test_interrupt_cancels_long_tool_awaits_cleanup_and_preserves_terminal
         source = source.replace("    elif method=='turn/interrupt':", "        emit(" + repr(request) + ")\n    elif method=='turn/interrupt':")
     script.write_text(source, encoding="utf-8")
     log = tmp_path / "long_tool.jsonl"
-    harness = CodexHarness(CodexConfig(version="0.167.2", stop_grace_seconds=0.4),
+    harness = CodexHarness(CodexConfig(version="0.177.3", stop_grace_seconds=0.4),
                            command=[sys.executable, "-u", str(script), str(log), "yes" if peer_exits else "no"])
     entered, cleaned = asyncio.Event(), asyncio.Event()
     usages = []
@@ -1497,14 +1497,14 @@ async def test_pause_after_tool_commit_preserves_durable_coordination(tmp_path, 
     from formal_geyser.coordination.runtime import WorkerRunner
 
     hub, command, run = await _runtime_project(tmp_path, file_submission=action == "submit")
-    hub.config.codex.version = "0.167.2"
+    hub.config.codex.version = "0.177.3"
     script = tmp_path / "committed_tool_peer.py"
     script.write_text(LONG_TOOL_PEER, encoding="utf-8")
     log = tmp_path / "committed_tool.jsonl"
     entered, committed = asyncio.Event(), asyncio.Event()
     activation = None
     runner = WorkerRunner(hub, lambda: CodexHarness(
-        CodexConfig(version="0.167.2", stop_grace_seconds=0.4),
+        CodexConfig(version="0.177.3", stop_grace_seconds=0.4),
         command=[sys.executable, "-u", str(script), str(log), "no"]))
 
     provider = await command("task.publish", {"contract": {
@@ -1571,7 +1571,7 @@ async def test_pause_after_tool_commit_preserves_durable_coordination(tmp_path, 
 async def test_repeated_turn_cancellation_does_not_interrupt_tool_cleanup(tmp_path):
     script = tmp_path / "repeated_cancel_peer.py"
     script.write_text(LONG_TOOL_PEER, encoding="utf-8")
-    harness = CodexHarness(CodexConfig(version="0.167.2", stop_grace_seconds=0.5),
+    harness = CodexHarness(CodexConfig(version="0.177.3", stop_grace_seconds=0.5),
                            command=[sys.executable, "-u", str(script), str(tmp_path / "repeated.jsonl"), "no"])
     entered, cleaning, finish_cleanup, cleaned = (asyncio.Event() for _ in range(4))
 
@@ -1613,7 +1613,7 @@ for line in sys.stdin:
         file.write(json.dumps(message) + '\\n')
     method = message.get('method')
     if method == 'initialize':
-        result = {'userAgent': 'Codex Desktop/0.167.2'}
+        result = {'userAgent': 'Codex Desktop/0.177.3'}
     elif method == 'thread/resume':
         params = message['params']
         thread = {'id': params['threadId']}
@@ -1625,7 +1625,7 @@ for line in sys.stdin:
     print(json.dumps({'id': message['id'], 'result': result}), flush=True)
 """, encoding="utf-8")
     log = tmp_path / "requests.jsonl"
-    harness = CodexHarness(CodexConfig(version="0.167.2", max_frame_bytes=4096, stop_grace_seconds=0.3),
+    harness = CodexHarness(CodexConfig(version="0.177.3", max_frame_bytes=4096, stop_grace_seconds=0.3),
                            command=[sys.executable, "-u", str(script), str(log)])
     try:
         session = await harness.open(workspace=tmp_path, thread_id="existing-thread",

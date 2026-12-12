@@ -44,7 +44,7 @@ for line in sys.stdin:
     msg=json.loads(line)
     with log.open('a',encoding='utf-8') as stream: stream.write(json.dumps(msg)+'\n')
     method=msg.get('method'); p=msg.get('params',{})
-    if method=='initialize': emit({'id':msg['id'],'result':{'userAgent':'codex-cli/0.167.2'}})
+    if method=='initialize': emit({'id':msg['id'],'result':{'userAgent':'codex-cli/0.177.3'}})
     elif method in ('thread/start','thread/resume'):
         thread=p.get('threadId','original')
         emit({'id':msg['id'],'result':{'thread':{'id':thread},'model':'fake'}})
@@ -139,7 +139,7 @@ async def command(hub, name, payload=None):
 
 
 async def test_success_continues_original_thread_and_recruitment_helper_never_becomes_worker(tmp_path):
-    initialize(tmp_path, ProjectConfig())
+    initialize(tmp_path, ProjectConfig(team_mode="two-worker"))  # A first turn's recruitment decision.
     hub = Hub(tmp_path)
     try:
         task = await command(hub, "task.publish", {"contract": {"title": "Synthetic task", "objective": "Exercise coordination", "acceptance_policy": "general.peer@1", "payload": {}}})

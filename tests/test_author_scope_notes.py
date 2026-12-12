@@ -53,6 +53,8 @@ def scoped_candidate(proof_case, lean_service, kind="statement"):
 @pytest.mark.parametrize("kind", ["definition", "statement"])
 async def test_scope_notes_survive_original_validation(proof_case, lean_service, kind):
     hub, task, artifact = scoped_candidate(proof_case, lean_service, kind)
+    lean_service.config.replay_definitions = kind != "definition"
+    lean_service.config.replay_statements = kind != "statement"
     original = deepcopy(artifact)
     report = await validate_metadata(hub, task, artifact)
     assert report.verdict == "accepted", report.details
@@ -61,6 +63,8 @@ async def test_scope_notes_survive_original_validation(proof_case, lean_service,
     assert report.details["peer_review_required"]
     assert not report.details["proof_accepted"]
     assert report.details["compilation"]["ok"]
+    assert report.details["compilation"]["kernel_replay_requested"] is False
+    assert report.details["inspection"]["ok"] and not lean_service.runner.replays
     assert artifact == original
 
 

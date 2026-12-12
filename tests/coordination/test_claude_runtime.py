@@ -72,6 +72,13 @@ def test_settings_confine_writes_and_never_reach_local_services(tmp_path):
     assert "WebFetch(domain:*)" not in named["permissions"]["allow"]
 
 
+def test_a_long_command_output_is_saved_to_a_file_sooner_than_by_default(tmp_path):
+    # Claude Code gives the path and a preview once the output passes this many characters
+    # (30,000 when nothing is set; it accepts 4,000 to 128,000).
+    worker = settings_for(workspace=tmp_path / "work", home=tmp_path / "home", allowed_domains=["*"])
+    assert worker["bashOutputMaxChars"] == 20000
+
+
 @pytest.mark.parametrize("release,interop,missing,expected", [
     ("4.4.0-19041-Microsoft", False, (), "WSL 2"),
     ("6.18.33.2-microsoft-standard-WSL2", True, (), "interop"),
@@ -713,12 +720,91 @@ def test_steering_is_not_offered():
     assert not callable(getattr(ClaudeHarness(ClaudeConfig(home="/tmp/claude")), "steer", None))
 
 
-async def test_a_claude_session_is_always_a_workers_own_session(tmp_path):
-    # Decisions run on Codex; a read-only or answer-schema session never starts on Claude.
-    for options in ({"read_only": True}, {}):
+DECISION_SCHEMA = {"type": "object", "additionalProperties": False, "required": ["worker"],
+                   "properties": {"worker": {"type": ["string", "null"], "enum": ["Worker 3", "Worker 17", None]}}}
+
+
+async def test_a_read_only_claude_session_is_a_decision_and_nothing_else_has_a_schema(tmp_path):
+    # A decision is read-only, new, without tools, and has its answer's schema before it opens;
+    # a worker's session is none of these. Nothing starts for any other combination.
+    schema = DECISION_SCHEMA
+    for options, chosen, expected in (
+            ({"read_only": True, "thread_id": None, "tools": []}, None, "is a decision"),
+            ({"read_only": True, "thread_id": "5b6b2cb3-64d6-4b0c-8d0b-3f8f2d8d6f11", "tools": []}, schema, "is a decision"),
+            ({"read_only": True, "thread_id": None, "tools": dynamic_tools()}, schema, "is a decision"),
+            ({"thread_id": None, "tools": dynamic_tools()}, schema, "Only a decision's")):
         harness = ClaudeHarness(ClaudeConfig(home=str(tmp_path / "claude")))
-        if not options:
-            harness.set_turn_options(output_schema={"type": "object"})
-        with pytest.raises(RuntimeError, match="decisions run on Codex"):
-            await harness.open(workspace=tmp_path / "work", thread_id=None, tools=[], instructions="", **options)
+        if chosen is not None:
+            harness.set_turn_options(output_schema=chosen)
+        with pytest.raises(RuntimeError, match=expected):
+            await harness.open(workspace=tmp_path / "work", instructions="", **options)
         assert harness.host is None
+
+
+def test_a_decisions_settings_allow_its_answer_and_nothing_else(tmp_path):
+    decision = settings_for(workspace=tmp_path / "work", home=tmp_path / "home", allowed_domains=["*"], decision=True)
+    assert decision["permissions"]["allow"] == [claude_bridge.ANSWER_TOOL]
+    assert decision["permissions"]["defaultMode"] == "dontAsk" and decision["sandbox"]["enabled"]
+    assert f"Read(//{(tmp_path / 'home' / '.credentials.json').as_posix().lstrip('/')})" in decision["permissions"]["deny"]
+
+
+async def test_the_bridge_starts_a_decision_without_tools_and_with_its_schema(tmp_path, monkeypatch):
+    (tmp_path / "work").mkdir()
+    bridge, home, opened = await _bridge(tmp_path, monkeypatch, scenario="decision", tools=[], decision=True,
+                                         outputSchema=DECISION_SCHEMA, instructions="Decide.", model="claude-haiku-5-5")
+    options = fake.STATE["clients"][-1].options
+    # No built-in tool, no TaskHub tool, only the answer allowed; the instructions are the whole
+    # system prompt, not an addition to Claude Code's own.
+    assert (options.tools, options.allowed_tools, options.mcp_servers) == ([], [claude_bridge.ANSWER_TOOL], {})
+    assert options.system_prompt == "Decide."
+    assert options.output_format == {"type": "json_schema", "schema": DECISION_SCHEMA}
+    assert json.loads(options.settings)["permissions"]["allow"] == [claude_bridge.ANSWER_TOOL]
+    assert read_session(home, opened["thread"]["id"])["tools"] == []
+    await _turn(bridge, "Who takes the task?")
+    messages = [params["item"] for method, params in bridge.peer.notifications
+                if method == "item/completed" and params["item"].get("type") == "agentMessage"]
+    # What the model wrote beside its answer stays visible; the answer is the turn's final message.
+    assert [message.get("phase") for message in messages] == [None, "finalAnswer"]
+    assert json.loads(messages[-1]["text"]) == {"worker": "Worker 17"}
+    methods = bridge.peer.methods()
+    assert methods.index("turn/completed") > max(index for index, method in enumerate(methods)
+                                                 if method == "item/completed")
+    # The scenario asked for Bash too: the hook refused it, and let the answer through.
+    assert fake.STATE["decision_hooks"]["Bash"]["hookSpecificOutput"]["permissionDecision"] == "deny"
+    assert fake.STATE["decision_hooks"][claude_bridge.ANSWER_TOOL] == {}
+
+
+@pytest.mark.parametrize("params,expected", [
+    ({"decision": True, "tools": []}, "A decision is a new session"),  # No schema.
+    ({"decision": True, "outputSchema": DECISION_SCHEMA}, "A decision is a new session"),  # With TaskHub's tools.
+    ({"outputSchema": DECISION_SCHEMA}, "Only a decision's session"),
+])
+async def test_the_bridge_refuses_a_schema_or_tools_where_they_do_not_belong(tmp_path, monkeypatch, params, expected):
+    with pytest.raises(BridgeError, match=expected):
+        await _bridge(tmp_path, monkeypatch, **params)
+
+
+async def test_a_decision_through_the_harness_ends_with_the_answer_alone(tmp_path):
+    harness = _harness(tmp_path, "decision")
+    harness.config = harness.config.model_copy(update={"model": "claude-haiku-5-5", "effort": "medium"})
+    harness.set_turn_options(output_schema=DECISION_SCHEMA)
+    session = await harness.open(workspace=tmp_path / "decision-workspace", thread_id=None, tools=[],
+                                 instructions="Decide.", read_only=True)
+    samples = []
+
+    async def on_tool(name, arguments, call_id):
+        raise AssertionError("A decision has no TaskHub tool")
+
+    async def on_usage(sample):
+        samples.append(sample)
+
+    async def ignore(*_):
+        return None
+    harness.set_turn_options(output_schema=DECISION_SCHEMA, client_input_id="input-1")
+    outcome = await harness.run_turn("Who takes the task?", on_tool=on_tool, on_usage=on_usage, on_started=ignore)
+    assert outcome.status == "completed" and outcome.process_quiet and harness.process_quiet
+    # The answer alone is the final output, whatever else the model wrote.
+    assert json.loads(outcome.final_output) == {"worker": "Worker 17"}
+    assert "Worker 17 did this before." in outcome.visible_output
+    assert samples[-1]["totalTokens"] == 45
+    assert read_session(Path(harness.config.home), session.thread_id)["tools"] == []

@@ -12,6 +12,8 @@ from typing import Any
 from .files import ScopedFiles
 from .handoff import TASK_DIRECTORY, HandoffCheck
 
+# A file larger than this is listed without its number of lines.
+SIZED_BYTES = 4_000_000
 REASONS = {"idle": "the conversation had been idle", "context": "the conversation's context grew large",
            "instructions": "your standing instructions changed",
            "handoff": "an earlier conversation ended and left your handoff file",
@@ -41,6 +43,32 @@ def wait_text(predicate: dict[str, Any]) -> str:
                      "declared it, otherwise its decision")
     joined = (" or " if predicate.get("mode") == "any" else " and ").join(parts)
     return joined or "the condition recorded with the pause"
+
+
+def with_sizes(workspace: Path, files: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    """The files of a history digest, each text file of the workspace with its number of lines,
+    so that its reader can tell a file to open in part from one to read whole. A file outside
+    the workspace, a binary one and one that cannot be read stay as they are. It reads files:
+    call it off the event loop."""
+    root = workspace.resolve()
+    sized = []
+    for item in files:
+        entry = dict(item)
+        try:
+            target = (root / str(item["path"])).resolve()
+            if target.is_relative_to(root) and target.is_file() and target.stat().st_size <= SIZED_BYTES:
+                body = target.read_bytes()
+                if b"\0" not in body[:8192]:
+                    entry["lines"] = body.count(b"\n") + (1 if body and not body.endswith(b"\n") else 0)
+        except (KeyError, OSError, ValueError):
+            pass
+        sized.append(entry)
+    return sized
+
+
+def _file_line(item: dict[str, Any]) -> str:
+    size = f", {item['lines']:,} lines" if isinstance(item.get("lines"), int) else ""
+    return f"- `{item['path']}` ({item['use']}{size})"
 
 
 def render(*, state: dict[str, Any], history: dict[str, Any], reason: str, mode: str,
@@ -92,8 +120,9 @@ def render(*, state: dict[str, Any], history: dict[str, Any], reason: str, mode:
         if checkpoint.get("next_action"):
             lines += ["Next action: " + checkpoint["next_action"], ""]
     if history.get("files"):
-        lines += ["## Files the earlier conversation worked with (most recent first)", ""]
-        lines += [f"- `{item['path']}` ({item['use']})" for item in history["files"]]
+        lines += ["## Files the earlier conversation worked with (most recent first)", "",
+                  "For lookup: open the part of a file that a step needs, by a search or a line range.", ""]
+        lines += [_file_line(item) for item in history["files"]]
         lines.append("")
     if history.get("replies"):
         lines += ["## Its last replies", ""]

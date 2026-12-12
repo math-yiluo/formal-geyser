@@ -59,6 +59,8 @@ async def project(hub):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operator_pause", [False, True])
 async def test_failed_root_finalization_rolls_back_only_its_own_drain(case, operator_pause):
+    """Task 0's drain is its own, as any task's: a failed
+    finalization restores Task 0's worker alone."""
     hub, root, run, author = case
     other_task = await publish(hub, "Retain other work")
     other = await claim(hub, other_task, run)
@@ -71,9 +73,14 @@ async def test_failed_root_finalization_rolls_back_only_its_own_drain(case, oper
         await command(hub, "run.pause", {"run_id": run["id"]})
     await command(hub, "artifact.withdraw", {"artifact_id": artifact_id, "reason": "Evidence invalidated during drain"})
     await quiet(hub, author)
-    assert (await project(hub))["state"] == "shutting_down"
-    await quiet(hub, other)
     assert (await project(hub))["state"] == "running"
+    drain = await hub.db.call(lambda c: c.execute(
+        "SELECT state FROM completion_drains WHERE declaration_id=?", (completion["id"],)).fetchone()[0])
+    assert drain == "rolled_back"
+    # The other turn was never asked to stop; it ends as an ordinary turn.
+    assert not await hub.db.call(lambda c: c.execute(
+        "SELECT 1 FROM attempt_stop_requests WHERE attempt_id=?", (other["id"],)).fetchone())
+    await hub.ordinary_turn_completed(other["worker_id"], other["id"])
     assert (await hub.run(run["id"]))["state"] == ("paused" if operator_pause else "running")
     assert (await hub.task(root["id"]))["state"] != "done"
     assert path.read_text(encoding="utf-8") == "Preserve unfinished work"
@@ -167,7 +174,8 @@ async def pending_decision(hub, run, title):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("recover_result", [False, True])
-async def test_last_helper_reconciliation_finishes_valid_root_shutdown(case, recover_result):
+async def test_a_decision_under_way_when_task_0_closes_is_reconciled_as_usual(case, recover_result):
+    """Task 0's completion shuts nothing down, so a decision under way then is reconciled as usual."""
     hub, task, run, author = case
     artifact_id = await accepted(hub, author, run)
     helper = await pending_decision(hub, run, "Pool opportunity")
@@ -175,14 +183,16 @@ async def test_last_helper_reconciliation_finishes_valid_root_shutdown(case, rec
     completion = await declaration(hub, task, author, [artifact_id])
     await finalize(hub, completion, author)
     await quiet(hub, author)
-    await hub.helper_uncertain(helper["id"], "Interrupted during drain", inference_uncertain=False)
-    assert (await project(hub))["state"] == "shutting_down"
+    assert (await hub.task(task["id"]))["state"] == "done"
+    await hub.helper_uncertain(helper["id"], "Interrupted while Task 0 closed", inference_uncertain=False)
     payload = {"intent_id": helper["id"], "process_confirmed_stopped": True, "reason": "Synthetic helper has stopped"}
     if recover_result:
         payload["result"] = {"decision": {"worker": None}}
-    await command(hub, "helper.reconcile", payload)
-    assert (await project(hub))["state"] == "stopped"
-    assert (await hub.run(run["id"]))["state"] == "stopped"
+    reconciled = await command(hub, "helper.reconcile", payload)
+    # A retained answer is committed later; without one the decision is asked again.
+    assert reconciled["state"] == ("running" if recover_result else "cancelled")
+    assert (await project(hub))["state"] == "running"
+    assert (await hub.run(run["id"]))["state"] == "running"
 
 
 @pytest.mark.asyncio
@@ -201,7 +211,6 @@ async def test_failed_root_drain_preserves_helper_accounting_hold(case, root_alr
     if not root_already_closed:
         await quiet(hub, author)
     await hub.helper_uncertain(helper["id"], "Native usage outcome is uncertain", inference_uncertain=True)
-    assert (await project(hub))["state"] == "shutting_down"
     reconciled = await command(hub, "helper.reconcile", {"intent_id": helper["id"],
                                "process_confirmed_stopped": True, "reason": "Execution stopped; accounting remains held"})
     assert not reconciled["inference_uncertain"]
@@ -276,9 +285,9 @@ async def test_failed_root_drain_does_not_override_new_preflight_hold(case):
     await command(hub, "artifact.withdraw", {"artifact_id": artifact_id, "reason": "Invalidate provisional root completion"})
     await quiet(hub, author)
     held = await hub.worker(other["worker_id"])
-    # Held while the completed root paused the run: no failure, so its saved work simply waits,
-    # and the reopened run admits it again.
-    assert held["state"] == "idle" and held["work_intention"] == "working" and held["active_attempt"] is None
+    # Task 0's closing pauses nothing: the hold is an ordinary one, and Task 0's rollback leaves
+    # it alone.
+    assert held["state"] == "recovery_required" and held["active_attempt"] is None
     assert (await hub.run(run["id"]))["state"] == "running"
     assert (await project(hub))["state"] == "running"
 
@@ -334,10 +343,9 @@ async def test_completed_evidence_loss_keeps_history_and_creates_claimable_repai
     assert repair["acceptance_conditions"]["repair-original:objective"] == task["contract"]["objective"]
     assert repair["contract"]["inputs"] == repair["contract"]["requirements"] == []
     assert not await hub.db.call(lambda c: hub._available_artifact(c, artifact_id))
-    if completed_root:
-        assert (await project(hub))["state"] == "stopped"
-        assert (await hub.run(run["id"]))["state"] == "stopped"
-        run = await command(hub, "run.start")
+    # Task 0's completion stops nothing: no new run is needed here.
+    assert (await project(hub))["state"] == "running"
+    assert (await hub.run(run["id"]))["state"] == "running"
     assigned = await claim(hub, repair, run)
     assert assigned["task_id"] == repair["id"]
     with pytest.raises(HubError) as incomplete:
@@ -484,16 +492,20 @@ async def test_completion_requirements_propagate_without_artifact_dependency_edg
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("operation", ["artifact.accept", "task.retire", "task.complete.feedback_unavailable",
-                                      "task.complete.cancel", "review.reassign", "continuation.resume", "interruption.resume"])
-async def test_forbidden_role_is_rejected_before_inspecting_mutation_target(tmp_path_factory, operation):
+@pytest.mark.parametrize("operation,role", [
+    ("artifact.accept", Role.WORKER), ("task.complete.feedback_unavailable", Role.WORKER),
+    ("task.complete.cancel", Role.WORKER), ("review.reassign", Role.WORKER), ("continuation.resume", Role.WORKER),
+    ("interruption.resume", Role.WORKER),
+    # A worker may retire a task it published, which is decided at the task; no other role may.
+    ("task.retire", Role.RUNNER), ("task.retire", Role.VALIDATOR)])
+async def test_forbidden_role_is_rejected_before_inspecting_mutation_target(tmp_path_factory, operation, role):
     path = tmp_path_factory.mktemp("az")
     initialize(path, ProjectConfig())
     hub = Hub(path)
     try:
         with pytest.raises(HubError) as failure:
             await command(hub, operation, {"task_id": "invented", "artifact_id": "invented",
-                          "declaration_id": "invented"}, Actor(role=Role.WORKER))
+                          "declaration_id": "invented"}, Actor(role=role))
         assert failure.value.status == 403 and failure.value.code == "FORBIDDEN"
     finally:
         await hub.close()

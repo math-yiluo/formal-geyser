@@ -1,15 +1,19 @@
 """Lake-backed proof admission retains immutable targets and independent peer review."""
 
+from contextlib import asynccontextmanager
 from copy import deepcopy
 
 import pytest
 
+from formal_geyser.tooling import LeanTooling
 from formal_geyser.verification import ProofVerifier
 from tests.conftest import FakeRunner
 
 
-async def test_lake_proof_evidence(proof_case, lean_service):
+@pytest.mark.parametrize("replay", [True, False])
+async def test_lake_proof_evidence(proof_case, lean_service, replay):
     hub, task, artifact = proof_case
+    lean_service.config.replay_proofs = replay
     runner = lean_service.runner = FakeRunner()
     report = await ProofVerifier().validate(hub, task, artifact)
     assert report.verdict == "accepted", report.details
@@ -23,11 +27,29 @@ async def test_lake_proof_evidence(proof_case, lean_service):
     # One official check builds the frozen snapshot and inspects the theorem against its statement.
     [spec] = lean_service.specs
     assert (spec.lane, spec.label) == ("official", "Proof candidate candidate-1")
-    assert (spec.request.snapshot, spec.request.kernel_replay) == (artifact["snapshot"], True)
+    assert (spec.request.snapshot, spec.request.kernel_replay) == (artifact["snapshot"], replay)
+    assert report.details["compilation"]["kernel_replay_requested"] is replay
+    assert ("kernel_replay" in report.details["compilation"]) is replay
     assert [item.model_dump() for item in spec.request.inspections] == [
         {"module": "Candidate", "declaration": "Candidate.target", "statement": "Baseline.target"}]
     inspection = report.details["candidate_inspection"]
     assert (inspection["module"], inspection["declaration"]) == ("Candidate", "Candidate.target")
+
+
+async def test_required_replay_without_evidence_cannot_accept_a_compiled_proof(proof_case, monkeypatch):
+    original = LeanTooling.compilation
+
+    @asynccontextmanager
+    async def missing(self, *args, **kwargs):
+        async with original(self, *args, **kwargs) as report:
+            report.pop("kernel_replay", None)
+            yield report
+
+    monkeypatch.setattr(LeanTooling, "compilation", missing)
+    report = await ProofVerifier().validate(*proof_case)
+    assert report.verdict == "unavailable"
+    assert report.details["compilation"]["kernel_replay_requested"] is True
+    assert not report.details["proof_accepted"]
 
 
 @pytest.mark.parametrize(
@@ -55,6 +77,7 @@ async def test_required_approval_is_retained(proof_case):
 )
 async def test_compilation_alone_cannot_bypass_target_checks(proof_case, lean_service, mutation):
     hub, task, artifact = proof_case
+    lean_service.config.replay_proofs = False
 
     def mutate(metadata, _):
         if metadata["module"] == "Candidate":

@@ -20,7 +20,7 @@ from formal_geyser.coordination.runtime import (
 from formal_geyser.coordination.runtime.helpers import INVITATION
 from formal_geyser.coordination.runtime.tools import operation_tools
 from tests.coordination.gateway_helpers import file_arguments
-from tests.coordination.lifecycle_helpers import record_saved_turn, select_review
+from tests.coordination.lifecycle_helpers import record_saved_turn, select_review, two_workers
 from tests.coordination.publication_helpers import (
     FileHarness,
     file_payload,
@@ -131,6 +131,7 @@ async def test_review_starts_in_its_own_conversation_and_retires_without_source_
 
 async def test_recruitment_helper_opens_once_and_successful_admission_consumes_it(collaborative):
     hub, host, run = collaborative
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     first_harness = ScriptedHarness([ScriptedTurn([])])
     first = await WorkerRunner(hub, lambda: first_harness).run_once(run["id"])
     intent = (await hub.due_recruitment_intents(run["id"]))[0]
@@ -264,6 +265,7 @@ async def test_native_leave_requires_membership_and_reviewer_cannot_withdraw_or_
 
 async def test_busy_team_review_gets_a_new_reviewer_without_interrupting_its_work(collaborative):
     hub, task, run = collaborative
+    await two_workers(hub)  # The team forms through the first turn's recruitment decision.
     initial = await WorkerRunner(hub, lambda: ScriptedHarness([ScriptedTurn([])])).run_once(run["id"])
     author_id = initial["worker_id"]
     intent = (await hub.due_recruitment_intents(run["id"]))[0]

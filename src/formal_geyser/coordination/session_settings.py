@@ -1,9 +1,10 @@
 """What a new conversation starts with: its backend, model and effort.
 
-The operator chooses a model and effort for workers on each backend, for reviewers and for the
-Integrator (on Codex), the backend of the next new worker, and the backend an existing worker
-moves to, and each account's number of concurrent sessions. Every model, effort and backend
-choice applies only to conversations that begin after it. A role's new model and effort reach
+The operator chooses a model and effort for workers, for reviewers and for the Integrator on
+each backend, the backend of the next new worker, the backend an existing worker moves to, the
+backend of each other role (reviewers, the Integrator, the Dispatcher, the Waker:
+runtime.set_role_backend), and each account's number of concurrent sessions. Every model, effort
+and backend choice applies only to conversations that begin after it. A role's new model and effort reach
 the new conversations of workers that already exist only when the operator applies them to
 existing workers; otherwise each of those keeps, for its new conversations on that backend,
 what they started with until then (worker_kept_models). The operator may also choose one
@@ -14,9 +15,22 @@ backend, model and effort it began with for as long as it is continued, after an
 too. A worker that asked to move to the other backend is admitted only on that account: its
 next session waits for a free, unheld session there, and that activation continues its task in
 a new conversation on it (a rotation, reason `backend`), not first in its old conversation.
-While records bound to the old conversation are unsettled (_switch_blocked) it waits; it never
-takes another session on the account it leaves. A worker between conversations moves at once,
+While records bound to the old conversation are unsettled (_switch_blocked) it waits; it takes
+no other session on the account it leaves. A turn of it that was interrupted and parked is the
+exception: that resumes where the worker is, in its own conversation, and the worker moves at its
+next activation (_admission_backend). A worker between conversations moves at once,
 and a new task is given to a worker that waits to move only when its new account has a session.
+A role other than the workers' has one backend for all of it (role_backends; Codex until the
+operator chooses). A new reviewer starts on its role's: each review has a reviewer of its own,
+so the reviews that begin after the choice run there, and a reviewer that exists keeps the
+backend it started on. The Dispatcher's and the Waker's decisions are each a conversation of
+their own, so the next one runs there. The Integrator follows its role's: between turns it moves
+at once (its conversation ends and its next turn begins a new one on the other account, in the
+batch it has in hand, whose state batch_status gives it); while a turn of it runs it asks to move
+and does so when its next batch begins, which starts a new conversation anyway.
+worker.select_backend on the Integrator is the same choice made at once, refused while it cannot
+move. A role is held with its backend's account: no role falls back to
+the other account.
 
 No role takes another's model or effort, and none has a default: each is chosen in project.toml
 or by the operator, and a run starts only once every role has both (Hub._require_choices).
@@ -53,10 +67,25 @@ CREATE TABLE IF NOT EXISTS worker_model_choices(
  worker_id TEXT NOT NULL REFERENCES workers(id),
  backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),
  model TEXT NOT NULL,effort TEXT NOT NULL,chosen_at INTEGER NOT NULL,PRIMARY KEY(worker_id,backend));
+CREATE TABLE IF NOT EXISTS role_backends(
+ role TEXT PRIMARY KEY CHECK(role IN ('review','integrator','dispatcher','waker')),
+ backend TEXT NOT NULL CHECK(backend IN ('codex','claude')),updated_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS claude_decision_models(
+ role TEXT PRIMARY KEY CHECK(role IN ('dispatcher','waker')),
+ model TEXT NOT NULL,effort TEXT NOT NULL,updated_at INTEGER NOT NULL);
 """
-# Each role has its own choice; reviewers and the Integrator run on Codex.
+# Each role has its own choice on each backend.
 ROLES = {"ordinary": "worker", "review": "review", "integrator": "integrator"}
-ROLE_BACKENDS = {"worker": BACKENDS, "review": ("codex",), "integrator": ("codex",)}
+ROLE_BACKENDS = {"worker": BACKENDS, "review": BACKENDS, "integrator": BACKENDS}
+# The roles with one backend for the whole role (role_backends), a worker kind each: whose model
+# and effort it is, in words, and the command that chooses them. role_models holds the reviewers'
+# and the Integrator's; the Dispatcher's and the Waker's on Codex are decision_preferences and
+# waker_preferences (or project.toml), on Claude claude_decision_models.
+BACKEND_ROLES = {"review": ("the reviewers'", "runtime.set_role_model"),
+                 "integrator": ("the Integrator's", "runtime.set_role_model"),
+                 "dispatcher": ("the Dispatcher's", "runtime.set_decision_model"),
+                 "waker": ("the Waker's", "runtime.set_waker_model")}
+DECISION_ROLES = ("dispatcher", "waker")
 ROLE_EFFORT_KEYS = {"review": "review_effort", "integrator": "integrator_effort"}
 # Codex lists each model's efforts in its catalog; Claude Code takes these.
 CODEX_EFFORT = re.compile(r"[a-z]{1,20}")
@@ -120,6 +149,8 @@ class SessionSettings:
         _end_rotation: Any
         _ready_rotation: Any
         _release_conversation: Any
+        _decision_preferences: Any
+        _waker_preferences: Any
 
     _session_limits: tuple[float, dict[str, int]] | None = None
 
@@ -140,9 +171,14 @@ class SessionSettings:
 
     def _configured_role(self, kind: str, backend: str) -> dict:
         """What project.toml chooses for this role on this backend: workers in [codex] or
-        [claude], reviewers in [reviewers], the Integrator in [integrator] (or review_effort and
-        integrator_effort in the backend's section). None for what it leaves open."""
+        [claude], reviewers in [reviewers], the Integrator in [integrator] (or the older
+        review_effort and integrator_effort). None for what it leaves open. [reviewers] and
+        [integrator] name Codex models: on Claude a reviewer and the Integrator have only
+        [claude]'s review_effort and integrator_effort, and their models are the operator's to
+        choose."""
         config = self.config.backend_config(backend)
+        if kind in ("review", "integrator") and backend != "codex":
+            return {"model": None, "effort": config.effort_for(kind)}
         if kind in ("review", "integrator"):
             section = self.config.reviewers if kind == "review" else self.config.integrator
             return {"model": section.model, "effort": section.effort or config.effort_for(kind)}
@@ -194,12 +230,78 @@ class SessionSettings:
         from .runtime.claude import claude_unavailable
         return claude_unavailable(self.config.claude) is None
 
+    def _role_backend(self, c, role: str) -> str:
+        """The backend of a role that has one for all of it: where a new reviewer starts, where
+        the Integrator runs (a new one starts there; the present one follows, _integrator_follows)
+        and where the Dispatcher's or the Waker's decisions run. The operator's choice
+        (runtime.set_role_backend), else Codex."""
+        row = c.execute("SELECT backend FROM role_backends WHERE role=?", (role,)).fetchone()
+        return row["backend"] if row is not None else "codex"
+
+    def _role_backends(self, c) -> dict:
+        saved = {row["role"]: row["backend"] for row in c.execute("SELECT role,backend FROM role_backends")}
+        return {role: {"backend": saved.get(role, "codex"), "source": "operator" if role in saved else None}
+                for role in BACKEND_ROLES}
+
+    def _record_role_backend(self, c, role: str, backend: str | None) -> None:
+        """Record a role's backend (None: no choice, which is Codex)."""
+        previous = self._role_backend(c, role)
+        if backend is None:
+            c.execute("DELETE FROM role_backends WHERE role=?", (role,))
+        else:
+            c.execute("INSERT INTO role_backends(role,backend,updated_at) VALUES(?,?,?) ON CONFLICT(role) "
+                      "DO UPDATE SET backend=excluded.backend,updated_at=excluded.updated_at",
+                      (role, backend, self.clock()))
+        current = self._role_backend(c, role)
+        if current != previous:
+            self._event(c, "runtime.role_backend_selected", "runtime",
+                        {"role": role, "backend": current, "previous": previous})
+
+    def _decision_choice(self, c, role: str, backend: str | None = None) -> dict:
+        """The Dispatcher's or the Waker's model and effort on `backend` (None: the one its
+        decisions run on now): on Codex the operator's or project.toml's, on Claude the operator's.
+        None for what nobody chose."""
+        backend = backend or self._role_backend(c, role)
+        if backend == "codex":
+            chosen = self._decision_preferences(c) if role == "dispatcher" else self._waker_preferences(c)
+            return {"backend": backend, "model": chosen["model"], "effort": chosen["effort"],
+                    "source": chosen["source"]}
+        row = c.execute("SELECT model,effort FROM claude_decision_models WHERE role=?", (role,)).fetchone()
+        return {"backend": backend, "model": row["model"] if row else None,
+                "effort": row["effort"] if row else None, "source": "operator" if row else None}
+
+    async def decision_session(self, role: str) -> dict:
+        """The backend, model and effort a decision of the Dispatcher or the Waker starts with now."""
+        return await self.db.read(lambda c: self._decision_choice(c, role))
+
+    def _claude_decision_models(self, c) -> dict:
+        return {role: {key: value for key, value in self._decision_choice(c, role, "claude").items()
+                       if key != "backend"} for role in DECISION_ROLES}
+
+    def _set_claude_decision_model(self, c, role: str, p: dict) -> dict:
+        """The Dispatcher's or the Waker's model and effort on Claude, for decisions started from
+        now on (the backend "claude" of runtime.set_decision_model and runtime.set_waker_model)."""
+        model, effort = p.get("model"), p.get("effort")  # Both chosen: neither has a default.
+        if not _model_name(model):
+            raise HubError("INVALID_INPUT", "Expected a model name", 422)
+        if not _effort_level("claude", effort):
+            raise HubError("INVALID_INPUT", "Expected effort low, medium, high, xhigh or max", 422)
+        c.execute("INSERT INTO claude_decision_models(role,model,effort,updated_at) VALUES(?,?,?,?) "
+                  "ON CONFLICT(role) DO UPDATE SET model=excluded.model,effort=excluded.effort,"
+                  "updated_at=excluded.updated_at", (role, model, effort, self.clock()))
+        self._event(c, "runtime.decision_model_selected" if role == "dispatcher" else "runtime.waker_model_selected",
+                    "runtime", {"model": model, "effort": effort, "backend": "claude"})
+        return {key: value for key, value in self._decision_choice(c, role, "claude").items() if key != "backend"}
+
     def _missing_role_choices(self, c) -> list[str]:
-        """The worker, reviewer and Integrator choices still to make, in words."""
-        roles = [("Workers on Codex", "ordinary", "codex"), ("Reviewers", "review", "codex"),
-                 ("The Integrator", "integrator", "codex")]
+        """The worker, reviewer and Integrator choices still to make, in words: a reviewer's and
+        the Integrator's on the backend of their role."""
+        roles = [("Workers on Codex", "ordinary", "codex")]
         if self._claude_workers_possible():
-            roles.insert(1, ("Workers on Claude", "ordinary", "claude"))
+            roles.append(("Workers on Claude", "ordinary", "claude"))
+        for label, kind in (("Reviewers", "review"), ("The Integrator", "integrator")):
+            backend = self._role_backend(c, kind)
+            roles.append((label if backend == "codex" else label + " on Claude", kind, backend))
         missing = []
         for label, kind, backend in roles:
             chosen = self._new_session_settings(c, kind, backend)
@@ -221,6 +323,15 @@ class SessionSettings:
         row = c.execute("SELECT " + SESSION_BACKEND + " FROM attempts a JOIN workers w ON w.id=a.worker_id "
                         "WHERE w.id=? AND a.ended_at IS NULL LIMIT 1", (worker_id,)).fetchone()
         return row[0] if row else None
+
+    def _session_backend(self, c, worker_id: str) -> str:
+        """The account a session of the worker runs on (SESSION_BACKEND): its own, or the one it
+        asked for once admission has prepared its move there. A hold on an account stops the
+        sessions that run on it, so a worker that moves is stopped by a hold on the account it
+        moves to and not by one on the account it leaves: that activation only writes the state
+        file and releases the old conversation there. Stopped by a hold on the
+        account it leaves, it would be admitted, held before it started and admitted again."""
+        return c.execute("SELECT " + SESSION_BACKEND + " FROM workers w WHERE w.id=?", (worker_id,)).fetchone()[0]
 
     def _switch_possible(self, c, worker_id: str, target: str, kind: str) -> bool:
         """Whether the worker can start a session on `target` now: not held and, for a worker,
@@ -248,8 +359,9 @@ class SessionSettings:
 
     def _switch_blocked(self, c, worker) -> str | None:
         """What keeps a worker that asked to move in its current conversation, and so on its
-        backend, for now: a parked interruption, which resumes in its own conversation; recovery;
-        or records bound to the conversation that must settle first (_rotation_blocked)."""
+        backend, for now: recovery; a parked interruption, which resumes in its own conversation
+        (for an ordinary worker admission resumes it there, _admission_backend); or records bound
+        to the conversation that must settle first (_rotation_blocked)."""
         if not worker["thread_id"]:
             return None
         if worker["state"] == "recovery_required":
@@ -259,17 +371,94 @@ class SessionSettings:
             return "interruption"
         return self._rotation_blocked(c, worker)
 
+    def _move_integrator(self, c, worker: dict, backend: str) -> dict:
+        """The Integrator moves to `backend` now, between turns: its conversation ends and its next
+        turn begins a new one there, in the batch it has in hand (batch_status tells the new
+        conversation where that batch stands, and a validated round is published as it is). On
+        worker.select_backend the move is made here or refused: while a turn of its runs, while
+        records bound to its conversation are unsettled (_switch_blocked), while the account it
+        would move to is held, and on Claude until the operator has chosen its model and effort
+        there. Its role's backend becomes the one it is on (role_backends), so a new Integrator
+        starts there too; runtime.set_role_backend is the choice that waits instead of being
+        refused (_integrator_follows)."""
+        if backend == worker["backend"]:
+            self._record_role_backend(c, "integrator", backend)
+            c.execute("DELETE FROM worker_backend_requests WHERE worker_id=?", (worker["id"],))
+            return {"worker_id": worker["id"], "backend": backend, "requested_backend": None}
+        if worker["active_attempt"] is not None:
+            raise HubError("INTEGRATOR_BUSY", "A turn of the Integrator is running; move it when that turn has ended", 409)
+        blocked = self._switch_blocked(c, worker)
+        if blocked:
+            raise HubError("INTEGRATOR_BUSY", "The Integrator's conversation cannot end yet: " + blocked, 409)
+        if backend == "claude":
+            from .runtime.claude import claude_unavailable
+            problem = claude_unavailable(self.config.claude)
+            if problem:
+                raise HubError("BACKEND_UNAVAILABLE", problem, 409)
+        hold = self._dispatch_holds(c).get(backend)
+        if hold is not None:
+            raise HubError("BACKEND_UNAVAILABLE", hold["message"], 409)
+        chosen = self._new_session_settings(c, "integrator", backend)
+        if not (chosen["model"] and chosen["effort"]):
+            raise HubError("CHOICE_REQUIRED", f"Choose the Integrator's model and effort on {backend} first "
+                           "(runtime.set_role_model)", 409)
+        self._record_role_backend(c, "integrator", backend)
+        self._integrator_request(c, worker, backend, now=True)
+        current = self._get(c, "workers", worker["id"])
+        return {"worker_id": worker["id"], "backend": current["backend"], "requested_backend": None}
+
+    def _integrator_request(self, c, worker: dict, backend: str, *, now: bool) -> None:
+        """Record that the Integrator moves to `backend`. `now`: nothing keeps it, so its
+        conversation ends here and it is on the other account at once. Otherwise the request
+        waits: its next batch begins a new conversation, before which the request is adopted if
+        that account can start a session then (_adopt_requested_backend)."""
+        c.execute("INSERT INTO worker_backend_requests(worker_id,backend,requested_at) VALUES(?,?,?) "
+                  "ON CONFLICT(worker_id) DO UPDATE SET backend=excluded.backend,requested_at=excluded.requested_at",
+                  (worker["id"], backend, self.clock()))
+        self._event(c, "worker.backend_requested", worker["id"], {"backend": backend, "current": worker["backend"]},
+                    worker_id=worker["id"])
+        if not now:
+            return
+        if worker["thread_id"]:
+            self._release_conversation(c, worker["id"], "backend_switch")  # It adopts the request.
+        else:
+            self._adopt_requested_backend(c, worker["id"])
+
+    def _integrator_follows(self, c, backend: str) -> None:
+        """The Integrator follows its role's backend (runtime.set_role_backend). Between turns,
+        with nothing bound to its conversation unsettled and that account not held, it moves at
+        once, as on worker.select_backend. While a turn of it runs, or something else keeps it, it
+        asks to move and does so when its next batch begins."""
+        for row in c.execute("SELECT id FROM workers WHERE kind='integrator' AND work_intention<>'retired' "
+                             "AND state<>'retired'").fetchall():
+            worker = self._get(c, "workers", row["id"])
+            if worker["backend"] == backend:
+                c.execute("DELETE FROM worker_backend_requests WHERE worker_id=?", (worker["id"],))
+                continue
+            free = (worker["active_attempt"] is None and self._switch_blocked(c, worker) is None
+                    and backend not in self._dispatch_holds(c))
+            self._integrator_request(c, worker, backend, now=free)
+
     def _admission_backend(self, c, worker_id: str, kind: str | None, backend: str) -> str | None:
         """The account an ordinary worker's next session needs: the backend it asked to move to,
-        else its own. A worker waiting to move never takes a session on the account it leaves: while
-        its current conversation keeps it there (_switch_blocked) it waits (None), and it moves once
-        that settles."""
+        else its own. A worker waiting to move takes no new session on the account it leaves:
+        while its current conversation keeps it there (_switch_blocked) it waits (None), and it
+        moves once that settles.
+
+        A parked interruption settles only by being resumed, and it resumes only in its own
+        conversation. Until then the worker's next session is that resume, on the account it is
+        on, as for a worker that did not ask to move; the request stays, and the worker moves at
+        its next activation. Made to wait (None), it would wait for itself: admission is what
+        resumes the interruption."""
         if kind != "ordinary":
             return backend
         row = c.execute("SELECT backend FROM worker_backend_requests WHERE worker_id=?", (worker_id,)).fetchone()
         if row is None or row["backend"] == backend:
             return backend
-        return None if self._switch_blocked(c, self._get(c, "workers", worker_id)) else row["backend"]
+        blocked = self._switch_blocked(c, self._get(c, "workers", worker_id))
+        if blocked == "interruption":
+            return backend
+        return None if blocked else row["backend"]
 
     def _prepare_backend_switch(self, c, worker_id: str, attempt_id: str) -> None:
         """Admission of a worker that moves: it moves now when there is no conversation to
@@ -299,8 +488,7 @@ class SessionSettings:
             if role not in ROLE_BACKENDS:
                 raise HubError("INVALID_INPUT", "Expected the worker, review or integrator role", 422)
             if backend not in ROLE_BACKENDS[role]:
-                raise HubError("INVALID_INPUT", "Reviewers and the Integrator run on Codex" if role != "worker"
-                               else "Expected the codex or claude backend", 422)
+                raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
             if model is not None and not _model_name(model):
                 raise HubError("INVALID_INPUT", "Expected a model name, or null for the project's", 422)
             if effort is not None and not _effort_level(backend, effort):
@@ -343,6 +531,31 @@ class SessionSettings:
                         {"role": role, "backend": backend, "model": model, "effort": effort,
                          "apply_to_existing": existing})
             return self._role_models(c)
+        if name == "runtime.set_role_backend":
+            role, backend = p.get("role"), p.get("backend")
+            if role not in BACKEND_ROLES:
+                raise HubError("INVALID_INPUT", "Expected the review, integrator, dispatcher or waker role; "
+                               "a worker has its own backend (worker.select_backend)", 422)
+            if backend is not None and backend not in BACKENDS:
+                raise HubError("INVALID_INPUT", "Expected the codex or claude backend, or null for no choice", 422)
+            target = backend or "codex"
+            if target == "claude":
+                from .runtime.claude import claude_unavailable
+                problem = claude_unavailable(self.config.claude)
+                if problem:
+                    raise HubError("BACKEND_UNAVAILABLE", problem, 409)
+            chosen = (self._decision_choice(c, role, target) if role in DECISION_ROLES
+                      else self._new_session_settings(c, role, target))
+            if not (chosen["model"] and chosen["effort"]):
+                whose, chooser = BACKEND_ROLES[role]
+                raise HubError("CHOICE_REQUIRED", f"Choose {whose} model and effort on {target} first ({chooser})", 409)
+            self._record_role_backend(c, role, backend)
+            if role == "integrator":
+                self._integrator_follows(c, target)
+            elif role in DECISION_ROLES:
+                # The identity that owns the decisions shows the account they run on now.
+                c.execute("UPDATE workers SET backend=? WHERE kind=?", (target, role))
+            return self._role_backends(c)
         if name == "runtime.set_concurrency":
             backend, sessions = p.get("backend"), p.get("sessions")
             if backend not in BACKENDS:
@@ -396,11 +609,14 @@ class SessionSettings:
             backend = p.get("backend")
             if backend not in BACKENDS:
                 raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
-            if worker["kind"] != "ordinary":
-                raise HubError("INVALID_INPUT", "Only workers switch backends; reviewers, the Integrator "
-                               "and the Dispatcher run on Codex", 422)
+            if worker["kind"] not in ("ordinary", "integrator"):
+                raise HubError("INVALID_INPUT", "Only workers and the Integrator switch backends: a reviewer keeps "
+                               "the one it started on, and new reviewers, the Dispatcher and the Waker take "
+                               "their role's (runtime.set_role_backend)", 422)
             if worker["work_intention"] == "retired" or worker["state"] == "retired":
                 raise HubError("WORKER_RETIRED", "A retired worker starts no new conversation", 409)
+            if worker["kind"] == "integrator":
+                return self._move_integrator(c, worker, backend)
             if backend == "claude" and backend != worker["backend"]:
                 from .runtime.claude import claude_unavailable
                 problem = claude_unavailable(self.config.claude)

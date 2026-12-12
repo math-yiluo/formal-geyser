@@ -275,15 +275,69 @@ async def test_registration_asks_the_compiler_and_the_seed_check_runs_in_the_lea
         await hub.close()
 
 
+@pytest.mark.parametrize(("adopt", "replay"), [(True, False), (False, False), (True, True)])
+async def test_initial_builds_record_and_can_catch_up_the_selected_replay(
+        tmp_path, monkeypatch, lean_service, adopt, replay):
+    lean_service.config.replay_adopted = replay if adopt else not replay
+    lean_service.config.replay_initial = not replay if adopt else replay
+    root = tmp_path / "project"
+    initialize(root, ProjectConfig(domain="lean", repository=RepositoryConfig(enabled=True)))
+    hub = Hub(root, config=load_config(root))
+    try:
+        lean = tmp_path / "toolchain" / "lean"
+        lean.parent.mkdir()
+        lean.write_bytes(b"synthetic Lean executable")
+        lean.with_name("lake").write_bytes(b"synthetic Lake executable")
+        monkeypatch.setattr(bootstrap, "lean_version", lambda path: "synthetic-version")
+        cache = {"pins": pinned_versions(), "lean_executable": str(lean), "library_roots": [],
+                 "receipt_path": str(root / ".dependencies/cache/ready.json")}
+        environment_id = await bootstrap._environment(hub, cache, {}, None)
+        snapshot = bootstrap.capture_library(hub, source_tree(tmp_path / "seed"))
+        earlier = tmp_path / "earlier"
+        (earlier / ".lake/build/lib/lean").mkdir(parents=True)
+        checked = await bootstrap._check_seed(hub, snapshot, environment_id, [earlier] if adopt else [])
+        assert checked["ok"] and checked["kernel_replay"] == ("passed" if replay else "deferred")
+        report = json.loads((hub.state_dir / "initialization-check.json").read_text(encoding="utf-8"))
+        assert report["ok"] and report["kernel_replay_requested"] is replay
+        if adopt:
+            assert checked["adopted_builds"] == [str(earlier)] and checked["adopted_modules"] == 0
+            assert report["adoption"]["refused"] == {"the earlier build has no record of it": 1}
+        [spec] = lean_service.specs
+        assert spec.request.adopt == ([str(earlier.resolve())] if adopt else []) and spec.request.kernel_replay is replay
+        if replay:
+            assert report["kernel_replay"]["ok"] and not (hub.state_dir / bootstrap.REPLAY_RECORD).exists()
+            return
+        assert lean_service.runner.replays == []
+        # What is left to do is written beside the initialization record, for a process without the hub.
+        left = json.loads((hub.state_dir / bootstrap.REPLAY_RECORD).read_text(encoding="utf-8"))
+        assert left["state"] == "deferred" and left["snapshot"] == snapshot
+    finally:
+        await hub.close()
+    lean_service.config.replay_deferred = False
+    with pytest.raises(ValueError, match="replay is disabled"):
+        await bootstrap.replay_initial(root)
+    assert json.loads((root / ".task-based" / bootstrap.REPLAY_RECORD).read_text(encoding="utf-8")) == left
+    assert len(lean_service.specs) == 1
+    lean_service.config.replay_deferred = True
+    replayed = await bootstrap.replay_initial(root)
+    assert replayed["state"] == "passed" and replayed["checked_module_count"] == 1 and "environment" not in replayed
+    assert lean_service.runner.replays == [["Example.Base"]]
+    assert [spec.label for spec in lean_service.specs] == ["Initial Library", "Kernel replay of the initial Library"]
+    assert lean_service.specs[-1].request.adopt == [] and lean_service.specs[-1].request.kernel_replay
+    assert json.loads((root / ".task-based/initialization-replay-check.json").read_text(encoding="utf-8"))["ok"]
+    with pytest.raises(ValueError, match="no kernel replay"):
+        await bootstrap.replay_initial(tmp_path / "another")
+
+
 def test_lean_init_prepares_and_general_init_does_not(tmp_path, monkeypatch):
     calls = []
-    async def prepare(hub, *, from_library=None, lean_lock=None, progress=None):
+    async def prepare(hub, *, from_library=None, lean_lock=None, adopt=(), progress=None):
         calls.append((hub.root, from_library, lean_lock))
         assert hub.config.repository.enabled
         return {"state": "ready", "pins": pinned_versions()}
     monkeypatch.setattr(bootstrap, "prepare_project", prepare)
     monkeypatch.setattr("formal_geyser.bootstrap_codex.select_bootstrap_codex",
-                        lambda executable: ("synthetic-codex", "0.167.2"))
+                        lambda executable: ("synthetic-codex", "0.177.3"))
     result = CliRunner().invoke(app, ["init", str(tmp_path / "lean"), "--domain", "lean"])
     assert result.exit_code == 0, result.output
     assert json.loads(result.stdout)["initialization"]["state"] == "ready"
@@ -302,6 +356,16 @@ def test_lean_init_prepares_and_general_init_does_not(tmp_path, monkeypatch):
     assert len(calls) == 2 and not (tmp_path / "refused").exists()
     wrong = CliRunner().invoke(app, ["init", str(tmp_path / "wrong"), "--lean-lock", str(lock)])
     assert wrong.exit_code == 1 and "--domain lean" in wrong.output
+    source_only = tmp_path / "source-only"
+    assert CliRunner().invoke(app, ["init", str(source_only), "--domain", "lean", "--no-seed-replay"]).exit_code == 0
+    assert not load_config(source_only).lean_service.replay_initial
+    earlier = tmp_path / "earlier"
+    (earlier / ".lake/build/lib/lean").mkdir(parents=True)
+    adopted = tmp_path / "adopted"
+    result = CliRunner().invoke(app, ["init", str(adopted), "--domain", "lean", "--adopt-build", str(earlier),
+                                      "--seed-replay"])
+    assert result.exit_code == 0, result.output
+    assert load_config(adopted).lean_service.replay_adopted
 
 
 def test_failed_init_preserves_config_and_reports_retry(tmp_path, monkeypatch):
@@ -309,7 +373,7 @@ def test_failed_init_preserves_config_and_reports_retry(tmp_path, monkeypatch):
         raise ValueError("Synthetic download failure")
     monkeypatch.setattr(bootstrap, "prepare_project", fail)
     monkeypatch.setattr("formal_geyser.bootstrap_codex.select_bootstrap_codex",
-                        lambda executable: ("synthetic-codex", "0.167.2"))
+                        lambda executable: ("synthetic-codex", "0.177.3"))
     root = tmp_path / "project"
     result = CliRunner().invoke(app, ["init", str(root), "--domain", "lean"])
     assert result.exit_code == 1 and "prepare" in result.output

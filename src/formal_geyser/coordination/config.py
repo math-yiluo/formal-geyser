@@ -33,9 +33,13 @@ def codex_profiles_equal(left, right) -> bool:
     """The same account, home, model and session settings."""
     # The RPC receive envelope is host transport, not account/model/session identity.
     # Raising it must not invalidate an otherwise exact saved interruption ticket. Nor does the
-    # list of sign-ins a conversation may move between (profiles, see account_profiles).
+    # list of sign-ins a conversation may move between (profiles, see account_profiles). Nor do
+    # the Codex executable and its version: every connection is checked against the configured
+    # version as it opens, an audited version resumes the conversations of the one before, and
+    # a turn interrupted before the instance moved to it resumes after, in its own conversation.
     def identity(value):
-        return {key: item for key, item in value.items() if key not in {"max_frame_bytes", "profiles"}}
+        return {key: item for key, item in value.items()
+                if key not in {"max_frame_bytes", "profiles", "executable", "version"}}
     return isinstance(left, dict) and isinstance(right, dict) and identity(left) == identity(right)
 
 

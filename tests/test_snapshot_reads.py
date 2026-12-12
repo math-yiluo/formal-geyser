@@ -135,6 +135,68 @@ def test_the_least_recently_read_snapshots_are_dropped(tmp_path):
     assert [key[1] for key in few._kept] == snapshots[2:]
 
 
+def test_a_verified_size_is_answered_without_looking_at_the_file(tmp_path, monkeypatch):
+    blobs = BlobStore(tmp_path / "blobs")
+    snapshot = stored(blobs)
+    assert read_snapshot(blobs, snapshot) == expected()
+    larger = {**FILES, "notes/new.md": b"A new note.\n"}
+    second = stored(blobs, larger)
+    registry.ACCEPTED_SNAPSHOTS.clear()  # Both lists are read from their manifests again.
+    reads, sizes = [], []
+    get, size = blobs.get, blobs.size
+
+    def observed_get(sha):
+        reads.append(sha)
+        return get(sha)
+
+    def observed_size(sha):
+        sizes.append(sha)
+        return size(sha)
+
+    monkeypatch.setattr(blobs, "get", observed_get)
+    monkeypatch.setattr(blobs, "size", observed_size)
+    assert read_snapshot(blobs, snapshot) == expected()
+    assert reads == sizes == [snapshot]
+    reads.clear()
+    sizes.clear()
+    assert read_snapshot(blobs, second) == expected(larger)
+    new = hashlib.sha256(larger["notes/new.md"]).hexdigest()
+    assert reads == sizes == [second, new]
+    # A size that is known still refuses the limits it exceeds.
+    registry.ACCEPTED_SNAPSHOTS.clear()
+    with pytest.raises(RegistryError, match="Snapshot byte limit exceeded before reading blob"):
+        read_snapshot(blobs, snapshot, max_bytes=sum(len(body) for body in FILES.values()) - 1)
+
+
+def test_a_verified_size_is_local_to_its_store(tmp_path):
+    first = BlobStore(tmp_path / "first")
+    second = BlobStore(tmp_path / "second")
+    snapshot = stored(first)
+    assert read_snapshot(first, snapshot) == expected()
+    # Same manifest, but none of its file blobs are present in the second store.
+    assert second.put(first.get(snapshot)) == snapshot
+    with pytest.raises(FileNotFoundError):
+        read_snapshot(second, snapshot)
+
+
+def test_verified_sizes_are_dropped_a_generation_at_a_time():
+    sizes = registry._VerifiedSizes(limit=4)
+    first, second, third, fourth = [("store", f"{number:064x}") for number in range(4)]
+    sizes.add(first, 10)
+    sizes.add(second, 11)
+    sizes.add(third, 12)  # The recent generation was full: it became the earlier one.
+    assert sizes.get(first) == 10  # Asked for: kept again with the recent ones.
+    sizes.add(fourth, 13)  # The next turn drops what was not asked for since the last.
+    assert sizes.get(second) is None
+    assert (sizes.get(first), sizes.get(third), sizes.get(fourth)) == (10, 12, 13) and len(sizes) <= 4
+    # What is asked for at every turn stays, however many sizes pass through.
+    for number in range(4, 40):
+        assert sizes.get(first) == 10 and len(sizes) <= 4
+        sizes.add(("store", f"{number:064x}"), number)
+    sizes.clear()
+    assert sizes.get(first) is None and len(sizes) == 0
+
+
 def test_concurrent_first_reads_agree(tmp_path):
     blobs = BlobStore(tmp_path / "blobs")
     files = {f"Library/M{index:03}.md": f"module {index}".encode() for index in range(200)}

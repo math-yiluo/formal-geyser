@@ -28,13 +28,16 @@ def normalize_catalog(catalog: Any) -> list[dict[str, Any]]:
 
     Descriptions and schemas remain exact JSON values. In particular, do not
     remove schema annotations, rewrite required lists, or accept name supersets.
+    Codex 0.177.3 stores an output schema with every definition, null for a tool
+    that declared none: an absent and a null one are the same definition, and a
+    declared one is part of it.
     """
     if not isinstance(catalog, list):
         raise CatalogError("Dynamic tools must be a list of complete definitions")
     normalized = []
     names: set[str] = set()
     fields = {"type", "name", "description", "inputSchema", "input_schema",
-              "namespace", "deferLoading", "defer_loading"}
+              "outputSchema", "output_schema", "namespace", "deferLoading", "defer_loading"}
     for item in catalog:
         if not isinstance(item, dict) or any(key not in fields for key in item):
             raise CatalogError("A dynamic tool contains unsupported or malformed fields")
@@ -48,10 +51,13 @@ def normalize_catalog(catalog: Any) -> list[dict[str, Any]]:
             raise CatalogError(f"Unsupported dynamic tool type: {name}")
         description = item.get("description")
         schema = _alias(item, "inputSchema", "input_schema")
+        output = _alias(item, "outputSchema", "output_schema")
         namespace = item.get("namespace")
         deferred = _alias(item, "deferLoading", "defer_loading", default=False)
         if not isinstance(description, str) or not isinstance(schema, dict):
             raise CatalogError(f"Missing description or object input schema: {name}")
+        if output is not None and not isinstance(output, dict):
+            raise CatalogError(f"Malformed output schema: {name}")
         if namespace is not None and (not isinstance(namespace, str) or not namespace):
             raise CatalogError(f"Malformed namespace: {name}")
         if type(deferred) is not bool:
@@ -59,10 +65,14 @@ def normalize_catalog(catalog: Any) -> list[dict[str, Any]]:
         try:
             json.dumps(item, allow_nan=False)
             Draft202012Validator.check_schema(schema)
+            if output is not None:
+                Draft202012Validator.check_schema(output)
         except (TypeError, ValueError, SchemaError) as exc:
             raise CatalogError(f"Malformed input schema or non-JSON definition: {name}") from exc
         tool: dict[str, Any] = {"type": "function", "name": name, "description": description,
                                 "inputSchema": deepcopy(schema)}
+        if output is not None:
+            tool["outputSchema"] = deepcopy(output)
         if namespace is not None:
             tool["namespace"] = namespace
         if deferred:

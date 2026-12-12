@@ -996,6 +996,8 @@ function taskOutlineState(task) {
   if (task.contract?.kind === 'review') {
     const review = task.collaboration?.review || {};
     if (['reject', 'rejected', 'request_changes'].includes(review.feedback?.verdict)) return {text: 'Changes requested', tone: 'attention'};
+    // A waived review (review scope): the contribution goes to the Integrator without a reviewer.
+    if ((review.waived || review.waiver) && review.state === 'integrating') return {text: 'No review · integrating', tone: 'active'};
     if (review.state === 'integrating' || review.acceptance) return {text: 'Accepted · integrating', tone: 'active'};
     return task.running || executors.length ? {text: 'Being reviewed', tone: 'active'} : {text: 'Waiting for a reviewer', tone: 'waiting'};
   }
@@ -1021,6 +1023,7 @@ function reviewSummary(counts) {
   const parts = [counts.total + (counts.total === 1 ? ' review' : ' reviews')];
   if (counts.open) parts.push(counts.open + ' open');
   if (counts.changes) parts.push(counts.changes + ' changes requested');
+  if (counts.waived) parts.push(counts.waived + ' without a reviewer');
   return parts.join(' · ');
 }
 
@@ -1294,8 +1297,14 @@ function arrangeMembers(members, {query = '', state = '', backend = '', descendi
     .sort((a, b) => order * (principalNumber(a) - principalNumber(b) || principalName(a).localeCompare(principalName(b))));
 }
 
-const AGENT_ROWS = [['worker', 'codex'], ['worker', 'claude'], ['review', 'codex'], ['integrator', 'codex']];
+const AGENT_ROWS = [['worker', 'codex'], ['worker', 'claude'], ['review', 'codex'], ['review', 'claude'],
+  ['integrator', 'codex'], ['integrator', 'claude']];
 const CLAUDE_EFFORTS = ['low', 'medium', 'high', 'xhigh', 'max'];
+// The roles with one backend for the whole role (runtime.set_role_backend), as the panel words
+// them: whose model and effort it is, and what moves when the backend changes.
+const BACKEND_ROLES = {review: ["the reviewers'", 'new reviewers'], integrator: ["the Integrator's", 'the Integrator'],
+  dispatcher: ["the Dispatcher's", 'the Dispatcher'], waker: ["the Waker's", 'the Waker']};
+const BACKEND_LABELS = {codex: 'Codex', claude: 'Claude'};
 
 // The page's editable copy of the choices for new conversations and the session limits.
 function agentDraft(status) {
@@ -1305,25 +1314,36 @@ function agentDraft(status) {
     // Unticked unless the operator ticks it: a change reaches only workers created afterwards.
     models[role + '_' + backend] = {model: saved.model || '', effort: saved.effort || '', existing: false};
   }
+  const onClaude = role => ({model: status?.claude_decision_models?.[role]?.model || '',
+    effort: status?.claude_decision_models?.[role]?.effort || ''});
   return {nextBackend: status?.next_worker?.backend || status?.new_worker_backend || 'codex', models,
     dispatcher: {model: status?.decision_model?.model || '', effort: status?.decision_model?.effort || ''},
     waker: {model: status?.waker_model?.model || '', effort: status?.waker_model?.effort || ''},
+    // The Dispatcher's and the Waker's model and effort on Claude, and each role's backend
+    // (Codex while nobody chose).
+    dispatcherClaude: onClaude('dispatcher'), wakerClaude: onClaude('waker'),
+    roleBackends: Object.fromEntries(Object.keys(BACKEND_ROLES).map(
+      role => [role, status?.role_backends?.[role]?.backend || 'codex'])),
     deadline: String(status?.answer_deadline?.minutes ?? ''),
     // How much token usage is recorded: live (each sample), turn (at the end of a turn) or off.
     usageRecording: status?.usage_recording?.mode || 'live',
+    // Whether a task may recruit a collaborator after its first turn (two-worker) or not.
+    teamMode: status?.team_mode?.mode || 'single-worker',
+    reviewScope: status?.review_scope?.scope || 'all',
     // No limit (null) reads as -1; 0 starts no worker session.
     sessions: Object.fromEntries(['codex', 'claude'].map(backend => [backend, String(status?.sessions?.[backend]?.limit ?? -1)])),
     batch: {delay: String(status?.integrator_batch?.delay_minutes ?? ''),
       threshold: String(status?.integrator_batch?.threshold ?? '')}};
 }
 
-// The Rotation tab's editable copy of the rotation settings: each backend's idle minutes and
-// rotation point (the context size past which an aggressive worker's conversation rotates).
+// The Rotation tab's editable copy of the rotation settings: the project mode, each backend's
+// idle minutes and rotation point (the context size past which an aggressive worker's
+// conversation rotates).
 function rotationDraft(status) {
   const rotation = status?.rotation || {}, perBackend = (view, field) => Object.fromEntries(
     ['codex', 'claude'].map(backend => [backend, String(rotation[view]?.[backend]?.[field] ?? '')]));
   // The operator's rotation mode for workers created from now on; '' leaves them to the plan and the project.
-  return {newWorkerRotation: rotation.new_workers?.choice || '',
+  return {mode: rotation.mode || '', newWorkerRotation: rotation.new_workers?.choice || '',
     idle: perBackend('idle_by_backend', 'minutes'), context: perBackend('context_by_backend', 'tokens')};
 }
 
@@ -1331,6 +1351,10 @@ function rotationDraft(status) {
 // point returns to project.toml's value or the default.
 function rotationSettingCommands(status, draft) {
   const commands = [], saved = rotationDraft(status);
+  if (draft.mode !== saved.mode) {
+    if (!['conservative', 'aggressive'].includes(draft.mode)) throw Error('Choose conservative or aggressive for the project mode.');
+    commands.push(['runtime.set_rotation_mode', {mode: draft.mode}]);
+  }
   if (draft.newWorkerRotation !== saved.newWorkerRotation) {
     if (!['', 'conservative', 'aggressive'].includes(draft.newWorkerRotation)) throw Error("Choose conservative or aggressive for new workers' rotation.");
     commands.push(['runtime.set_new_worker_rotation', {mode: draft.newWorkerRotation || null}]);
@@ -1494,6 +1518,26 @@ function agentSettingCommands(status, draft) {
     if (!draft.waker.model || !draft.waker.effort) throw Error("Choose both the Waker's model and its effort.");
     commands.push(['runtime.set_waker_model', {model: draft.waker.model, effort: draft.waker.effort}]);
   }
+  for (const [role, name] of [['dispatcher', 'runtime.set_decision_model'], ['waker', 'runtime.set_waker_model']]) {
+    const value = draft[role + 'Claude'], before = saved[role + 'Claude'];
+    if (value.model === before.model && value.effort === before.effort) continue;
+    if (!value.model || !value.effort) throw Error('Choose both ' + BACKEND_ROLES[role][0] + ' model and its effort on Claude.');
+    commands.push([name, {backend: 'claude', model: value.model, effort: value.effort}]);
+  }
+  // A role's backend goes after every model: TaskHub refuses a backend the role has no model
+  // and effort on, and the page says so before anything is sent.
+  for (const role of Object.keys(BACKEND_ROLES)) {
+    const backend = draft.roleBackends[role];
+    if (backend === saved.roleBackends[role]) continue;
+    if (!BACKEND_LABELS[backend]) throw Error('Choose Codex or Claude for ' + BACKEND_ROLES[role][1] + '.');
+    const chosen = ['dispatcher', 'waker'].includes(role) ? draft[role + (backend === 'claude' ? 'Claude' : '')]
+      : draft.models[role + '_' + backend];
+    if (!chosen.model.trim() || !chosen.effort) {
+      throw Error('Choose ' + BACKEND_ROLES[role][0] + ' model and effort on ' + BACKEND_LABELS[backend]
+        + ' before ' + BACKEND_ROLES[role][1] + ' run' + (role === 'review' ? '' : 's') + ' there.');
+    }
+    commands.push(['runtime.set_role_backend', {role, backend}]);
+  }
   const deadline = String(draft.deadline).trim();
   if (deadline !== saved.deadline) {
     if (!/^\d+$/.test(deadline) || Number(deadline) < 1 || Number(deadline) > 43200) {
@@ -1504,6 +1548,14 @@ function agentSettingCommands(status, draft) {
   if (draft.usageRecording !== saved.usageRecording) {
     if (!['live', 'turn', 'off'].includes(draft.usageRecording)) throw Error('Choose how usage is recorded: as it comes, once a turn, or not at all.');
     commands.push(['runtime.set_usage_recording', {mode: draft.usageRecording}]);
+  }
+  if (draft.teamMode !== saved.teamMode) {
+    if (!['single-worker', 'two-worker'].includes(draft.teamMode)) throw Error('Choose single-worker or two-worker for the workers per task.');
+    commands.push(['runtime.set_team_mode', {mode: draft.teamMode}]);
+  }
+  if (draft.reviewScope !== saved.reviewScope) {
+    if (!['all', 'definitions', 'none'].includes(draft.reviewScope)) throw Error('Choose which contributions are reviewed: all, only new or changed definitions and statements, or none.');
+    commands.push(['runtime.set_review_scope', {scope: draft.reviewScope}]);
   }
   for (const backend of ['codex', 'claude']) {
     const text = String(draft.sessions[backend]).trim();
@@ -1525,6 +1577,30 @@ function agentSettingCommands(status, draft) {
       threshold: threshold ? Number(threshold) : null}]);
   }
   return commands;
+}
+
+// What the Task pool view says it lists. Only in the two-worker mode may a running task also
+// offer a collaborator place.
+function poolDescription(teamMode) {
+  return 'Tasks with an available execution opportunity, in the order TaskHub takes them: reviews, then pinned tasks, then by priority (0 first) and the earliest published.'
+    + (teamMode === 'two-worker' ? ' A running task may also be recruiting.' : '');
+}
+
+// Where each role other than the workers' runs now (runtime.set_role_backend), as saved, with its
+// model and effort there when that is Claude; '' until the status says. The rows of the panel
+// choose each role's backend and its model on either.
+const ROLE_BACKEND_NAMES = {review: 'New reviewers', integrator: 'The Integrator', dispatcher: 'The Dispatcher',
+  waker: 'The Waker'};
+function roleBackendSummary(status) {
+  const chosen = status?.role_backends;
+  if (!chosen) return '';
+  const parts = Object.keys(ROLE_BACKEND_NAMES).map(role => {
+    if ((chosen[role]?.backend || 'codex') !== 'claude') return ROLE_BACKEND_NAMES[role] + ': Codex';
+    const claude = ['dispatcher', 'waker'].includes(role) ? status.claude_decision_models?.[role]
+      : status.role_models?.[role]?.claude;
+    return ROLE_BACKEND_NAMES[role] + ': Claude' + (claude?.model ? ' (' + claude.model + ', ' + claude.effort + ')' : '');
+  });
+  return 'Running on: ' + parts.join(' · ') + '.';
 }
 
 // A task's place in admission (task.set_priority, task.set_pinned), for an unfinished task
@@ -1571,6 +1647,19 @@ const LEAN_SETTINGS = [
   {name: 'compile_threads', kind: 'number', min: 1, label: 'Threads per compile', title: 'With compile permits: the most threads one compile is given.'},
   {name: 'compile_permits', kind: 'flag', restart: true, label: 'Compile permits',
     title: 'Every Lean process asks before it runs, so a build takes and gives back threads as it goes. Takes a restart of the Lean service.'},
+  ...[
+    ['replay_dev_checks', 'Development checks', 'Includes worker and command-line checks. Replay uses a build slot. Holds for the checks asked for from now on.'],
+    ['replay_definitions', 'Definition candidates'],
+    ['replay_statements', 'Statement candidates'],
+    ['replay_proofs', 'Proof candidates'],
+    ['replay_builds', 'Build candidates'],
+    ['replay_integrations', 'Integrator batches', 'Applies to the final Library tree of a batch that requires Lean.'],
+    ['replay_initial', 'Initial Library from source'],
+    ['replay_adopted', 'Initial Library with adopted outputs'],
+    ['replay_deferred', 'Deferred initial Library replay', 'Allow the operator to run the deferred replay.'],
+    ['replay_name_index', 'Library name indexing'],
+  ].map(([name, label, title]) => ({name, label, kind: 'flag', replay: true,
+    title: title || 'Use kernel replay for checks of this kind. A check that has not started follows this setting; one that runs keeps its choice.'})),
 ];
 const LEAN_LANES = [['integrator', 'Integration'], ['interactive', 'Dev checks'], ['official', 'Validations']];
 
@@ -1611,7 +1700,7 @@ function leanJobActions(job) {
   const actions = [];
   if (job.state === 'queued') {
     actions.push(job.pinned ? {action: 'pin', label: 'Unpin', payload: {pinned: false}}
-      : {action: 'pin', label: 'Pin first', payload: {pinned: true}, title: 'First in its class, behind what was pinned before it.'});
+      : {action: 'pin', label: 'Pin first', payload: {pinned: true}, title: 'First after the Integrator\'s jobs, behind what was pinned before it: no other job starts until it has.'});
   }
   actions.push(job.paused ? {action: 'pause', label: 'Let it run', payload: {paused: false}}
     : {action: 'pause', label: job.state === 'queued' ? 'Hold' : 'Freeze', payload: {paused: true},
@@ -1633,7 +1722,7 @@ if (typeof module !== 'undefined' && module.exports) module.exports = {
   WorkerHistoryStore, TaskBrowserStore, ProjectSetupStore, correspondencePresentation, requestResolutionPayload,
   workerStateLabel, workerTaskPrefix, principalName, principalNumber, preserveDisclosures,
   selectedRun, projectStatus, personControl, controlConsole, CONTROL_GROUPS, elapsedLabel, workerActivity, actionSummary, taskOutlineState, outlineProgress,
-  turnStream, arrangeMembers, agentDraft, agentSettingCommands, rotationDraft, rotationSettingCommands, rotationSources,
+  turnStream, arrangeMembers, agentDraft, agentSettingCommands, poolDescription, roleBackendSummary, rotationDraft, rotationSettingCommands, rotationSources,
   AGENT_ROWS, PEOPLE_STATES, profileRows, profileBadge, keyRows,
   profileHistoryRows, durationLabel, pollsToSkip, admissionLabel, awaitedLabel, taskExecutors, reviewSummary, publicationTree,
   treeAncestors, markdownInline, markdownBlocks, GRAPH, graphEdges, layeredLayout, edgeRoute, graphNeighbours
@@ -1918,6 +2007,28 @@ if (typeof document !== 'undefined') {
     };
   }
 
+  // A worker's or reviewer's own rotation mode, or the project's when it has none. The choice
+  // applies from its conversation's next turn.
+  function renderRotationControl(current) {
+    const line = el('worker-rotation'), select = el('worker-rotation-select');
+    const rotates = ['ordinary', 'review'].includes(current.kind || 'ordinary')
+      && current.work_intention !== 'retired' && current.state !== 'retired';
+    line.classList.toggle('hidden', !rotates);
+    if (!rotates) return;
+    loadRoleChoices();
+    const own = current.rotation_mode || '', project = workerModels.status?.rotation?.mode;
+    el('worker-rotation-text').textContent = 'Conversation rotation: '
+      + (own ? own + ' (its own mode)' : 'the project mode' + (project ? ' (' + project + ')' : ''));
+    if (!select.disabled && select.value !== own) select.value = own;
+    select.onchange = async () => {
+      const mode = select.value || null;
+      select.disabled = true;
+      try { await command('worker.set_rotation_mode', {worker_id: current.id, mode}); await refresh(); }
+      catch (error) { notice(error.message); }
+      finally { select.disabled = false; renderWorkerHead(); }
+    };
+  }
+
   // A worker's own model and effort for its next conversations on its backend. As with a role's
   // choice, the conversation in progress keeps its own. The role's choices are read when a
   // worker page shows (at most once a minute), Codex's models when one is changed.
@@ -2031,6 +2142,7 @@ if (typeof document !== 'undefined') {
       + (current.kind === 'dispatcher' || current.kind === 'waker' ? '' : '\nConversation rotation: ' + (current.rotation_mode ? current.rotation_mode + ' (set for this person)' : 'project mode'));
     renderPersonControl(current);
     renderBackendControl(current);
+    renderRotationControl(current);
     renderModelControl(current);
     renderComposer(); renderPinnedRequests();
   }
@@ -2466,7 +2578,9 @@ if (typeof document !== 'undefined') {
     if (review.state === 'invalidated') return 'Review invalidated';
     if (['reject', 'rejected', 'request_changes'].includes(feedback?.verdict) || feedback?.decision === 'reject') return 'Rejected · changes requested';
     if (feedback?.verdict === 'uncertain') return 'Review needs attention';
-    if (review.state === 'resolved' && feedback?.verdict === 'approve' && !(feedback.qualifications || []).length) return 'Accepted & published';
+    const waived = review.waived || review.waiver;
+    if (review.state === 'resolved' && feedback?.verdict === 'approve' && !(feedback.qualifications || []).length) return waived ? 'Published without review' : 'Accepted & published';
+    if (waived && review.state === 'integrating') return 'No review · integrating';
     if (review.acceptance) return 'Accepted · integrating';
     return label(task.state);
   }
@@ -2492,7 +2606,7 @@ if (typeof document !== 'undefined') {
   function stateChip(task) {
     if (task.contract?.kind === 'review') {
       const text = reviewResult(task);
-      return chip(text, /changes|Rejected|attention|invalid/i.test(text) ? 'attention' : /Accepted|done/i.test(text) ? 'done' : 'active');
+      return chip(text, /changes|Rejected|attention|invalid/i.test(text) ? 'attention' : /Accepted|Published|done/i.test(text) ? 'done' : 'active');
     }
     const state = taskOutlineState(task);
     return chip(state.text, state.tone);
@@ -2846,7 +2960,7 @@ if (typeof document !== 'undefined') {
     el('task-view-description').textContent = {
       all: 'Every ' + (taskStore.kind === 'review' ? 'review' : taskStore.kind === 'work' ? 'work task' : 'task') + ', unfinished and finished.',
       running: 'Tasks with a worker executing or finishing task work.',
-      pool: 'Tasks with an available execution opportunity, in the order TaskHub takes them: reviews, then pinned tasks, then by priority (0 first) and the earliest published. A running task may also be recruiting.',
+      pool: poolDescription(data?.team_mode),
       history: 'Completed and retired tasks.'
     }[taskStore.view];
     el('task-kind').value = taskStore.kind; el('task-sort').value = taskStore.sort;
@@ -3039,9 +3153,9 @@ if (typeof document !== 'undefined') {
       const list = node('ul', undefined, 'relation-list');
       for (const review of relations.reviews.items) {
         const item = node('li');
-        const verdict = review.verdict === 'approve' ? chip('Approved', 'done') : review.verdict === 'request_changes' ? chip('Changes requested', 'attention')
+        const verdict = review.verdict === 'approve' ? chip(review.waived ? 'Published' : 'Approved', 'done') : review.verdict === 'request_changes' ? chip('Changes requested', 'attention')
           : ['pending', 'integrating'].includes(review.state) ? chip(review.state === 'pending' ? 'Open' : 'Integrating', 'active') : chip(label(review.state), 'idle');
-        item.append(taskButton(review.id, review.reviewer_name ? 'Review by ' + review.reviewer_name : 'Review ' + shortId(review.id)), ' ', verdict,
+        item.append(taskButton(review.id, review.waived ? 'No review (waived)' : review.reviewer_name ? 'Review by ' + review.reviewer_name : 'Review ' + shortId(review.id)), ' ', verdict,
           node('span', dateLabel(review.created_at), 'muted'));
         list.append(item);
       }
@@ -3375,6 +3489,7 @@ if (typeof document !== 'undefined') {
     // Each role's model and effort, and the answer deadline: a run starts only once all are chosen.
     const missing = status?.missing_choices || [];
     el('agent-settings-missing').textContent = missing.length ? 'Still to choose before a run starts: ' + missing.join('; ') + '.' : '';
+    el('agent-role-backends').textContent = roleBackendSummary(status);
     if (!status || !draft) return;
     el('agent-next-backend').value = draft.nextBackend;
     el('agent-next-source').textContent = {operator: 'your choice', plan: 'from the assignment plan', config: 'project default'}[status.new_worker_source] || '';
@@ -3386,10 +3501,22 @@ if (typeof document !== 'undefined') {
       agentOptions(el(prefix + '-effort'), codexEfforts(value.model), value.effort, 'Choose an effort');
     }
     // Claude's models, as the server lists them; a choice not among them is kept as "(current)".
-    const claude = draft.models.worker_claude;
-    agentOptions(el('agent-worker-claude-model'), (status.claude_models || []).map(item => ({id: item.id, name: item.name})),
-      claude.model, 'Choose a model');
-    agentOptions(el('agent-worker-claude-effort'), (status.claude_efforts || CLAUDE_EFFORTS).map(id => ({id})), claude.effort, 'Choose an effort');
+    const claudeModels = (status.claude_models || []).map(item => ({id: item.id, name: item.name}));
+    const claudeEfforts = (status.claude_efforts || CLAUDE_EFFORTS).map(id => ({id}));
+    for (const [prefix, value] of [['agent-worker-claude', draft.models.worker_claude],
+      ['agent-review-claude', draft.models.review_claude], ['agent-integrator-claude', draft.models.integrator_claude],
+      ['agent-dispatcher-claude', draft.dispatcherClaude], ['agent-waker-claude', draft.wakerClaude]]) {
+      agentOptions(el(prefix + '-model'), claudeModels, value.model, 'Choose a model');
+      agentOptions(el(prefix + '-effort'), claudeEfforts, value.effort, 'Choose an effort');
+    }
+    // Each role's backend: the draft in the select, and beside it what is saved when it differs.
+    for (const role of Object.keys(BACKEND_ROLES)) {
+      const saved = status.role_backends?.[role] || {}, now = saved.backend || 'codex';
+      el('agent-' + role + '-backend').value = draft.roleBackends[role];
+      el('agent-' + role + '-backend-source').textContent = draft.roleBackends[role] !== now
+        ? 'now ' + BACKEND_LABELS[now] + '; changes when you save'
+        : saved.source === 'operator' ? 'your choice' : 'not chosen: Codex';
+    }
     for (const [role, backend] of AGENT_ROWS) {
       const prefix = 'agent-' + role + '-' + backend, kept = status.role_models?.[role]?.[backend]?.kept_by_existing || 0;
       const own = status.role_models?.[role]?.[backend]?.chosen_for_existing || 0;
@@ -3411,6 +3538,10 @@ if (typeof document !== 'undefined') {
       {operator: 'your choice', config: 'project.toml'}[status.usage_recording?.source] || '',
       {turn: 'token counts move when a turn ends', off: 'token counts stand still'}[status.usage_recording?.mode] || '',
     ].filter(Boolean).join(' · ');
+    el('agent-team-mode').value = draft.teamMode;
+    el('agent-team-mode-source').textContent = {operator: 'your choice', config: 'project default'}[status.team_mode?.source] || '';
+    el('agent-review-scope').value = draft.reviewScope;
+    el('agent-review-scope-source').textContent = {operator: 'your choice', config: 'project default'}[status.review_scope?.source] || '';
     for (const backend of ['codex', 'claude']) {
       const input = el('agent-sessions-' + backend), session = status.sessions?.[backend] || {};
       if (input.value !== draft.sessions[backend]) input.value = draft.sessions[backend];
@@ -3669,7 +3800,7 @@ if (typeof document !== 'undefined') {
   function renderRotation() {
     if (!el('rotation-dialog').open) return;
     const status = rotationTab.status, draft = rotationTab.draft, ready = Boolean(status && draft) && !rotationTab.saving;
-    const inputs = {'agent-new-worker-rotation': draft?.newWorkerRotation};
+    const inputs = {'rotation-project-mode': draft?.mode, 'agent-new-worker-rotation': draft?.newWorkerRotation};
     for (const backend of ['codex', 'claude']) {
       inputs['agent-idle-' + backend] = draft?.idle[backend];
       inputs['rotation-context-' + backend] = draft?.context[backend];
@@ -3684,7 +3815,6 @@ if (typeof document !== 'undefined') {
     el('rotation-error').textContent = rotationTab.error;
     if (!status) return;
     const sources = rotationSources(status);
-    el('rotation-project-mode').textContent = sources.mode;
     el('rotation-project-mode-source').textContent = sources.modeSource;
     el('agent-new-worker-rotation-source').textContent = sources.newWorkers;
     for (const backend of ['codex', 'claude']) {
@@ -3707,7 +3837,7 @@ if (typeof document !== 'undefined') {
     const edited = rotationTab.draft;
     await loadRotation();
     if (failure) { rotationTab.error = failure; rotationTab.draft = edited; }  // Keep what was not saved.
-    else rotationTab.state = "Saved. A mode for new workers reaches the workers created from now on; idle times and rotation points apply from each conversation's next turn.";
+    else rotationTab.state = "Saved. The project mode reaches reviewers and the workers without a mode of their own, and a mode for new workers the workers created from now on; the project mode, idle times and rotation points apply from each conversation's next turn.";
     renderRotation();
   }
 
@@ -3901,6 +4031,8 @@ if (typeof document !== 'undefined') {
       + (draft.paused_lanes.length ? 1 : 0);
     fold.append(node('summary', 'Controls' + (changed ? ' · ' + changed + ' set here' : '')));
     const touch = () => { leanForm.dirty = true; apply.disabled = discard.disabled = false; };
+    const replays = node('fieldset', undefined, 'lean-replay'), replayRows = node('div', undefined, 'lean-replay-grid');
+    replays.append(node('legend', 'Kernel replay for checks that have not started'), replayRows);
     for (const item of LEAN_SETTINGS) {
       const setting = settings[item.name];
       if (!setting) continue;
@@ -3935,8 +4067,9 @@ if (typeof document !== 'undefined') {
         };
         row.append(reset);
       }
-      body.append(row);
+      (item.replay ? replayRows : body).append(row);
     }
+    if (replayRows.children.length) body.append(replays);
     const lanes = node('div', undefined, 'lean-setting lean-wide');
     lanes.title = 'No check of a ticked class starts; what runs of it goes on.';
     lanes.append(node('span', 'Start no new'));
@@ -4012,6 +4145,12 @@ if (typeof document !== 'undefined') {
       stats.textContent = 'Lean service · off';
       el('lean-controls').classList.add('hidden');
       list.append(node('p', service.error || 'Not running. It starts with the next Lean check.', 'muted group-empty'));
+      if (!service.error) {
+        const start = node('button', 'Start Lean service to edit controls', 'small');
+        start.type = 'button';
+        start.onclick = () => leanControl('start', {}, start);
+        list.append(start);
+      }
       return;
     }
     renderLeanControls(service);
@@ -4020,17 +4159,23 @@ if (typeof document !== 'undefined') {
     const jobs = service.jobs || [], age = job => elapsedLabel(leanClock.at - job.seconds * 1000);
     const running = jobs.filter(job => job.state === 'running'), waiting = jobs.filter(job => job.state === 'queued');
     const suspended = jobs.filter(job => job.state === 'suspended');
+    // Started, with its build waiting for a build slot or, once it has one, for its threads: it holds none.
+    const slot = jobs.filter(job => job.state === 'slot');
     const summary = jobs.length ? [running.length + ' running', waiting.length + ' waiting',
+      ...(slot.length ? [slot.length + ' for a build slot'] : []),
       ...(suspended.length ? [suspended.length + ' suspended'] : [])].join(' · ') : 'idle';
     el('lean-count').textContent = '(' + (jobs.length ? jobs.length + (jobs.length === 1 ? ' check' : ' checks') : 'idle') + ')';
     stats.textContent = 'Lean service · ' + summary;
     const sessions = service.sessions || [];
     list.append(node('p', [...(service.threads == null ? [] : [service.threads_in_use + ' of ' + service.threads + ' threads in use']),
+      // The checks that build in a slot start only while one is free: the others wait in the queue.
+      ...(service.build_slots ? [service.build_slots_taken + ' of ' + service.build_slots + ' build slots taken'] : []),
       ...(service.memory_available == null ? [] : [bytesLabel(service.memory_available) + ' free']),
       ...(sessions.length ? [sessions.length + ' open Lean session' + (sessions.length === 1 ? '' : 's')] : [])].join(' · '),
       'muted group-empty'));
     const lane = job => ({official: 'Validation', interactive: 'Dev check', integrator: 'Integration'}[job.lane] || job.lane)
-      + (job.blocking ? ', priority' : '') + (job.pinned ? ', pinned' : '') + (job.paused ? ', held by you' : '');
+      + (job.blocking ? ', priority' : '') + (job.pinned ? ', pinned' : '') + (job.paused ? ', held by you' : '')
+      + (job.kernel_replay ? ', kernel replay' : '');
     const usage = job => [job.threads ? job.threads + (job.threads === 1 ? ' thread' : ' threads') : '',
       job.private_memory ? bytesLabel(job.private_memory) : ''].filter(Boolean).join(' · ');
     const group = (title, items, detail, emptyText, limit = 200) => {
@@ -4049,6 +4194,8 @@ if (typeof document !== 'undefined') {
       if (!items.length && emptyText) list.append(node('p', emptyText, 'muted group-empty'));
     };
     group('Running', running, job => lane(job) + ' · running ' + age(job), 'No check is running.');
+    if (slot.length) group('Waiting for a build slot', slot, job => lane(job) + ' · '
+      + (job.waits_for === 'threads' ? 'has its slot, waiting for its threads' : 'waiting for a slot') + ' · started ' + age(job) + ' ago');
     group('Waiting', waiting, (job, index) => '#' + (index + 1) + ' · ' + lane(job) + ' · waiting ' + age(job),
       'No check is waiting.');
     if (suspended.length) group('Suspended', suspended, job => lane(job) + ' · started ' + age(job) + ' ago');
@@ -4081,8 +4228,11 @@ if (typeof document !== 'undefined') {
       for (const item of items) {
         const row = node('div', undefined, 'worker');
         if (item.review_task_id) row.title = taskTitle(item.review_task_id);
-        row.append(workerButton(item.integrator_id || item.reviewer_id), node('span', render(item), 'muted'));
-        if (item.integrator_id) row.append(node('span', 'Reviewed by ' + name(item.reviewer_id), 'muted'));
+        // A waived contribution has no reviewer: a waiting one names nobody, and a published
+        // one names the Integrator that published it.
+        row.append(item.waived && !(item.integrator_id || item.reviewer_id) ? node('span', 'No reviewer')
+          : workerButton(item.integrator_id || item.reviewer_id), node('span', render(item), 'muted'));
+        if (item.integrator_id) row.append(node('span', item.waived ? 'No review (waived)' : 'Reviewed by ' + name(item.reviewer_id), 'muted'));
         if (item.deferred_reason) {
           row.append(node('span', 'Deferred ' + elapsedLabel(item.deferred_at) + ' ago', 'muted'));
           const retry = node('button', 'Retry integration');
@@ -4108,8 +4258,8 @@ if (typeof document !== 'undefined') {
       'No integration is running.');
     group('Waiting', waiting, item => '#' + item.position + ' · ' + (item.deferred_reason ? 'Deferred: ' + item.deferred_reason : item.validation_reason || (item.can_run ? 'ready' : 'waiting'))
       + (item.validation_retry_at ? ' · local retry after ' + new Date(item.validation_retry_at).toLocaleTimeString() : '')
-      + ' · accepted ' + elapsedLabel(item.accepted_at) + ' ago', 'No accepted review is waiting.');
-    group('Completed', completed, item => 'Published · ' + elapsedLabel(item.created_at) + ' ago',
+      + (item.waived ? ' · review waived ' : ' · accepted ') + elapsedLabel(item.accepted_at) + ' ago', 'No accepted review is waiting.');
+    group('Completed', completed, item => (item.waived ? 'Published without review · ' : 'Published · ') + elapsedLabel(item.created_at) + ' ago',
       queueHistory.loaded ? 'No published integrations.' : 'Loading publication history…');
     if (queueHistory.loaded && queueHistory.publications.length >= 20) {
       list.append(node('p', 'Latest 20 publications; older reviews remain in task history.', 'muted group-empty'));
@@ -4332,8 +4482,20 @@ if (typeof document !== 'undefined') {
     el(prefix + '-effort').onchange = () => setupChoice() ? setupStore.selectEffort(el(prefix + '-effort').value)
       : editAgents(draft => { draft.models[key].effort = el(prefix + '-effort').value; });
   }
-  el('agent-worker-claude-model').onchange = () => editAgents(draft => { draft.models.worker_claude.model = el('agent-worker-claude-model').value; });
-  el('agent-worker-claude-effort').onchange = () => editAgents(draft => { draft.models.worker_claude.effort = el('agent-worker-claude-effort').value; });
+  for (const key of ['worker_claude', 'review_claude', 'integrator_claude']) {
+    const prefix = 'agent-' + key.replace('_', '-');
+    el(prefix + '-model').onchange = () => editAgents(draft => { draft.models[key].model = el(prefix + '-model').value; });
+    el(prefix + '-effort').onchange = () => editAgents(draft => { draft.models[key].effort = el(prefix + '-effort').value; });
+  }
+  for (const role of ['dispatcher', 'waker']) {
+    const prefix = 'agent-' + role + '-claude';
+    el(prefix + '-model').onchange = () => editAgents(draft => { draft[role + 'Claude'].model = el(prefix + '-model').value; });
+    el(prefix + '-effort').onchange = () => editAgents(draft => { draft[role + 'Claude'].effort = el(prefix + '-effort').value; });
+  }
+  for (const role of Object.keys(BACKEND_ROLES)) {
+    const select = el('agent-' + role + '-backend');
+    select.onchange = () => editAgents(draft => { draft.roleBackends[role] = select.value; });
+  }
   for (const [role, backend] of AGENT_ROWS) {
     const box = el('agent-' + role + '-' + backend + '-existing');
     box.onchange = () => editAgents(draft => { draft.models[role + '_' + backend].existing = box.checked; });
@@ -4344,11 +4506,14 @@ if (typeof document !== 'undefined') {
   el('agent-waker-effort').onchange = () => editAgents(draft => { draft.waker.effort = el('agent-waker-effort').value; });
   el('agent-answer-deadline').oninput = () => editAgents(draft => { draft.deadline = el('agent-answer-deadline').value; });
   el('agent-usage-recording').onchange = () => editAgents(draft => { draft.usageRecording = el('agent-usage-recording').value; });
+  el('agent-team-mode').onchange = () => editAgents(draft => { draft.teamMode = el('agent-team-mode').value; });
+  el('agent-review-scope').onchange = () => editAgents(draft => { draft.reviewScope = el('agent-review-scope').value; });
   for (const backend of ['codex', 'claude']) {
     el('agent-sessions-' + backend).oninput = () => editAgents(draft => { draft.sessions[backend] = el('agent-sessions-' + backend).value; });
     el('agent-idle-' + backend).oninput = () => editRotation(draft => { draft.idle[backend] = el('agent-idle-' + backend).value; });
     el('rotation-context-' + backend).oninput = () => editRotation(draft => { draft.context[backend] = el('rotation-context-' + backend).value; });
   }
+  el('rotation-project-mode').onchange = () => editRotation(draft => { draft.mode = el('rotation-project-mode').value; });
   el('agent-new-worker-rotation').onchange = () => editRotation(draft => { draft.newWorkerRotation = el('agent-new-worker-rotation').value; });
   for (const key of ['delay', 'threshold']) {
     el('agent-batch-' + key).oninput = () => editAgents(draft => { draft.batch[key] = el('agent-batch-' + key).value; });

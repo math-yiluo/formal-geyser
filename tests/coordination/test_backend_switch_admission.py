@@ -1,6 +1,7 @@
 """A worker that asked to move to the other backend is admitted only on that account, and its next
 activation continues its task in a new conversation there, not first in its old one. It takes no
-further session on the account it leaves, for its waiting work or for a new task."""
+further session on the account it leaves, for its waiting work or for a new task. Only a turn of
+its that was interrupted and parked is first resumed where it was, in its own conversation."""
 from __future__ import annotations
 
 from uuid import uuid4
@@ -68,6 +69,57 @@ async def paused_on_codex(hub, run, title):
     await command(hub, "runtime.quiescent", {"worker_id": worker["id"],
                                              "snapshot": hub.blobs.snapshot(hub.workspace(worker["id"]))}, RUNNER)
     return await hub.worker(worker["id"]), attempt, request
+
+
+async def work_ready_on_codex(hub, run, title):
+    """A Codex worker with a conversation and its task's work ready to start: a plain claim of
+    it was held before it started by a pause that has ended."""
+    task = await command(hub, "task.publish", {"contract": {"title": title, "objective": f"Work on {title}."}})
+    worker = await command(hub, "worker.register")
+    attempt = await command(hub, "task.claim", {"task_id": task["id"], "revision": task["revision"],
+                                                "run_id": run["id"], "worker_id": worker["id"]})
+    await command(hub, "worker.bind_session", {
+        "worker_id": worker["id"], "thread_id": "thread-" + uuid4().hex, "model": "gpt-6-astra", "codex_home": None,
+        "codex_profile": {}, "settings": {"model": "gpt-6-astra", "effort": "xhigh"}}, RUNNER)
+    await record_saved_turn(hub, worker["id"])
+    await command(hub, "run.pause_after_turn", {"run_id": run["id"]})
+    await command(hub, "runtime.preflight_hold", {"worker_id": worker["id"], "attempt_id": attempt["id"],
+                                                  "reason": "Run control changed before any turn started"}, RUNNER)
+    await command(hub, "run.resume", {"run_id": run["id"]})
+    ready = await hub.worker(worker["id"])
+    assert (ready["state"], ready["work_intention"], ready["active_attempt"]) == ("idle", "working", None)
+    return ready
+
+
+async def interrupted_on_codex(hub, run, title):
+    """A Codex worker that was asked, during a turn, to move to Claude, and whose turn the
+    operator's pause of the run then interrupted: the interruption is parked, the request waits."""
+    profile = hub.config.codex.model_dump(mode="json")
+    task = await command(hub, "task.publish", {"contract": {"title": title, "objective": f"Work on {title}."}})
+    worker = await command(hub, "worker.register")
+    attempt = await command(hub, "task.claim", {"task_id": task["id"], "revision": task["revision"],
+                                                "run_id": run["id"], "worker_id": worker["id"]})
+    worker = await command(hub, "worker.bind_session", {
+        "worker_id": worker["id"], "thread_id": "thread-" + uuid4().hex, "model": "gpt-6-astra", "codex_home": None,
+        "codex_profile": profile, "settings": {"model": "gpt-6-astra", "effort": "xhigh"}}, RUNNER)
+    intent = await command(hub, "turn.reserve", {"worker_id": worker["id"]}, RUNNER)
+    remote = "turn-" + uuid4().hex
+    await command(hub, "turn.bind", {"intent_id": intent["id"], "remote_turn_id": remote}, RUNNER)
+    pending = await command(hub, "worker.select_backend", {"worker_id": worker["id"], "backend": "claude"})
+    assert (pending["backend"], pending["requested_backend"]) == ("codex", "claude")
+    await command(hub, "run.pause", {"run_id": run["id"]})
+    await command(hub, "turn.finish", {"intent_id": intent["id"], "status": "interrupted",
+                                       "terminal_observed": True, "process_quiet": True}, RUNNER)
+    parked = await command(hub, "runtime.park_interrupted", {
+        "attempt_id": attempt["id"], "task_id": task["id"], "task_revision": task["revision"],
+        "worker_id": worker["id"], "thread_id": worker["thread_id"], "remote_turn_id": remote,
+        "turn_intent_id": intent["id"], "usage_epoch": worker["usage_epoch"], "codex_profile": profile,
+        "terminal_observed": True, "process_quiet": True, "stop_reason": "operator_pause",
+        "snapshot": hub.blobs.snapshot(hub.workspace(worker["id"]))}, RUNNER)
+    waiting = await hub.worker(worker["id"])
+    assert (waiting["state"], waiting["backend"], waiting["active_attempt"]) == ("suspended", "codex", None)
+    assert await requested(hub, worker["id"]) == "claude"
+    return waiting, parked
 
 
 async def answer(hub, request):
@@ -163,6 +215,64 @@ async def test_a_move_held_since_admission_keeps_the_old_conversation(hub):
     assert (await hub.backend_status())["sessions"]["codex"]["live"] == 1
 
 
+async def test_a_hold_on_the_account_it_leaves_does_not_stop_a_worker_that_moves(hub):
+    run = await command(hub, "run.start")
+    worker = await work_ready_on_codex(hub, run, "Valuation estimates")
+    stays = await work_ready_on_codex(hub, run, "Residue fields")
+    await command(hub, "worker.select_backend", {"worker_id": worker["id"], "backend": "claude"})
+    # Codex, the account it leaves, is held; Claude has room.
+    assert await hub.hold_dispatch("usageLimitExceeded", "Limit reached", subject_id="turn") is True
+    assignment = await hub.next_assignment(run["id"])
+    assert assignment is not None and assignment["worker_id"] == worker["id"]
+    assert await rotations(hub, worker["id"]) == [("backend", "ready")]
+    # The runner's check before it starts anything is about the account the session runs on.
+    # Read against Codex it held the claim, which admission then made again at once.
+    control = await hub.run(run["id"], worker_id=worker["id"])
+    assert control["state"] == "running" and control["dispatch_hold"] is None
+    assert set(control["dispatch_holds"]) == {"codex"}
+    # So the activation goes on to its move, which needs nothing from Codex.
+    rotation = await hub.rotation_due(worker["id"], assignment)
+    began = await hub.begin_rotation(rotation["id"], handoff={"valid": False}, state_path="state.md")
+    assert began is not None and began["state"] == "started"
+    moved = await hub.worker(worker["id"])
+    assert (moved["backend"], moved["thread_id"]) == ("claude", None)
+    assert (await hub.run(run["id"], worker_id=worker["id"]))["dispatch_hold"] is None
+    # A worker that stays on the held account is stopped by it, and is not admitted.
+    assert (await hub.run(run["id"], worker_id=stays["id"]))["dispatch_hold"]["backend"] == "codex"
+    assert await hub.next_assignment(run["id"]) is None
+
+
+async def test_a_worker_that_moves_is_held_by_a_hold_on_the_account_it_moves_to(hub):
+    run = await command(hub, "run.start")
+    worker = await work_ready_on_codex(hub, run, "Valuation estimates")
+    await command(hub, "worker.select_backend", {"worker_id": worker["id"], "backend": "claude"})
+    assignment = await hub.next_assignment(run["id"])
+    assert assignment["worker_id"] == worker["id"] and await rotations(hub, worker["id"]) == [("backend", "ready")]
+    # Claude, where its session runs, is held after its admission.
+    assert await hub.hold_dispatch("claudeUsageLimit", "Limit reached", subject_id="turn") is True
+    control = await hub.run(run["id"], worker_id=worker["id"])
+    assert control["dispatch_hold"]["backend"] == "claude"
+    # The runner holds the claim before anything starts. It waits as a claim held by its own
+    # account does, with no recovery, and is not admitted again while Claude is held.
+    held = await command(hub, "runtime.preflight_hold", {
+        "worker_id": worker["id"], "attempt_id": assignment["id"], "reason": control["dispatch_hold"]["message"]}, RUNNER)
+    assert held["directive"] == "preflight_held"
+    waiting = await hub.worker(worker["id"])
+    assert (waiting["state"], waiting["work_intention"], waiting["active_attempt"]) == ("idle", "working", None)
+    assert (waiting["backend"], waiting["thread_id"]) == ("codex", worker["thread_id"])
+    assert await hub.next_assignment(run["id"]) is None
+    # When Claude is released it is admitted there and moves.
+    await command(hub, "run.resume", {"run_id": run["id"]})
+    await hub.finish_dispatch_release()
+    again = await hub.next_assignment(run["id"])
+    assert again is not None and again["worker_id"] == worker["id"]
+    assert (await hub.run(run["id"], worker_id=worker["id"]))["dispatch_hold"] is None
+    rotation = await hub.rotation_due(worker["id"], again)
+    assert rotation is not None and rotation["reason"] == "backend"
+    assert (await hub.begin_rotation(rotation["id"], handoff={"valid": False}, state_path="state.md"))["state"] == "started"
+    assert (await hub.worker(worker["id"]))["backend"] == "claude"
+
+
 async def test_a_worker_waiting_to_move_waits_while_its_old_conversation_has_open_records(hub):
     run = await command(hub, "run.start")
     worker, attempt, request = await paused_on_codex(hub, run, "Valuation estimates")
@@ -239,3 +349,76 @@ async def test_a_message_turn_about_no_task_moves_at_once(hub):
     assert (moved["backend"], moved["thread_id"]) == ("claude", None)
     assert await requested(hub, worker["id"]) is None
     assert (await hub.backend_status())["sessions"]["claude"]["live"] == 1
+
+
+async def test_a_parked_interruption_of_a_worker_that_asked_to_move_resumes_where_it_was(hub):
+    run = await command(hub, "run.start")
+    worker, parked = await interrupted_on_codex(hub, run, "Valuation estimates")
+    # Claude, where it asked to go, starts no session: the resume needs none there.
+    await command(hub, "runtime.set_concurrency", {"backend": "claude", "sessions": 0})
+    await command(hub, "run.resume", {"run_id": run["id"]})
+    # The interruption resumes only in its own conversation, which is on Codex. Waiting for the
+    # move first, the worker would wait for itself and never be admitted.
+    assignment = await hub.next_assignment(run["id"])
+    assert assignment is not None and assignment["worker_id"] == worker["id"]
+    assert assignment["interruption_id"] == parked["interruption_id"]
+    resumed = await hub.worker(worker["id"])
+    assert (resumed["backend"], resumed["thread_id"]) == ("codex", worker["thread_id"])
+    assert (await hub.list_interruptions())[0]["state"] == "resumed"
+    # Nothing rotates, and the session counts toward Codex, where it runs.
+    assert await hub.rotation_due(worker["id"], assignment) is None
+    assert await rotations(hub, worker["id"]) == []
+    sessions = (await hub.backend_status())["sessions"]
+    assert (sessions["codex"]["live"], sessions["claude"]["live"]) == (1, 0)
+    assert (await hub.run(run["id"], worker_id=worker["id"]))["dispatch_hold"] is None
+    assert await requested(hub, worker["id"]) == "claude"
+    # The resumed turn ends in a wait. The worker's next activation is its move.
+    actor = Actor(role=Role.WORKER, worker_id=worker["id"], attempt_id=assignment["id"],
+                  fencing_token=assignment["fencing_token"])
+    request = await command(hub, "message.request", {
+        "request_key": "scope-" + uuid4().hex, "title": "Scope", "text": "Which record is meant?"}, actor)
+    await command(hub, "task.pause", {"reason": "Wait for the operator's answer.", "checkpoint": CHECKPOINT,
+                                      "predicate": request["wait_predicate"]}, actor)
+    await command(hub, "runtime.quiescent", {"worker_id": worker["id"],
+                                             "snapshot": hub.blobs.snapshot(hub.workspace(worker["id"]))}, RUNNER)
+    await answer(hub, request)
+    assert worker["id"] not in await admitted_workers(hub, run)  # Claude is still full.
+    await command(hub, "runtime.set_concurrency", {"backend": "claude", "sessions": 1})
+    await command(hub, "runtime.set_concurrency", {"backend": "codex", "sessions": 0})
+    again = await hub.next_assignment(run["id"])
+    assert again is not None and again["worker_id"] == worker["id"]
+    assert await rotations(hub, worker["id"]) == [("backend", "ready")]
+    rotation = await hub.rotation_due(worker["id"], again)
+    began = await hub.begin_rotation(rotation["id"], handoff={"valid": False}, state_path="state.md")
+    assert began is not None and began["state"] == "started"
+    moved = await hub.worker(worker["id"])
+    assert (moved["backend"], moved["thread_id"], await requested(hub, worker["id"])) == ("claude", None, None)
+
+
+async def test_a_parked_interruption_of_a_worker_that_asked_to_move_waits_for_the_account_it_is_on(hub):
+    run = await command(hub, "run.start")
+    worker, parked = await interrupted_on_codex(hub, run, "Valuation estimates")
+    await command(hub, "run.resume", {"run_id": run["id"]})
+    # Codex is full; Claude has room. The interrupted turn is not continued on Claude, and the
+    # worker is not moved past it.
+    await command(hub, "runtime.set_concurrency", {"backend": "codex", "sessions": 0})
+    assert await hub.next_assignment(run["id"]) is None
+    waiting = await hub.worker(worker["id"])
+    assert (waiting["state"], waiting["backend"], waiting["thread_id"]) == ("suspended", "codex", worker["thread_id"])
+    assert (await hub.list_interruptions())[0]["state"] == "parked"
+    assert await requested(hub, worker["id"]) == "claude"
+    # Codex is held: the same.
+    await command(hub, "runtime.set_concurrency", {"backend": "codex", "sessions": 1})
+    assert await hub.hold_dispatch("usageLimitExceeded", "Limit reached", subject_id="turn") is True
+    assert await hub.next_assignment(run["id"]) is None
+    assert (await hub.list_interruptions())[0]["state"] == "parked"
+    # Once Codex can start a session the interruption resumes there.
+    await command(hub, "run.resume", {"run_id": run["id"]})
+    await hub.finish_dispatch_release()
+    assignment = await hub.next_assignment(run["id"])
+    assert assignment is not None and assignment["interruption_id"] == parked["interruption_id"]
+    assert (await hub.worker(worker["id"]))["backend"] == "codex"
+    # With room on Claude too, no move is prepared for this activation, and it counts on Codex.
+    assert await rotations(hub, worker["id"]) == []
+    sessions = (await hub.backend_status())["sessions"]
+    assert (sessions["codex"]["live"], sessions["claude"]["live"]) == (1, 0)

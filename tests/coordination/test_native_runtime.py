@@ -82,12 +82,12 @@ def referenced_message(workspace, message):
 async def native_runtime(tmp_path_factory):
     hubs = []
 
-    async def create(*, repository=False, packet_bytes=32768):
+    async def create(*, repository=False, packet_bytes=32768, team_mode="single-worker"):
         if repository and shutil.which("git") is None:
             pytest.skip("Local Git is required")
         root = tmp_path_factory.mktemp("nr")
         config = ProjectConfig(repository=RepositoryConfig(enabled=repository),
-                               limits=Limits(packet_bytes=packet_bytes))
+                               limits=Limits(packet_bytes=packet_bytes), team_mode=team_mode)
         initialize(root, config)
         hub = Hub(root)
         hubs.append(hub)
@@ -109,7 +109,11 @@ async def native_runtime(tmp_path_factory):
 
 
 async def claim(case, task=None):
+    """A new worker joins the task as its collaborator (the two-worker mode, which this chooses
+    for the project), its first executor's recruitment decided yes."""
     task = task or case.host
+    if (await case.hub.team_mode())["mode"] != "two-worker":
+        await command(case.hub, "runtime.set_team_mode", {"mode": "two-worker"})
     current = await case.hub.task(task["id"])
     initial_worker = current["collaboration"].get("recruitment", {}).get("initial_worker_id")
     if initial_worker and current["collaboration"]["recruitment"]["recruitment_decision"] == "pending":

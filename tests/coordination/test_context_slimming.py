@@ -190,6 +190,9 @@ def test_notifications_are_one_line_summaries_with_their_files():
         "report_material_path": ".private/material/ab.json", "rationale": "x" * 5000})
     assert summary == "review submitted: verdict request_changes; candidate id c-1"
     assert files == [".private/material/ab.json"]
+    # A candidate published without a reviewer is not announced as an approval.
+    assert _notification_summary("review.submitted", {"verdict": "approve", "waived": True, "candidate_id": "c-2"})[0] == (
+        "review waived: outcome published without a reviewer; candidate id c-2")
     view = project_packet({"task": {"id": "t"}, "updates": [
         {"kind": "artifact.accepted", "object_id": "a-1", "payload": {"policy": "lean.proof@1", "sha256": "f" * 64}}]})
     assert view["notifications"] == [{"event": "artifact.accepted", "reference": "a-1",

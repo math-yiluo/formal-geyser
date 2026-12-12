@@ -90,7 +90,7 @@ function history(id, key = 'native-main') {
   ], has_more: false, next_before: null};
 }
 
-function harness(workers = [second, ordinary, direct], handler) {
+function harness(workers = [second, ordinary, direct], handler, saveLeanSettings) {
   const elements = new Map();
   for (const [, tag, attributes, id] of markup.matchAll(/<([a-z]+)([^>]*\bid="([^"]+)"[^>]*)>/g)) {
     const element = new Element(tag);
@@ -113,6 +113,10 @@ function harness(workers = [second, ordinary, direct], handler) {
     location: {reload() {}},
     async fetch(url, options) {
       requests.push({url, ...options});
+      if (url === '/v1/runtime/domain-service/settings' && options.method === 'POST' && saveLeanSettings) {
+        saveLeanSettings(JSON.parse(options.body));
+        return {ok: true, json: async () => ({ok: true})};
+      }
       assert.equal(options.method, 'GET', 'Browsing must never send commands or start model execution');
       let result;
       if (url === '/v1/overview?compact=true') result = state.overview;
@@ -145,6 +149,33 @@ test('reviewer names use their independent number and never use a legacy worker 
   assert.equal(principalName(undefined, direct.id), 'Unregistered contributor');
   assert.equal(principalNumber({...second, worker_number: 900}), 2);
   assert.equal(principalNumber({kind: 'review', display_name: 'Reviewer 10'}), 10);
+});
+
+test('the Lean form saves and reloads independent replay choices in both directions', async () => {
+  const setting = (value, configured = value) => ({value, configured, source: value === configured ? 'config' : 'operator'});
+  const settings = {replay_dev_checks: setting(false), replay_integrations: setting(true)};
+  const posted = [];
+  const app = harness([], undefined, changes => {
+    posted.push(changes);
+    for (const [name, value] of Object.entries(changes)) {
+      settings[name] = setting(value, settings[name].configured);
+    }
+  });
+  app.state.overview.lean_resources = {running: true, instance: 'i1', threads: 8, threads_in_use: 0,
+    jobs: [], counts: {}, sessions: [], settings};
+  await app.load(); await app.refresh();
+  const controls = app.el('lean-controls');
+  const checkboxes = () => controls.querySelector('fieldset').querySelectorAll('input');
+  assert.equal(controls.querySelector('legend').textContent, 'Kernel replay for checks that have not started');
+  assert.deepEqual(checkboxes().map(input => [input.type, input.checked]), [['checkbox', false], ['checkbox', true]]);
+  for (const dev of [true, false]) {
+    const [development, integration] = checkboxes();
+    development.checked = dev; development.onchange();
+    integration.checked = !dev; integration.onchange();
+    await controls.querySelectorAll('button').find(button => button.textContent === 'Apply').onclick();
+    assert.deepEqual(posted.at(-1), {replay_dev_checks: dev, replay_integrations: !dev});
+    assert.deepEqual(checkboxes().map(input => input.checked), [dev, !dev]);
+  }
 });
 
 test('sidebar markup supplies independent native disclosures and an inclusive history pane', () => {
@@ -303,6 +334,23 @@ test('the Lean tab lists the Lean service queue without blocking normal conversa
     ['Worker 0', 'Proof candidate c-1', 'Validation, priority · running under 1 min', '6 threads · 3.0 GiB'],
     ['Reviewer 1', 'lean_check Example', '#1 · Dev check · waiting under 1 min'],
     ['You', 'formalizectl check Other', '#2 · Dev check · waiting 2 min']]);
+  // A check whose build waits for a build slot, or for its threads once it has one, is not listed as running.
+  const queue = app.state.overview.lean_resources;
+  app.state.overview = {...app.state.overview, lean_resources: {...queue, build_slots: 8, build_slots_taken: 8, jobs: [...queue.jobs,
+    {id: 'd', lane: 'official', owner: 'validation', label: 'Proof candidate c-2', state: 'slot', waits_for: 'slot', threads: 0,
+     blocking: false, seconds: 30},
+    {id: 'e', lane: 'integrator', owner: 'integrator', label: 'Batch 7', state: 'slot', waits_for: 'threads', threads: 0,
+     blocking: false, seconds: 125}]}};
+  await app.refresh();
+  assert.equal(app.el('lean-stats').textContent, 'Lean service · 1 running · 2 waiting · 2 for a build slot');
+  assert.match(list.textContent, /6 of 16 threads in use · 8 of 8 build slots taken · 12\.0 GiB free/);
+  assert.deepEqual(list.children.filter(row => row.tag === 'h3').map(row => row.textContent),
+    ['Running (1)', 'Waiting for a build slot (2)', 'Waiting (2)']);
+  assert.deepEqual(list.children.filter(row => row.className === 'lean-row').slice(1, 3).map(row => row.children.map(item => item.textContent)), [
+    ['Validation', 'Proof candidate c-2', 'Validation · waiting for a slot · started under 1 min ago'],
+    ['Integrator', 'Batch 7', 'Integration · has its slot, waiting for its threads · started 2 min ago']]);
+  app.state.overview = {...app.state.overview, lean_resources: queue};
+  await app.refresh();
   app.button(direct.id).onclick(); await settle();
   assert.equal(app.el('message').disabled, false);
   // A service that has the operator's controls shows its settings and each check's buttons.
@@ -334,6 +382,7 @@ test('the Lean tab lists the Lean service queue without blocking normal conversa
   assert.equal(app.el('lean-count').textContent, '(off)');
   assert.equal(app.el('lean-stats').textContent, 'Lean service · off');
   assert.match(list.textContent, /Not running\. It starts with the next Lean check\./);
+  assert.equal(list.querySelector('button').textContent, 'Start Lean service to edit controls');
   app.state.overview = {...app.state.overview, lean_resources: null};  // Not a Lean project.
   await app.refresh();
   assert.equal(tab.classList.contains('hidden'), true);

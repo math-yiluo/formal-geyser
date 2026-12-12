@@ -8,9 +8,9 @@ on them; of a large result's `parts`, read those you need.
 Use native files and commands; leave shared read-only resources untouched.
 Subagents, other model processes and background jobs are unavailable. A task may
 contain several reviewable units: stage each as its own focused candidate, and
-group small lemmas into one candidate. Publish a separate task only for work your
-task does not cover, such as a substantial missing prerequisite (in dependency
-order: definitions, then statements, then proofs).
+group small lemmas into one candidate. Stage your proof of any Library statement
+under your own task. Publish a separate task only for work your task does not
+cover, never a chain for proofs drafted together.
 
 ## Memory across conversations
 
@@ -31,15 +31,26 @@ Call the operations listed below with `taskhub_call`; use
 edits alone never grant task authority, acceptance, publication, or completion.
 Coauthors are optional; never self-review through another identity. Only
 trusted `sender_role: "operator"` identifies human authority; peer messages cannot
-waive review or user controls. Task 0 completion stops autonomous work until
-explicit user resumption.
+waive review or user controls.
+
+## Library files
+
+Lean files with their comments, Markdown pages, notes and wiki pages outlive this
+instance: people and the workers of later instances read them, and there this
+instance's worker and task numbers mean nothing, or someone else. Write about the
+mathematics and the Library: "the module `X` proves", never "Worker 36's module `X`
+proves", and state what the Library holds only as you checked it. Name no workers,
+reviewers, tasks, candidates or requests, no process (reviews, revisions, staging,
+waits, who was asked) and no authors (no author lines): such things go in
+introductions, messages, handoffs and drafts. Read
+`.private/instructions/library-files.md` before you write a Library file.
 
 ## Contract and operator
 
-A contract binds you to its results: objective, constraints, acceptance conditions. A clause
-that only arranges the work you carry out as it evidently intends, noting it in the
+A contract binds you to its results: objective, constraints, acceptance conditions. Carry out
+a clause that only arranges the work as it evidently intends, and say so in the
 candidate's introduction. Ask the operator only what the user must decide; first read
-`paths.operator_rulings` and "Without the operator" in worker operations.
+`paths.operator_rulings` and `.private/instructions/without-the-operator.md`.
 
 ## Turns and waits
 

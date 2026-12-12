@@ -45,6 +45,13 @@ CREATE TABLE IF NOT EXISTS task_revision_history(
  task_id TEXT NOT NULL,revision INTEGER NOT NULL,previous_revision INTEGER NOT NULL,
  author_id TEXT NOT NULL,reason TEXT NOT NULL,material INTEGER NOT NULL,created_at INTEGER NOT NULL,
  PRIMARY KEY(task_id,revision));
+-- A requirement of a task's first contract in whose place the operator put one on another task
+-- (task.revise with `replaces`): a completion then answers the current requirement under the key
+-- and no longer the first one (collaboration.replaced_requirements).
+CREATE TABLE IF NOT EXISTS requirement_replacements(
+ task_id TEXT NOT NULL REFERENCES tasks(id),key TEXT NOT NULL,revision INTEGER NOT NULL,
+ original_json TEXT NOT NULL,replacement_json TEXT NOT NULL,reason TEXT NOT NULL,created_at INTEGER NOT NULL,
+ PRIMARY KEY(task_id,key));
 CREATE TABLE IF NOT EXISTS task_completion_declarations(
  id TEXT PRIMARY KEY,task_id TEXT NOT NULL REFERENCES tasks(id),task_revision INTEGER NOT NULL,
  original_contract_hash TEXT NOT NULL,declarer_id TEXT NOT NULL,

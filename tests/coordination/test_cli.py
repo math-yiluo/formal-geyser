@@ -116,7 +116,7 @@ def test_doctor_probes_version_without_model_work(tmp_path, monkeypatch):
 
     def version(arguments, **kwargs):
         calls.append(arguments)
-        return SimpleNamespace(returncode=0, stdout="codex-cli 0.167.2\n", stderr="")
+        return SimpleNamespace(returncode=0, stdout="codex-cli 0.177.3\n", stderr="")
 
     monkeypatch.setattr("formal_geyser.coordination.cli.subprocess.run", version)
     result = runner.invoke(app, ["--project", str(tmp_path), "doctor"])

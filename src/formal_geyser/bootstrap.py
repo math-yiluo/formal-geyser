@@ -13,7 +13,7 @@ import os
 import re
 import subprocess
 import tomllib
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Any
 
@@ -35,7 +35,7 @@ from .bootstrap_pins import (
 from .coordination.models import Actor, Command, Role
 from .coordination.repository import RepositoryError
 from .coordination.snapshot_limits import MAX_SNAPSHOT_BYTES, MAX_SNAPSHOT_FILES
-from .coordination.storage import atomic_json, digest
+from .coordination.storage import BlobStore, atomic_json, digest
 from .lean_service import client as lean_service
 from .mathematical_artifacts import snapshot_module_order, validate_snapshot_sources
 from .registry import (
@@ -447,14 +447,20 @@ async def _validate_registered_environment(hub, record: EnvironmentRecord) -> No
         raise ValueError("The pinned Lean installation has no Lake executable")
 
 
-async def _check_seed(hub, snapshot: str, environment_id: str) -> dict:
+REPLAY_RECORD = "initialization-replay.json"  # Beside the initialization record: what replay_initial reads.
+
+
+async def _check_seed(hub, snapshot: str, environment_id: str, adopt: Sequence[Path] = ()) -> dict:
+    """Build the initial Library, optionally adopting earlier outputs for the same source.
+    Keep the inputs for replay_initial if the operator's setting defers the replay."""
     entries = validate_snapshot_sources(hub.blobs, snapshot)
     modules = snapshot_module_order(hub.blobs, entries)
     if not modules:
         return {"ok": True, "checked_module_count": 0, "proof_accepted": False}
     environment, _ = await ObjectRegistry(hub).get(environment_id, "environment", approved=True)
     checked = await lean_service.check(hub.root, environment, hub.blobs, snapshot=snapshot, modules=modules,
-                                       lane="official", owner="operator", label="Initial Library")
+                                       lane="official", owner="operator", label="Initial Library", adopt=adopt,
+                                       kernel_replay="replay_adopted" if adopt else "replay_initial")
     result = checked["compilation"] if checked["doctor"]["ok"] else {"ok": False, "doctor": checked["doctor"]}
     # The full report, with every module, goes beside the receipt, which must stay small: each
     # admission reads at most 1 MiB of it (require_ready), and the module names of a large Library
@@ -463,9 +469,61 @@ async def _check_seed(hub, snapshot: str, environment_id: str) -> dict:
     if not result["ok"]:
         raise ValueError("Initial Library does not compile with the pinned environment; "
                          "see .task-based/initialization-check.json")
-    return {"ok": True, "checked_module_count": len(modules), "checked_modules_sha256": digest(modules),
-            "report": "initialization-check.json", "proof_accepted": False,
-            "scope": "Compilation of operator-supplied baseline; no synthetic mathematical acceptance"}
+    found = {"ok": True, "checked_module_count": len(modules), "checked_modules_sha256": digest(modules),
+             "report": "initialization-check.json", "proof_accepted": False,
+             "scope": "Compilation of operator-supplied baseline; no synthetic mathematical acceptance"}
+    if adopt:
+        adoption = result.get("adoption") or {}
+        found.update(adopted_builds=[str(item) for item in adopt], adopted_modules=adoption.get("approved", 0))
+    if (result.get("kernel_replay") or {}).get("ok"):
+        found["kernel_replay"] = "passed"
+        # This retry may have completed a previously deferred replay.
+        (hub.state_dir / REPLAY_RECORD).unlink(missing_ok=True)
+    else:
+        found["kernel_replay"] = "deferred"
+        atomic_json(hub.state_dir / REPLAY_RECORD, {
+            "format": 1, "state": "deferred", "snapshot": snapshot,
+            "environment": environment.model_dump(mode="json"), "blobs": str(Path(hub.blobs.root).resolve())})
+    return found
+
+
+async def replay_initial(root: Path) -> dict[str, Any]:
+    """Replay in the kernel the initial Library of an instance whose initial check deferred it.
+
+    It asks the instance's Lean service for one official check of the frozen initial Library:
+    nothing is compiled that is already built, and every module whose compiled bytes have not
+    passed is replayed. It reads what the initial check wrote for it (REPLAY_RECORD) and needs
+    neither the hub nor a stopped instance, so it may run while the instance works; a module an
+    official build has replayed meanwhile is not replayed again."""
+    path = initialization_path(root).with_name(REPLAY_RECORD)
+    try:
+        record = json.loads(path.read_text(encoding="utf-8"))
+        environment = EnvironmentRecord.model_validate(record["environment"])
+        snapshot, blobs = record["snapshot"], BlobStore(Path(record["blobs"]))
+    except (OSError, ValueError, KeyError, TypeError) as error:
+        raise ValueError("This instance has no kernel replay of its initial Library left to do: "
+                         f"{path} cannot be read") from error
+    modules = snapshot_module_order(blobs, validate_snapshot_sources(blobs, snapshot))
+    checked = await lean_service.check(root, environment, blobs, snapshot=snapshot, modules=modules,
+                                       lane="official", owner="operator",
+                                       label="Kernel replay of the initial Library", kernel_replay="replay_deferred")
+    result = checked["compilation"] if checked["doctor"]["ok"] else {"ok": False, "doctor": checked["doctor"]}
+    atomic_json(path.with_name("initialization-replay-check.json"), result)
+    replay = result.get("kernel_replay") or {}
+    passed = result["ok"] and replay.get("ok") is True
+    record.update(state="passed" if passed else "failed", checked_module_count=len(modules),
+                  replayed_modules=len(replay.get("replayed_modules", [])),
+                  previously_replayed_modules=len(replay.get("previously_replayed_modules", [])))
+    if passed:
+        record.pop("reason", None)
+    else:
+        record["reason"] = str(result.get("reason") or "see initialization-replay-check.json")
+    atomic_json(path, record)
+    summary = {key: value for key, value in record.items() if key != "environment"}
+    if not passed:
+        raise ValueError("The kernel replay of the initial Library did not pass: "
+                         f"{record['reason']}; see {path.with_name('initialization-replay-check.json')}")
+    return summary
 
 
 def _same_lock(baseline: Baseline, packages: tuple[PackagePin, ...],
@@ -481,14 +539,20 @@ def _same_lock(baseline: Baseline, packages: tuple[PackagePin, ...],
 
 
 async def prepare_project(hub, *, from_library: Path | None = None, lean_lock: Path | None = None,
-                          progress: Progress = None) -> dict[str, Any]:
+                          adopt: Sequence[Path] = (), progress: Progress = None) -> dict[str, Any]:
     """Prepare one stopped instance; ownership is held by the caller's ProjectOwner.
 
     The instance's Lean environment (seed_lock) is fixed together with its initial Library: the
     baseline and the complete package pins are written into the Library's lock file when it is
     captured, and later calls read them from the initialization record.
+
+    `adopt`: Lake projects already built from the same sources, with the same toolchain and
+    libraries. The check of the initial Library takes from them the compiled outputs of the
+    modules they compiled from the same source, and compiles the others (lake_adopt.py). They are
+    kept in the initialization record, so a later call goes on with them.
     """
     from .bootstrap_cache import prepare_cache, resolve_packages
+    from .lake_adopt import check_projects
 
     if hub.config.domain != "lean":
         raise ValueError("Pinned dependency preparation requires a Lean project")
@@ -506,6 +570,8 @@ async def prepare_project(hub, *, from_library: Path | None = None, lean_lock: P
             raise ValueError("Stop and reconcile all execution before preparing this instance")
     await hub.db.call(quiet)
     previous = read_initialization(hub.root) or {}
+    adopted = ([str(item) for item in check_projects(adopt)] if adopt
+               else [str(item) for item in previous.get("adopted_builds") or []])
     source = str(from_library.expanduser().resolve()) if from_library is not None else previous.get("source_directory")
     if previous.get("initial_snapshot") and from_library is not None and source != previous.get("source_directory"):
         raise ValueError("An initial Library is already frozen; use a new instance for a different baseline")
@@ -523,6 +589,8 @@ async def prepare_project(hub, *, from_library: Path | None = None, lean_lock: P
         state["lean_lock"] = lock_path
     if packages:
         state["packages"] = [pin.document() for pin in packages]
+    if adopted:
+        state["adopted_builds"] = adopted
     state.pop("error", None)
     atomic_json(initialization_path(hub.root), state)
     try:
@@ -576,8 +644,13 @@ async def prepare_project(hub, *, from_library: Path | None = None, lean_lock: P
         state["environment_artifact"] = environment_id
         atomic_json(initialization_path(hub.root), state)
         if not previous.get("seed_check", {}).get("ok"):
-            _progress(progress, "Checking the initial Library against the prepared environment.")
-            state["seed_check"] = await _check_seed(hub, snapshot, environment_id)
+            if adopted:
+                _progress(progress, "Checking the initial Library against the prepared environment, taking the "
+                                    f"compiled outputs of {len(adopted)} earlier build{'s' if len(adopted) > 1 else ''}.")
+                state["seed_check"] = await _check_seed(hub, snapshot, environment_id, [Path(item) for item in adopted])
+            else:
+                _progress(progress, "Checking the initial Library against the prepared environment.")
+                state["seed_check"] = await _check_seed(hub, snapshot, environment_id)
             atomic_json(initialization_path(hub.root), state)
         if status.get("initialized"):
             head = previous.get("initial_commit", status["head"])
@@ -588,7 +661,8 @@ async def prepare_project(hub, *, from_library: Path | None = None, lean_lock: P
                 if status.get("reconciliation_required"):
                     recorded = await hub.db.call(lambda c: bool(c.execute(
                         "SELECT 1 FROM events WHERE kind='repository.initialized'").fetchone()) or bool(c.execute(
-                        "SELECT 1 FROM repository_publications").fetchone()))
+                        "SELECT 1 FROM repository_publications").fetchone()) or bool(c.execute(
+                        "SELECT 1 FROM library_edit_publications").fetchone()))
                     if recorded:
                         raise ValueError("Reconcile the existing public repository before preparing this instance")
                     # The initial Git commit may survive a rolled-back SQLite

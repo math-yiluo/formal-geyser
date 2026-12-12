@@ -19,15 +19,15 @@ import tarfile
 import urllib.request
 from pathlib import Path
 
-VERSION = "0.167.2"
+VERSION = "0.177.3"
 REGISTRY = "https://registry.npmjs.org/@openai/codex/-/"
 PACKAGES = {
-    "codex": ("codex-0.167.2.tgz",
-              "sha512-6OFkr2ndzTdFb32OEiUlM9BgpeY8+wnMe8vRhuvt+22TnxVR39KnJ22Ghay98IY9OmEltoNgFN4GALUkxFQCOw=="),
-    "codex-linux-x64": ("codex-0.167.2-linux-x64.tgz",
-                        "sha512-2Rw3VkWonMxwCSgOw+NkiKLOuOzyoQNWmxU7x8GniesdMfhKc4asNqOzTgQwJLKCrSlPc4/6fYTaH7fYcuGWGQ=="),
-    "codex-linux-arm64": ("codex-0.167.2-linux-arm64.tgz",
-                          "sha512-x/PhPRq0X+hBZDqXKE0YIm4NZoSyCF99KcJJWRn0B2WNdmYk3eBDtjNO5+wl7zWMCBwjTOev5Tz2ZZ6+Y14YQA=="),
+    "codex": ("codex-0.177.3.tgz",
+              "sha512-BsV11FZ+jcJCSurNPJjNBellFaer9zdc9V4U5JWDnxWuwxIyk7BiC3oVY8GSk4qF0Byewn3qf55TEDUqb98LPw=="),
+    "codex-linux-x64": ("codex-0.177.3-linux-x64.tgz",
+                        "sha512-l6avzBA53njl5CfebGNa2PN/sYb7QrNMgb598P9SRgpGmemNGVrt3IeW8Ov4ZCsZdMzkoZvl897mBzR+RjzRmg=="),
+    "codex-linux-arm64": ("codex-0.177.3-linux-arm64.tgz",
+                          "sha512-UKpOueFYuSQzb9g004tLHgrGbTTBSQ9NVU5AOLxI+urQkaXayKKrEUj5SJtnmdmm8ADSboSICNIT3EUplwoXPA=="),
 }
 # Machine names, and the package and target CPU of their native build.
 ARCHITECTURES = {"x86_64": ("x64", "x86_64"), "amd64": ("x64", "x86_64"),

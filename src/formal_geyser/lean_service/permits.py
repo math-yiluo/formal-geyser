@@ -19,8 +19,10 @@ With `[lean_service] compile_permits` every Lean process of a job asks before it
   scheduler.allowances) and how much memory may still be let in. A waiting process is granted when
   its job has a thread for it and what its module held when it was last compiled fits (for a
   module never measured, what modules mostly hold: `_unmeasured`), in the order they asked. One that does not fit is passed over, until it has waited HEAD_SECONDS:
-  then nothing of its job goes before it. A job with no process running is granted one whatever
-  memory there is, so every job goes on, unless the Integrator has the machine (`blocked`).
+  then only what cannot delay it goes before it (`_shadow`): a compile that ends before the
+  memory it waits for comes free, or one that fits beside it then. A job with no process running
+  is granted one whatever memory there is, so every job goes on, unless the Integrator has the
+  machine (`blocked`).
 - A compile's request file is locked by the process that wrote it, and the compiler it becomes
   keeps the lock: the compile has ended, however it ended, when the lock is free. Nothing here
   depends on process numbers, which a sandbox may number in its own way.
@@ -32,10 +34,23 @@ compile that ends hands its thread to the next one without waiting for the servi
 The event loop never waits for a step either: what it asks (`add`, `acquire`, `release`, `allow`)
 is queued and taken in at the next step, and what it reads (`demand`) is what the last step left.
 
+- A compile that ends is asked one thing more: whether it wrote its module's compiled file
+  (`_wrote`). Lean writes none for a module with an error, so a compile that was granted and left
+  none has failed. One that wrote it has run in full, however short it was, and its seconds and
+  size count for the module's next compile (`_record`). A build that asks for it (`build` with
+  `end_after_error`) is ended some time after its first failed compile: from then on every
+  compile that waits is refused, its stand-in compiler ends without compiling, and Lake, which
+  starts nothing behind a failed module, ends by itself once the compiles that run have ended,
+  with its report of the errors it met and its outputs as they are (`built` says so).
+
 A build writes its own request directory, so everything read there is data. A request names its
 module by where its output goes, and that counts only below the build's own directory; a compile
 is measured only in a process that names the registered compiler; and a module's size goes down
-slowly, and only by a compile that ran about as long as the module's compiles do (`_record`).
+slowly by a compile that ran about as long as the module's compiles do, and to what a much
+shorter one held only when that one wrote the module's compiled file (`_record`). That file is
+the build's own too: with it a build can bring down the size of a module it names to what a
+process of its own held, no further, and the next compile of the module, measured as every
+compile is, puts it up again at once.
 """
 from __future__ import annotations
 
@@ -61,7 +76,7 @@ from uuid import uuid4
 from ..coordination.storage import digest
 from ..registry import EnvironmentUnavailable, file_sha256
 from .osjobs import process_memory
-from .scheduler import GIB, Demand
+from .scheduler import GIB, OVERDUE, Demand
 
 logger = logging.getLogger(__name__)
 GATE = Path(__file__).with_name("lean_gate.py")
@@ -73,8 +88,16 @@ STEP_SECONDS = 0.2
 ALIVE_SECONDS = 5.0
 MEASURE_SECONDS = 1.0
 # A waiting process that does not fit in memory lets later ones of its job go first for this
-# long; then they wait for it, so that the memory it needs can come free.
+# long; then it is the head of its job's waiting processes, and only what cannot delay it goes
+# before it (`_shadow`), so that the memory it needs can come free. Were nothing of
+# its job to go before it at all, a build with several large modules ready at once would run
+# them one after the other while its other compiles waited.
 HEAD_SECONDS = 60.0
+# How long the compile of a module that was never measured is taken to run, where that decides
+# whether it may go before a head: as the modules that were, at the time below which this share
+# of them lie, once UNMEASURED_MODULES are measured; until then it is not known, and such a
+# compile does not go before a head by its time.
+UNMEASURED_SECONDS_SHARE = 0.95
 # A process that has waited this long is not on its way to a permit any more: its job is held up
 # (scheduler.Demand.overdue). Shorter, and every compile that arrives between two steps would count.
 OVERDUE_SECONDS = 2.0
@@ -93,6 +116,13 @@ UNMEASURED_SHARE = 0.95
 # A compile that ran for less than this share of its module's last full compile says nothing of
 # how little the module holds (`_record`).
 COMPLETE_SHARE = 0.5
+# A compile wrote its module's compiled file when that file is no older than the compile's permit,
+# less this: a file's time is the file system's, which runs a little behind the clock.
+WRITTEN_SLACK = 2.0
+# What a refused compile is granted (lean_gate.REFUSED): no thread. A gate older than refusals
+# reads it as one thread and compiles.
+REFUSED = 0
+FAILED_LISTED = 50  # Failed modules a build's summary names (`built`).
 MOST_REQUESTS = 1024  # Of one build, waiting or running at once: Lake starts no more compiles than its threads.
 STEP_REQUESTS = 128  # Of one build, taken in at one step: the rest wait for the next.
 MOST_REFUSED = 4096  # Names in a build's request directory that are remembered as no requests.
@@ -170,8 +200,15 @@ def compiled_module(arguments: list[str], root: str | None = None) -> tuple[str 
     source file; None for what the arguments do not tell. With `root`, the directory its build
     runs in, a module counts only if that output is below it: the arguments are the build's own
     word, and a build names the modules of its own tree."""
+    module, source, _ = _compiled(arguments, root)
+    return module, source
+
+
+def _compiled(arguments: list[str], root: str | None = None) -> tuple[str | None, str | None, str | None]:
+    """As compiled_module, and with `root` the .olean itself, where the service reads it: a build
+    runs in its directory under the name the service knows it by."""
     source = next((item for item in arguments if item.endswith(".lean") and not item.startswith("-")), None)
-    module = None
+    module = written = None
     for index, item in enumerate(arguments[:-1]):
         output = arguments[index + 1]
         if item == "-o" and output.endswith(".olean"):
@@ -182,7 +219,8 @@ def compiled_module(arguments: list[str], root: str | None = None) -> tuple[str 
             _, found, relative = output.replace(os.sep, "/").rpartition("/.lake/build/lib/lean/")
             if found and relative:
                 module = relative[:-len(".olean")].replace("/", ".")
-    return module, source
+                written = output if root is not None else None
+    return module, source, written
 
 
 @dataclass
@@ -202,6 +240,9 @@ class _Process:
     pid: int | None = None  # Found among its job's processes, to measure it.
     memory: int = 0  # What it held when it was last measured,
     peak: int = 0  # and the most it held.
+    output: str | None = None  # A compile's .olean, where the service reads it (`_wrote`).
+    granted_wall: float = 0.0  # The time of day of its permit, to compare with that file's.
+    refused: bool = False  # It was told to end without compiling: its build is ending.
 
 
 @dataclass
@@ -224,6 +265,15 @@ class _Job:
     starved: float = 0.0  # Seconds it ran with processes waiting and none running.
     touched: float = 0.0
     measured: float = 0.0
+    # Of its Lake build: how long after its first failed compile it is ended (None: never), when
+    # that compile ended, the modules whose compiles failed (the first FAILED_LISTED by name),
+    # whether it is being ended, and how many compiles were refused for that.
+    grace: float | None = None
+    failed_at: float | None = None
+    failed: list[str] = field(default_factory=list)
+    failures: int = 0
+    ending: bool = False
+    refusals: int = 0
 
 
 @dataclass(frozen=True)
@@ -242,14 +292,17 @@ class Held(Demand):
 
 
 class Permits:
-    def __init__(self, root: Path, *, compile_threads: int = 1, clock: Callable[[], float] = time.monotonic):
+    def __init__(self, root: Path, *, compile_threads: int = 1, clock: Callable[[], float] = time.monotonic,
+                 wall: Callable[[], float] = time.time):
         self.root = Path(root)
         self.compile_threads = max(1, compile_threads)
         self.clock = clock
+        self.wall = wall  # The time of day, as the file system gives a file's.
         # What each module's compile held at its peak, and how long it ran, when it last ran in full.
         self.sizes: dict[str, int] = {}
         self.seconds: dict[str, float] = {}
         self._usual: tuple[int, int] | None = None  # How many modules were measured, and `_unmeasured` for them.
+        self._usual_seconds: tuple[int, float | None] | None = None  # The same for `_unmeasured_seconds`.
         self._jobs: dict[str, _Job] = {}
         self._order: list[str] = []
         self._memory = self._commit = 0
@@ -350,9 +403,12 @@ class Permits:
                 self._close(job)
         self._wake.set()
 
-    def build(self, job_id: str, requests: Path, *, root: Path | None = None, lean: Path | None = None) -> dict[str, str]:
+    def build(self, job_id: str, requests: Path, *, root: Path | None = None, lean: Path | None = None,
+              end_after_error: float | None = None) -> dict[str, str]:
         """The job's Lake build starts, in `root` and with `lean` for its compiler: its compiles
-        ask in `requests`, which the build may write. The environment that tells them so."""
+        ask in `requests`, which the build may write. The environment that tells them so. With
+        `end_after_error`, the build is ended that many seconds after its first failed compile
+        (`_serve`); it needs `root`, without which no compile is known to have failed."""
         with self._lock:
             self._take_in()
             job = self._jobs[job_id]
@@ -365,17 +421,28 @@ class Permits:
             (grants / ALIVE).write_bytes(b"")
             job.requests, job.grants, job.touched = requests, grants, self.clock()
             job.root, job.lean = (None if root is None else str(root)), (None if lean is None else str(lean))
+            job.grace = None if end_after_error is None else max(0.0, end_after_error)
+            job.failed_at, job.failed, job.failures, job.ending, job.refusals = None, [], 0, False, 0
         return {REQUESTS: str(requests), GRANTS: str(grants)}
 
-    def built(self, job_id: str) -> None:
-        """The job's Lake build has ended: its compiles are measured a last time and forgotten."""
+    def built(self, job_id: str) -> dict | None:
+        """The job's Lake build has ended: its compiles are measured a last time and forgotten.
+        If the build was ended after an error (`end_after_error`), what was done: the seconds it
+        was given after its first failed compile, how many compiles failed and the first of
+        their modules, and how many compiles were refused. Lake starts no compile behind a
+        failed or refused module, so more modules than those were left uncompiled."""
+        ended = None
         with self._lock:
             self._take_in()
             job = self._jobs.get(job_id)
             if job is not None:
                 self._reap(job, self.clock())
+                if job.ending and job.refusals:
+                    ended = {"after_seconds": job.grace, "failed": job.failures,
+                             "failed_modules": list(job.failed), "refused": job.refusals}
                 self._close(job)
         self._wake.set()
+        return ended
 
     def _close(self, job: _Job) -> None:
         """Forget the job's compiles and remove where they were answered."""
@@ -441,7 +508,7 @@ class Permits:
         result = {}
         for job in self._jobs.values():
             running = [process for process in job.processes.values() if process.threads]
-            waiting = [process for process in job.processes.values() if not process.threads]
+            waiting = [process for process in job.processes.values() if not process.threads and not process.refused]
             result[job.id] = Held(
                 used=sum(process.threads for process in running), waiting=len(waiting),
                 overdue=sum(1 for process in waiting if now - process.arrived >= OVERDUE_SECONDS),
@@ -461,32 +528,122 @@ class Permits:
             if job.grants is not None and now - job.touched >= ALIVE_SECONDS:
                 job.touched = now
                 os.utime(job.grants / ALIVE)
+            if (not job.ending and job.grace is not None and job.failed_at is not None
+                    and now - job.failed_at >= job.grace):
+                job.ending = True
+                logger.info("Lean job %s: its build is ended, %.0f s after its first failed compile (%s): the "
+                            "compiles that wait are refused, those that run end by themselves", job.id,
+                            now - job.failed_at, job.failed[0] if job.failed else "a module it did not name")
+            if job.ending:
+                # Suspended or not: a refusal is read when its compile runs again.
+                for process in job.processes.values():
+                    if process.handle is not None and not process.threads and not process.refused:
+                        self._refuse(job, process)
         used = sum(process.threads for process in job.processes.values())
-        waiting = sorted((process for process in job.processes.values() if not process.threads),
+        waiting = sorted((process for process in job.processes.values() if not process.threads and not process.refused),
                          key=lambda process: process.arrived)
         if not job.blocked:
+            # The head: the first process that does not fit and has waited HEAD_SECONDS. With one,
+            # `shadow` is when it can start and `spare` what is to spare then (`_shadow`).
+            head: _Process | None = None
+            shadow, spare = now, (0, 0)
             for index, process in enumerate(waiting):
                 room = job.allowed - used
                 if used and room < 1:
                     break
                 if used and (process.expected > self._memory or process.expected > self._commit):
-                    if now - process.arrived >= HEAD_SECONDS:
-                        break
+                    if head is None and now - process.arrived >= HEAD_SECONDS:
+                        head = process
+                        shadow, spare = self._shadow(job, head, now)
                     continue
+                beside = False
+                if head is not None:
+                    # Behind the head only what cannot delay it: a process that ends before the
+                    # head can start, or one that still fits beside it then and leaves it a thread.
+                    seconds = self._seconds(process)
+                    if seconds is None or now + seconds > shadow:
+                        if room < 2 or process.expected > spare[0] or process.expected > spare[1]:
+                            continue
+                        beside = True
                 # What its job has to spare, shared with the processes that wait behind it.
                 threads = max(1, min(process.most, room // (len(waiting) - index)))
+                if beside:
+                    threads = min(threads, room - 1)
                 if not self._grant(job, process, threads, now):
                     continue
                 used += threads
                 self._granted += process.expected
                 self._memory -= process.expected
                 self._commit -= process.expected
+                if beside:
+                    spare = (spare[0] - process.expected, spare[1] - process.expected)
         job.peak = max(job.peak, used)
         job.most = max(job.most, sum(1 for process in job.processes.values() if process.threads))
         # A suspended job (one the decision does not name) waits as a whole, and that time is
         # counted as its suspension.
-        if job.named and not used and any(not process.threads for process in job.processes.values()):
+        if job.named and not used and waiting:
             job.starved += elapsed
+
+    def _seconds(self, process: _Process) -> float | None:
+        """How long the process is taken to run once it is granted: what its module's last full
+        compile ran, or what modules mostly run for one never measured (`_unmeasured_seconds`).
+        None where nothing says: a process the service starts itself, a compile that names no
+        module of its build, or a module never measured while few are."""
+        if process.module is None:
+            return None
+        usual = self.seconds.get(process.module)
+        return usual if usual is not None else self._unmeasured_seconds()
+
+    def _unmeasured_seconds(self) -> float | None:
+        """How long the compile of a module that was never measured is taken to run; None until
+        UNMEASURED_MODULES are measured. Worked out again only when their number has changed."""
+        count = len(self.seconds)
+        if self._usual_seconds is None or self._usual_seconds[0] != count:
+            usual = None
+            if count >= UNMEASURED_MODULES:
+                seconds = sorted(self.seconds.values())
+                usual = seconds[min(len(seconds) - 1, int(len(seconds) * UNMEASURED_SECONDS_SHARE))]
+            self._usual_seconds = (count, usual)
+        return self._usual_seconds[1]
+
+    def _shadow(self, job: _Job, head: _Process, now: float) -> tuple[float, tuple[int, int]]:
+        """When `head`, which waits for memory at the head of its job's waiting processes, can
+        start if nothing more of the job is granted: once enough of the job's running processes
+        have ended, each at the time its module's compile runs for, or, past that time, after
+        OVERDUE of what it has run (scheduler.Job.ends). And the memory, private and committed,
+        that is to spare then beside the head.
+
+        Of a process that nothing says how long it runs, both are taken the careful way: for the
+        time it may end at once, so nothing goes before the head by ending before it; for what
+        is to spare it may still run then, so its memory is not counted as given back. If the
+        head does not fit even when all of them have ended, it starts when nothing of its job
+        runs (a job with no process running is granted one whatever memory there is), and
+        nothing is to spare. What other jobs give back is not counted: the head may then start
+        earlier than this says, never later for what went before it, as long as compiles run as
+        long as they did before."""
+        def usual(process: _Process) -> float | None:
+            return self.seconds.get(process.module) if process.module is not None else None
+
+        def ends(process: _Process) -> float:
+            seconds = usual(process)
+            if seconds is None:
+                return now
+            expected = process.granted_at + seconds
+            return expected if expected > now else now + (now - process.granted_at) * OVERDUE
+
+        memory, commit, shadow = self._memory, self._commit, now
+        sure = 0  # What the processes whose time is known have given back by then.
+        for process in sorted((process for process in job.processes.values() if process.threads), key=ends):
+            if head.expected <= memory and head.expected <= commit:
+                break
+            shadow = ends(process)
+            back = max(process.expected, process.peak)  # What its end gives back (Held.expected).
+            memory, commit = memory + back, commit + back
+            if usual(process) is not None:
+                sure += back
+        if head.expected > memory or head.expected > commit:
+            return shadow, (0, 0)
+        return shadow, (max(0, self._memory + sure - head.expected), max(0, self._commit + sure - head.expected))
 
     def _scan(self, job: _Job, now: float) -> None:
         """Take in the job's new request files. The build may write its request directory, so what
@@ -516,7 +673,7 @@ class Permits:
                 continue
             handle, arguments = request
             job.seen.add(name)
-            module, source = compiled_module(arguments, job.root)
+            module, source, output = _compiled(arguments, job.root)
             size = self.sizes.get(module) if module is not None else None
             if size:
                 expected = max(MIN_MEMORY, int(size * SAFETY))
@@ -526,7 +683,7 @@ class Permits:
                 expected = job.estimate  # Not a module of this build: nothing is known of it.
             identifier = name[:-len(".json")]
             job.processes[identifier] = _Process(identifier, now, expected, most=self.compile_threads,
-                                                 module=module, source=source, handle=handle)
+                                                 module=module, source=source, handle=handle, output=output)
 
     @staticmethod
     def _request(path: Path, name: str):
@@ -588,8 +745,47 @@ class Permits:
                         path.unlink()
                     except OSError:
                         pass
-            if process.threads and process.module is not None and process.peak:
-                self._record(process.module, process.peak, now - process.granted_at)
+            if process.threads and process.module is not None:
+                wrote = self._wrote(process)
+                if wrote is False:
+                    job.failures += 1
+                    if len(job.failed) < FAILED_LISTED:
+                        job.failed.append(process.module)
+                    if job.failed_at is None:
+                        job.failed_at = now
+                if process.peak:
+                    self._record(process.module, process.peak, now - process.granted_at, completed=wrote is True)
+
+    def _wrote(self, process: _Process) -> bool | None:
+        """Whether a compile that was granted and has ended wrote its module's compiled file: it
+        is there, and no older than the permit. Lean writes none for a module with an error, and
+        Lake leaves the file where the compiler wrote it (it links it into its cache), so False
+        is a failed compile, or one that was stopped. None where nothing says: the request named
+        no output below its build's directory, or the file cannot be read."""
+        if process.output is None:
+            return None
+        try:
+            status = os.lstat(process.output)
+        except FileNotFoundError:
+            return False
+        except OSError:
+            return None
+        if not stat.S_ISREG(status.st_mode):
+            return None
+        return status.st_mtime >= process.granted_wall - WRITTEN_SLACK
+
+    def _refuse(self, job: _Job, process: _Process) -> None:
+        """Tell a waiting compile of a build that is being ended to end without compiling."""
+        assert job.grants is not None
+        try:
+            temporary = job.grants / (process.id + ".tmp")
+            temporary.write_text(f"{REFUSED}\n", encoding="ascii")
+            os.replace(temporary, job.grants / process.id)
+        except OSError as error:
+            logger.warning("Lean job %s: a compile could not be refused (%s); it is tried again", job.id, error)
+            return
+        process.refused = True
+        job.refusals += 1
 
     def _unmeasured(self) -> int:
         """What the compile of a module that was never measured is expected to hold, margin
@@ -603,19 +799,25 @@ class Permits:
             self._usual = (count, max(MIN_MEMORY, int(usual * SAFETY)))
         return self._usual[1]
 
-    def _record(self, module: str, peak: int, seconds: float) -> None:
+    def _record(self, module: str, peak: int, seconds: float, *, completed: bool = False) -> None:
         """A compile of `module` ended, having held `peak` for `seconds`. A higher peak counts at
-        once. A lower one counts a tenth at a time, and only from a compile that ran at least
-        COMPLETE_SHARE of what the module's last full compile ran: one that failed at its first
-        lines, or that its build's end stopped, held little and says nothing of the next. The
-        build names the module and runs the process, so one build can only move a size this far."""
+        once. A lower one counts a tenth at a time from a compile that ran at least
+        COMPLETE_SHARE of what the module's last full compile ran. A shorter one that failed at
+        its first lines, or that its build's end stopped, held little and says nothing of the
+        next: it moves nothing down. A shorter one that wrote the module's compiled file
+        (`completed`) was a full compile of a module that has changed, and the module's seconds
+        and size become what it ran and held: a module rewritten to
+        compile quickly would otherwise stay on record with its old time and size, since no
+        compile of it reaches half of that time again, and wait for memory it does not need. The build names the module, runs the
+        process and writes that file, so one build can move a size down to what a process of
+        its own held; the module's next compile is measured and puts it up at once."""
         size, usual = self.sizes.get(module), self.seconds.get(module)
         full = usual is None or seconds >= COMPLETE_SHARE * usual
-        if size is None or peak >= size:
+        if size is None or peak >= size or (completed and not full):
             self.sizes[module] = peak
         elif full:
             self.sizes[module] = max(peak, int(size * 0.9))
-        if full:
+        if full or completed:
             self.seconds[module] = seconds
         self._finished.append((module, self.sizes[module], self.seconds.get(module, seconds)))
 
@@ -667,7 +869,7 @@ class Permits:
                 logger.warning("Lean job %s: a compile permit could not be written (%s); it is tried again",
                                job.id, error)
                 return False
-        process.threads, process.granted_at = threads, now
+        process.threads, process.granted_at, process.granted_wall = threads, now, self.wall()
         return True
 
     @staticmethod

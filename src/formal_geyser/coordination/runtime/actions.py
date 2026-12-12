@@ -16,14 +16,15 @@ from typing import Any
 
 from jsonschema import Draft202012Validator, ValidationError
 
-from .tools import dynamic_tools
+from ..models import TWO_WORKER
+from .tools import PAUSE_RECRUITMENT, TWO_WORKER_OPERATIONS, dynamic_tools
 
 _REVIEW_OPERATIONS = frozenset({"review"})
 # After these the turn ends: the runtime drains it, or (an acceptance) the reviewer is told to end it.
 ENDS_TURN = frozenset({"pause", "contribute", "leave_task", "review", "batch_publish", "batch_finish_empty"})
 _REVIEWER_EXCLUDED = frozenset({
     "stage", "contribute", "complete", "withdraw",
-    "invitation_update", "invitation_withdraw", "leave_task", "invite_back", "completion_feedback",
+    "invitation_update", "invitation_withdraw", "leave_task", "invite_back", "retire_task", "completion_feedback",
     "completion_finalize", "wiki_submit", "draft_update",
 })
 _READ_OPERATIONS = frozenset({
@@ -33,13 +34,13 @@ _READ_OPERATIONS = frozenset({
 })
 # A message-only turn may also revise a task its worker originally published (TaskHub checks that).
 _MESSAGE_OPERATIONS = (_READ_OPERATIONS - _REVIEW_OPERATIONS) | frozenset({
-    "publish", "propose_revision", "message_send", "request", "literature_register", "request_resolve",
+    "publish", "propose_revision", "retire_task", "message_send", "request", "literature_register", "request_resolve",
     "resume_work", "dag_update", "workspace_write", "workspace_copy", "talk_send",
 })
 _CATEGORIES = {
     "tasks": frozenset({
         "publish", "propose_revision", "invitation_update", "invitation_withdraw", "leave_task", "invite_back",
-        "search", "inspect", "sync",
+        "retire_task", "search", "inspect", "sync",
     }),
     "progress": frozenset({"checkpoint", "resume_work", "pause", "history_search"}),
     "contributions": frozenset({"stage", "contribute", "withdraw", "wiki_submit", "fetch", "public_read"}),
@@ -196,14 +197,20 @@ _POLICIES = {
 _CAPABILITIES = frozenset(_POLICIES)
 
 
-def _allowed(operation: str, capability: str) -> bool:
+def _allowed(operation: str, capability: str, team_mode: str = TWO_WORKER) -> bool:
+    """Whether the capability offers the operation; the single-worker mode (team_mode.py) offers
+    none of the two-worker mode's own operations."""
     policy = _POLICIES[capability]
     return (operation not in policy.excluded and not operation.startswith(policy.excluded_prefixes)
+            and (team_mode == TWO_WORKER or operation not in TWO_WORKER_OPERATIONS)
             and (policy.operations is None or operation in policy.operations or operation.startswith(policy.extra_prefixes)))
 
 
 class ActionCatalog:
-    """Own schemas separately from the invariant native tool definitions."""
+    """Own schemas separately from the invariant native tool definitions. Each view takes the
+    project's team mode (team_mode.py): by default the two-worker mode's, every operation;
+    single-worker leaves out the invitation operations and the pause schema's words on
+    recruitment."""
 
     def __init__(self, specs: Iterable[dict[str, Any]]):
         self._specs: dict[str, dict[str, Any]] = {}
@@ -228,12 +235,12 @@ class ActionCatalog:
         if not isinstance(capability, str) or capability not in _CAPABILITIES:
             raise ActionError("INVALID_CAPABILITY", "The current execution capability is unavailable.")
 
-    def _find(self, operation: str, capability: str) -> dict[str, Any]:
+    def _find(self, operation: str, capability: str, team_mode: str = TWO_WORKER) -> dict[str, Any]:
         self._check_capability(capability)
         if not isinstance(operation, str) or not operation or len(operation) > 80:
             raise ActionError("INVALID_ARGUMENTS", "Operation must be a nonempty string of at most 80 characters.")
-        if operation not in self._specs or not _allowed(operation, capability):
-            available = [name for name in self._specs if _allowed(name, capability)]
+        if operation not in self._specs or not _allowed(operation, capability, team_mode):
+            available = [name for name in self._specs if _allowed(name, capability, team_mode)]
             near = get_close_matches(operation, available, n=3, cutoff=0.5)
             hint = (" Did you mean " + " or ".join(near) + "?" if near else "") + (
                 " Your instructions list every operation you can call here.")
@@ -268,8 +275,11 @@ class ActionCatalog:
                 "description": cls._description(operation, spec, capability)[:320]}
 
     @staticmethod
-    def _schema(operation: str, spec: dict[str, Any], capability: str) -> dict[str, Any]:
+    def _schema(operation: str, spec: dict[str, Any], capability: str, team_mode: str = TWO_WORKER) -> dict[str, Any]:
         schema = deepcopy(spec["inputSchema"])
+        if operation == "pause" and team_mode != TWO_WORKER:
+            predicate = schema["properties"]["predicate"]
+            predicate["description"] = predicate["description"].replace(PAUSE_RECRUITMENT, "")
         if operation in {"workspace_write", "workspace_copy"} and capability == "message_only":
             schema["properties"]["path"] = {"type": "string", "pattern": r"^\.private/dags/"}
         if operation == "inspect" and capability == "message_only":
@@ -280,42 +290,43 @@ class ActionCatalog:
         return schema
 
     def describe(self, *, capability: str = "worker", category: str | None = None,
-                 operation: str | None = None) -> dict[str, Any]:
+                 operation: str | None = None, team_mode: str = TWO_WORKER) -> dict[str, Any]:
         """List summaries, or return exactly one available operation's schema."""
         self._check_capability(capability)
         request = {key: value for key, value in {"category": category, "operation": operation}.items()
                    if value is not None}
         validate_gateway("taskhub_actions", request)
-        available = {name: spec for name, spec in self._specs.items() if _allowed(name, capability)}
+        available = {name: spec for name, spec in self._specs.items() if _allowed(name, capability, team_mode)}
         counts = Counter(_category(name) for name in available)
         if category is not None and category not in counts:
             raise ActionError("UNKNOWN_CATEGORY", "Unknown or unavailable category. Available categories: " + ", ".join(sorted(counts)))
         if operation is not None:
-            spec = self._find(operation, capability)
+            spec = self._find(operation, capability, team_mode)
             if category is not None and category != _category(operation):
                 raise ActionError("INVALID_ARGUMENTS", "The operation does not belong to the requested category.")
             return {"operation": operation, "category": _category(operation),
                     "description": self._description(operation, spec, capability),
-                    "inputSchema": self._schema(operation, spec, capability)}
+                    "inputSchema": self._schema(operation, spec, capability, team_mode)}
         return {
             "categories": [{"category": name, "count": counts[name]} for name in sorted(counts)],
             "operations": [self._summary(name, spec, capability) for name, spec in available.items()
                            if category is None or _category(name) == category],
         }
 
-    def cheat_sheet(self, capability: str) -> str:
+    def cheat_sheet(self, capability: str, team_mode: str = TWO_WORKER) -> str:
         """One line per operation available here: its arguments and the gist of its purpose.
 
-        It is the same for every worker in the same role, so it belongs in the shared standing
-        instructions; taskhub_actions still returns an operation's exact schema.
+        It is the same for every worker in the same role and team mode, so it belongs in the shared
+        standing instructions; taskhub_actions still returns an operation's exact schema.
         """
         self._check_capability(capability)
-        available = sorted(((name, spec) for name, spec in self._specs.items() if _allowed(name, capability)),
+        available = sorted(((name, spec) for name, spec in self._specs.items()
+                            if _allowed(name, capability, team_mode)),
                            key=lambda item: (_category(item[0]), item[0]))
         lines = ["Operations for taskhub_call (required arguments first, then [optional] ones; {fields} of "
                  "an object argument; ≤ and ≥ give bounds; taskhub_actions gives an exact schema):"]
         for operation, spec in available:
-            schema = self._schema(operation, spec, capability)
+            schema = self._schema(operation, spec, capability, team_mode)
             required = schema.get("required", [])
             properties = schema.get("properties", {})
             arguments = []
@@ -334,10 +345,10 @@ class ActionCatalog:
         return "\n".join(lines)
 
     def resolve(self, operation: str, arguments: object, *,
-                capability: str = "worker") -> tuple[str, dict[str, Any]]:
+                capability: str = "worker", team_mode: str = TWO_WORKER) -> tuple[str, dict[str, Any]]:
         """Check surface capability and schema, then return the internal action."""
-        spec = self._find(operation, capability)
-        schema = self._schema(operation, spec, capability)
+        spec = self._find(operation, capability, team_mode)
+        schema = self._schema(operation, spec, capability, team_mode)
         if schema == spec["inputSchema"]:
             return spec["name"], _validate(self._validators[operation], arguments)
         # This capability narrows the schema; an error names a field it removed.

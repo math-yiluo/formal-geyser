@@ -16,7 +16,7 @@ from formal_geyser.coordination.runtime.codex import CodexHarness
 from formal_geyser.coordination.runtime.executable import native_candidates
 
 CODEX = next((path for path in native_candidates(
-    Path(__file__).resolve().parents[1] / ".tools/codex-0.167.2/node_modules/@openai") if path.is_file()), None)
+    Path(__file__).resolve().parents[1] / ".tools/codex-0.177.3/node_modules/@openai") if path.is_file()), None)
 
 
 @pytest.mark.skipif(CODEX is None, reason="the audited Codex in .tools")

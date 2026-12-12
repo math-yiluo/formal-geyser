@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import os
 import re
 import shutil
 import stat
@@ -62,6 +63,47 @@ def remove_tree(root: Path, child: Path) -> None:
             function(path)
 
         shutil.rmtree(child, onexc=writable_remove)
+
+
+SETUP_SUFFIX = ".setup.json"
+
+
+def drop_setup_files(workspace: Path) -> int:
+    """Remove the setup file Lake leaves beside each module it compiled in `workspace`; how many.
+
+    Lake 4.35 writes `<module>.setup.json` under the build's `ir` directory before it compiles a
+    module: the module's imports, each with the paths of its compiled files, which is megabytes
+    for a module deep in a large project. It writes the file anew for every compile and reads no
+    earlier one: with every setup file removed nothing is rebuilt, and a module is compiled
+    whether or not the setup files of what it imports are there. Kept, they outgrow
+    the compiled outputs themselves. A build
+    slot holds the whole Library's build and a package's workspace all of the package, so each
+    build removes what it wrote. Lake 4.34 writes none, and then this only walks the directory.
+
+    Nothing but a regular file of that suffix under `.lake/build/ir` is touched, and no link is
+    followed. A file that cannot be removed is left: it costs room, not correctness.
+    """
+    directory = Path(workspace) / ".lake" / "build" / "ir"
+    if directory.is_symlink() or not directory.is_dir():
+        return 0
+    removed = 0
+    for folder, _directories, names in os.walk(directory, followlinks=False):
+        for name in names:
+            if not name.endswith(SETUP_SUFFIX):
+                continue
+            path = os.path.join(folder, name)
+            try:
+                if os.path.islink(path):
+                    continue
+                try:
+                    os.unlink(path)
+                except PermissionError:
+                    os.chmod(path, os.stat(path).st_mode | stat.S_IWRITE)
+                    os.unlink(path)
+                removed += 1
+            except OSError:
+                continue
+    return removed
 
 
 def _size(path: Path) -> int:

@@ -17,7 +17,13 @@ separate from mathematical or build edits.
 
 Each contribution was independently accepted against a fixed Library version.
 Its own review is the semantic acceptance; there is no separate per-item
-re-confirmation. Contributions keep no fixed place in the Library: you may split,
+re-confirmation. Where the project reviews only some contributions, or none,
+`batch_status` shows a contribution without a reviewer as `review_waived` in
+place of `independent_review`: machine validation accepted it and nobody read
+it. It has no reviewer to ask and no integration notes; its author answers for
+it. Integrate it as any other, under the same consistency rules below: you are
+not its reviewer, and you defer it, with the reason, when it does not fit the
+Library without a change of meaning. Contributions keep no fixed place in the Library: you may split,
 merge, move, and rename files, modules, and declarations. Every Lean file keeps
 nonempty same-stem Markdown that matches it: when you split, merge, move, or rename
 a file, split, merge, move, or rename its Markdown with it. The final tree must
@@ -30,6 +36,42 @@ notation or instance clashes, and Markdown that no longer matches its Lean
 counterpart. Do not introduce `sorry`, new axioms, weakened statements, or
 unreviewed changes of mathematical meaning. If consistency would require changing
 mathematics, defer the item instead.
+
+Library files (Lean files with their docstrings and comments, Markdown pages, notes,
+wiki pages) are read by people and by later instances, where this instance's workers
+and tasks mean nothing. They name modules, declarations, results and sources, never
+workers, reviewers, tasks, candidates or the process, and carry no author lines. Do
+not write into them what you did to them (moved, merged, renamed, deferred, from
+which contribution): the publication records it. `batch_validate` refuses lines the
+batch adds or changes that name a worker, reviewer or task by number, an id or a
+worker as author, and lists each with what to write instead. Correct them in the
+combined workspace, which changes wording, not mathematics: delete an author line,
+name the module instead of its author, drop a task number, keep a licence's
+modification notice with its date and change, naming the Library and not the
+worker; where you cannot tell what a reference stood for, keep the mathematics and
+drop the reference. Lines that were already in the Library are not the batch's.
+
+No name may be declared by two modules of the Library. Two files that do not import
+each other each compile with their own `Foo.bar`, or their own unnamed `instance : Foo
+Bool` (Lean names it `instFooBool`, a `local instance` too), but no file can import both.
+`batch_validate` checks the batch's names before Lean and again after the build, and
+lists each duplicate with its files and lines. Keep one declaration of each: rename one,
+remove one, or move it into a file both import; for an instance, declare it once in a
+file both import, make each copy `private local instance`, or give each its own name.
+
+A module the Library already has is compiled again when its file changes, and with it
+every module that imports it, directly or through others: thousands, for a module near
+the bottom of the Library, and hours of the whole machine. A new module costs one
+compile. So what you add yourself goes into a new module, never into a file the Library
+already has: a helper that several contributions carry becomes a new module that they
+import, and "a file both import" above means a new one. Change a file of the Library
+only where a contribution of the batch changes it, and then no further than that
+contribution does: resolve the conflict, do not rewrite call sites or tidy beyond it.
+`batch_validate` counts the modules behind each edited Library file before Lean and
+refuses the round when one has more than the limit, listing the file, the number, and
+whether a contribution changes it or the edit is yours. Move what was added into a new
+module, or defer the contribution with that as its reason; where the edit must stay,
+name its file in `batch_validate`'s `rebuild`.
 
 Each batch starts in a new conversation. `batch_status` gives a one-line `summary`
 for each contribution: open its files only where a summary leaves a question, and
@@ -64,7 +106,13 @@ deferred item only after its blocker changes. Keep earlier workspaces and eviden
 
 `batch_validate` takes the whole machine: every other Lean job is suspended or
 started over while it runs. Finish all edits and `batch_resolve` first, and call it
-again after an interruption: the same tree's check is reused.
+again after an interruption: the same tree's check is reused. Its build is ended a few
+minutes after its first module fails to compile, and the report's `reason` says so: it
+then holds the errors met until then, not every error of the tree, since nothing behind
+a failed module was compiled. Everything it compiled is kept, and the next round's build
+goes on from there. Correct those errors, look for the same mistake wherever you made
+the same edit (a `lean_check` of the files you changed finds it sooner than another
+round), and validate again.
 
 Publication happens only after the exact validated batch is submitted and your
 process tree is quiet. Collect every background command/check result before ending

@@ -9,7 +9,7 @@ import pytest
 
 from formal_geyser import registry
 from formal_geyser.coordination.storage import BlobStore
-from formal_geyser.registry import RegistryError, library_manifest, validate_library
+from formal_geyser.registry import RegistryError, check_library, library_manifest, validate_library
 
 
 def make_library(tmp_path, count=20):
@@ -195,3 +195,52 @@ def test_development_revalidation_rehashes_after_a_visible_change(tmp_path, monk
     with pytest.raises(RegistryError, match="has changed"):
         validate_library(blobs, str(root), sha, reuse_unchanged=True)
     assert calls
+
+
+def test_a_library_whose_identities_match_is_reused_without_reading_its_manifest(tmp_path, monkeypatch):
+    root = make_library(tmp_path, count=4)
+    blobs = BlobStore(tmp_path / "blobs")
+    sha = blobs.put_json(library_manifest(root))
+    read = []
+    get_json = blobs.get_json
+    monkeypatch.setattr(blobs, "get_json", lambda name: read.append(name) or get_json(name))
+    hashed = counting_hashes(monkeypatch)
+    resolved, digest, rehashed = check_library(blobs, str(root), sha)
+    assert (resolved, rehashed, read, len(hashed)) == (root.resolve(), True, [sha], 4)
+    for _ in range(2):
+        assert check_library(blobs, str(root), sha, reuse_digest=digest) == (resolved, digest, False)
+    assert read == [sha] and len(hashed) == 4  # Neither the manifest nor a file was read again.
+    # Without a digest, and with one that no longer matches, the manifest is read and every file hashed.
+    assert check_library(blobs, str(root), sha) == (resolved, digest, True)
+    assert read == [sha] * 2 and len(hashed) == 8
+    touched = root / "file002.olean"
+    os.utime(touched, ns=(touched.stat().st_atime_ns, touched.stat().st_mtime_ns + 10**9))
+    _, later, rehashed = check_library(blobs, str(root), sha, reuse_digest=digest)
+    assert rehashed and later != digest and read == [sha] * 3 and len(hashed) == 12
+    # A changed file is refused by the full check, whichever digest the caller holds.
+    touched.write_bytes(b"changed library content")
+    for held in (digest, later):
+        with pytest.raises(RegistryError, match="has changed"):
+            check_library(blobs, str(root), sha, reuse_digest=held)
+    assert read == [sha] * 5
+    (root / "extra.olean").write_bytes(b"unexpected")
+    with pytest.raises(RegistryError, match="file set has changed"):
+        check_library(blobs, str(root), sha, reuse_digest=later)
+
+
+def test_a_reused_library_keeps_the_checks_of_its_root_and_of_links(tmp_path, monkeypatch):
+    root = make_library(tmp_path, count=2)
+    blobs = BlobStore(tmp_path / "blobs")
+    sha = blobs.put_json(library_manifest(root))
+    _, digest, _ = check_library(blobs, str(root), sha)
+    monkeypatch.setattr(blobs, "get_json", lambda name: pytest.fail("The manifest was read"))
+    assert check_library(blobs, str(root), sha, reuse_digest=digest)[2] is False
+    link = tmp_path / "link"
+    link.symlink_to(root, target_is_directory=True)
+    # The same files with the same identities, reached through a link or a relative path.
+    for location in (str(link), os.path.relpath(root)):
+        with pytest.raises(RegistryError, match="Library roots must be"):
+            check_library(blobs, location, sha, reuse_digest=digest)
+    (root / "linked.olean").symlink_to(root / "file000.olean")
+    with pytest.raises(RegistryError, match="linked"):
+        check_library(blobs, str(root), sha, reuse_digest=digest)

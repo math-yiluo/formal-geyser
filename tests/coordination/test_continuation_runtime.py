@@ -335,8 +335,8 @@ async def test_shared_bootstrap_carries_the_required_guides_and_survives_same_th
         assert (first.workspaces[-1] / path).read_text(encoding="utf-8").strip() in first.bootstrap
     assert first.guide["text"].strip() in first.bootstrap
     # Apart from the guides and the operation cheat sheet, the shared rules stay short.
-    standing = standing_guides(runner.plugin, review=False)
-    sheet = runner.actions.cheat_sheet("worker")
+    standing = standing_guides(runner.plugin, review=False, team_mode="single-worker")
+    sheet = runner.actions.cheat_sheet("worker", "single-worker")  # The project's mode, the default.
     assert standing in first.bootstrap and sheet in first.bootstrap
     assert len(first.bootstrap.replace(standing, "").replace(sheet, "")) < 2500
     # Nothing personal, so every worker of the role shares this bootstrap as a cached prefix.

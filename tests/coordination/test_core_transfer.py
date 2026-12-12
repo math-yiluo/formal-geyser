@@ -231,6 +231,9 @@ def test_a_carried_contract_names_what_stayed_behind_and_binds_the_new_environme
     assert "published in the Library this instance starts from (Langlands/A.lean, Langlands/A.md)" in context
     assert "staged and not carried over" in context and "retired in the previous instance" in context
     assert "was changed between the two" not in context
+    # Worker and task numbers in a carried task's words are told apart from what a Library file says.
+    assert ("Worker and task numbers and ids in this task's words are records of the instances, not Library "
+            "content: a Library file names the results, files and sources they stand for.") in context
     crowded = carried_contract({**entry, "contract": {**entry["contract"], "context": "x" * (CONTEXT_LIMIT - 300)}},
                                carried, references, {"env-old"}, "2026-11-08")
     assert len(crowded["context"]) <= CONTEXT_LIMIT

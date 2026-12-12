@@ -166,6 +166,9 @@ def test_the_operators_settings_are_kept_and_given_back(tmp_path):
     store.set_setting("integrator_threads", 32)
     store.set_setting("paused_lanes", ["official"])
     store.set_setting("integrator_threads", 24)
+    # A later field failing to encode rolls the whole Apply back.
+    with pytest.raises(TypeError):
+        store.set_settings({"replay_proofs": False, "replay_integrations": object()})
     store.close()
     again = Store(path)
     assert again.settings() == {"integrator_first": True, "integrator_threads": 24, "paused_lanes": ["official"]}
@@ -290,3 +293,19 @@ def test_telemetry_does_not_wait_for_the_stores_lock(tmp_path):
         reader.join(20)
     assert answer and answer[0]["lanes"]["official"]["jobs"] == 1 and answer[0]["machine"]["samples"] == 1
     assert answer[0]["lanes"]["official"]["run_seconds"]["max"] == 30.0
+
+
+def test_a_validation_attempt_goes_with_the_job_it_is_bound_to(tmp_path):
+    # One binding for every validation there ever was, and nothing removed them.
+    path = tmp_path / "service.sqlite3"
+    store = Store(path)
+    now = time.time()
+    store.insert(job("old", finished_at=now - (store_module.TELEMETRY_DAYS + 1) * DAY))
+    store.insert(job("recent", finished_at=now - DAY))
+    store.reserve_validation("a" * 64, "inputs", True, "old")
+    store.reserve_validation("b" * 64, "inputs", False, "recent")
+    store.reserve_validation("c" * 64, "inputs", True, "admitted-next")  # Reserved before its job is admitted.
+    assert store.prune(now)["deleted"] == 1
+    assert store.validation_attempt("a" * 64) is None
+    assert store.validation_attempt("b" * 64)["job_id"] == "recent"
+    assert store.validation_attempt("c" * 64)["job_id"] == "admitted-next"

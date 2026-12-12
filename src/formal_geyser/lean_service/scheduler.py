@@ -54,6 +54,21 @@ out and measures what the jobs really use.
   waiting processes are given threads in the queue's order, up to the job's own threads, before
   any queued job starts. What no queued job could take then goes to validations' builds that
   still wait, up to `validation_idle_threads` (`idle_allowances`), until those processes end.
+- A job that builds in a build slot (`slot`) starts only while a slot is free for it
+  (`Machine.build_slots`); until then it waits in the queue, in the queue's order, and holds
+  nobody up. One that runs and still has to wait for a slot (another process holds it, or the
+  check turned out to build in one) holds no thread meanwhile (`lent`) and keeps every other
+  place of a running job. Once it has the slot it takes those threads again before anything
+  starts or resumes (`regain`), and after `regain_seconds` whatever is free.
+- A pinned job (the operator's pin, or the service's for a development check that has waited
+  `[lean_service] check_pin_minutes`) goes before every job that is not pinned but the
+  Integrator's, the earlier pin first. It does not wait for its owner's turn or for a large job
+  to end: it starts as soon as there is a thread and the memory for it, and the build slot or
+  the session it needs. Until it has started, no other job starts but the Integrator's, a thread
+  and its memory are kept from the builds that run (`kept_threads`, `kept_memory`), and the service
+  closes idle sessions for the memory it lacks. What runs is not stopped. The Integrator still
+  goes first: its jobs start before a pinned one, and while it has the machine a pinned job
+  waits as other work does.
 """
 from __future__ import annotations
 
@@ -77,8 +92,8 @@ class Job:
     id: str
     lane: Lane
     owner: str
-    # What it runs now: a Lake build may use many threads, a single Lean process a few.
-    shape: Literal["build", "single"] = "single"
+    # A Lake build or an Integrator replay pool can use the job's parallel allocation.
+    shape: Literal["build", "replay", "single"] = "single"
     threads: int = 1  # The most threads it can use.
     min_threads: int = 1
     memory: int = 2 * GIB  # Estimated peak private memory of one of its Lean processes.
@@ -120,10 +135,22 @@ class Job:
     # threads).
     waiting: int = 0
     elastic: tuple[int, int] | None = None
-    # The operator's controls (LeanService.pin, pause): when it was put first in its class, the
-    # earlier pin before the later; and whether it is kept from starting or resuming.
+    # The operator's controls (LeanService.pin, pause): when it was put first of all jobs but the
+    # Integrator's, the earlier pin before the later, by the operator or by the service's rule for
+    # development checks that have waited long; and whether it is kept from starting or resuming.
     pinned: float | None = None
     paused: bool = False
+    # It builds in a build slot (lake_build): every check but one that a resident session serves
+    # or that builds in its worker's own directory. The service sets it, and again for a check
+    # that turns out to build in one. It starts only while a slot is free for it
+    # (Machine.build_slots). Started without one, it would only wait for
+    # it, holding threads that no other job could have.
+    slot: bool = False
+    # While its build waits for a build slot it holds no thread: the threads it gave back, which
+    # still size it (0: it does not wait). And, once it has the slot, since when it asks for them
+    # again: `plan` gives them back (`regain`). The service sets both.
+    lent: int = 0
+    regains: float | None = None
 
     def need(self, threads: int) -> tuple[int, int]:
         """Peak private and committed memory with this many threads. A job that ran before is
@@ -144,8 +171,9 @@ class Job:
 
     def size(self) -> tuple[int, int]:
         """What it is expected to hold as it runs now: its processes' own sizes where they are
-        known (`elastic`), else its size with the threads it holds."""
-        return self.elastic if self.elastic is not None else self.need(self.assigned)
+        known (`elastic`), else its size with the threads it holds, or gave back while its build
+        waits for a build slot."""
+        return self.elastic if self.elastic is not None else self.need(self.assigned or self.lent)
 
     def growth(self) -> tuple[int, int]:
         """How much more it is still expected to take: up to its size, or, once it holds more
@@ -180,6 +208,10 @@ class Machine:
     # closing one whose worker has. None: no limit.
     session_places: int | None = None
     session_reserved: int = 0
+    # Build slots that jobs may still take: `[lean_service] build_slots` less the started jobs
+    # that build in one (Job.slot), each of which holds a slot or is on its way to it. None: no
+    # limit.
+    build_slots: int | None = None
 
 
 @dataclass(frozen=True)
@@ -229,6 +261,12 @@ class Policy:
     compile_threads: int = 1
     # Classes of which no job starts (the operator's switch): what runs of them goes on.
     paused_lanes: frozenset[str] = frozenset()
+    # A job that has its build slot and has waited this long for the threads it gave back takes
+    # them whatever is free, as a build takes back the threads it lent (the service's
+    # _release_idle_threads): nothing new starts until the count is within the machine again. A
+    # slot is one of a few (`build_slots`): held by a job that computes nothing, it is lost to
+    # every build that waits for one.
+    regain_seconds: float = 30.0
 
 
 @dataclass(frozen=True)
@@ -241,7 +279,7 @@ class Demand:
 
 @dataclass(frozen=True)
 class Action:
-    kind: Literal["start", "suspend", "resume", "requeue"]
+    kind: Literal["start", "suspend", "resume", "requeue", "regain"]
     job_id: str
     threads: int = 0
     reason: str = ""
@@ -271,6 +309,11 @@ def _large(job: Job, threads: int, policy: Policy) -> bool:
     return bool(policy.large_memory) and max(job.need(threads)[0], job.observed_memory) > policy.large_memory
 
 
+def _placed(job: Job, slots: int | None) -> bool:
+    """Whether it may start as far as build slots go: it builds in none, or one is free for it."""
+    return not job.slot or slots is None or slots > 0
+
+
 def _urgent(job: Job, now: float, policy: Policy) -> bool:
     return (job.lane != "official" or job.blocking or job.pinned is not None
             or now - job.submitted_at >= policy.aging_seconds)
@@ -279,16 +322,43 @@ def _urgent(job: Job, now: float, policy: Policy) -> bool:
 def rank(job: Job, now: float, policy: Policy = Policy()) -> tuple:
     """Position in the queue: class, started over, blocking or aged, a live session, arrival.
 
-    A worker often sends its next development check soon after its last one answered, and its
+    A worker sends its next development check soon after its last one answered, and its
     session then elaborates only what changed. First come, first served, that check would wait
-    behind every other worker's, and the session would be closed for theirs before it ran. So a
-    check with a live session goes ahead of the class's others, which wait at most
+    behind every other worker's, and the session would be closed for theirs before it ran. So
+    a check with a live session goes ahead of the class's others, which wait at most
     `warm_wait_seconds` for it."""
+    if job.pinned is not None and job.lane != "integrator":
+        # What is pinned is first after the Integrator's jobs, in the order it was pinned; of
+        # those pinned at once, the one that has waited longer.
+        return ((CLASSES["integrator"], 2, job.pinned), 0, 0, 0, job.submitted_at, job.id)
     cold = job.lane == "interactive" and not job.warm and now - job.submitted_at < policy.warm_wait_seconds
-    # What the operator pinned is first in its class, in the order it was pinned.
+    # A pinned job of the Integrator is first in its class.
     place = (CLASSES[job.lane], 0 if job.pinned is not None else 1, job.pinned or 0.0)
     return (place, 0 if job.requeues else 1, 0 if _urgent(job, now, policy) else 1,
             1 if cold else 0, job.submitted_at, job.id)
+
+
+def pinned_waiting(jobs: list[Job], policy: Policy = Policy()) -> list[Job]:
+    """The pinned jobs that wait to start and that other work waits for, in the order they go.
+    Not one the operator paused, or of a paused class: it does not start, and nothing waits for
+    it. Not the Integrator's: its jobs go first as they are."""
+    return sorted((job for job in jobs if job.state == "queued" and job.pinned is not None and not job.paused
+                   and job.lane != "integrator" and job.lane not in policy.paused_lanes),
+                  key=lambda job: (job.pinned, job.submitted_at, job.id))
+
+
+def kept_threads(jobs: list[Job], policy: Policy = Policy()) -> int:
+    """The threads kept for the pinned job that goes next: the fewest it starts with. The builds
+    that run are given no thread out of them (`allowances`, `idle_allowances`)."""
+    waiting = pinned_waiting(jobs, policy)
+    return max(1, waiting[0].min_threads) if waiting else 0
+
+
+def kept_memory(jobs: list[Job], policy: Policy = Policy()) -> tuple[int, int]:
+    """The memory, private and committed, kept for the pinned job that goes next: what it needs
+    to start. The compiles that wait for a permit are let into what is spare beyond it."""
+    waiting = pinned_waiting(jobs, policy)
+    return waiting[0].need(max(1, waiting[0].min_threads)) if waiting else (0, 0)
 
 
 def plan(jobs: list[Job], machine: Machine, now: float, policy: Policy = Policy()) -> list[Action]:
@@ -321,10 +391,22 @@ def plan(jobs: list[Job], machine: Machine, now: float, policy: Policy = Policy(
         return []
 
     actions: list[Action] = []
+    # A job that has its build slot takes back the threads it gave up while it waited for one,
+    # before anything starts or resumes: until then the slot is held by a job that computes
+    # nothing. Its memory was counted all along (Job.size).
+    for job in sorted(running, key=lambda job: rank(job, now, policy)):
+        if job.regains is None:
+            continue
+        if job.lent > free.threads and now - job.regains < policy.regain_seconds:
+            return actions  # What running work gives back next is its own.
+        actions.append(Action("regain", job.id, job.lent, "slot_taken"))
+        free.take(job.lent, 0, 0)
     waiting: list[Job] = []  # Suspended jobs that do not resume now.
     resumed: list[Job] = []  # They run once this plan is carried out: they count for owners and places.
     held = _integrator_waits(running, policy)
-    turn = held or _integrator_waits(running, policy, queued)
+    # An Integrator job that waits only for a build slot holds nobody up: no other job could
+    # take the slot it waits for before it does.
+    turn = held or _integrator_waits(running, policy, [job for job in queued if _placed(job, machine.build_slots)])
     for job in suspended:
         if (job.suspended_for == "memory_critical" and job.suspended_at is not None
                 and now - job.suspended_at < policy.pressure_cooldown_seconds):
@@ -336,7 +418,7 @@ def plan(jobs: list[Job], machine: Machine, now: float, policy: Policy = Policy(
             waiting.append(job)
             continue
         memory, commit = job.growth()
-        threads = max(job.assigned, 1)
+        threads = 0 if job.lent else max(job.assigned, 1)  # Its build waits for a build slot: it holds none.
         if free.fits(threads, memory, commit):
             actions.append(Action("resume", job.id, threads, "capacity_recovered"))
             free.take(threads, memory, commit)
@@ -346,13 +428,13 @@ def plan(jobs: list[Job], machine: Machine, now: float, policy: Policy = Policy(
     places = None if machine.session_places is None else [machine.session_places, machine.session_reserved]
     if not waiting:
         actions.extend(_admit(queued, running + resumed, free, now, policy, busy=bool(running or actions),
-                              places=places, lone=len(queued) == 1, held=held))
+                              places=places, lone=len(queued) == 1, held=held, slots=machine.build_slots))
         return actions
     # Suspended work resumes before anything new of its class or a lower one starts; a higher
     # class goes first, as it would have preempted it.
     bar = min(CLASSES[job.lane] for job in waiting)
     actions.extend(_admit([job for job in queued if CLASSES[job.lane] < bar], running + resumed, free, now, policy,
-                          busy=True, places=places, held=held))
+                          busy=True, places=places, held=held, slots=machine.build_slots))
     if not actions and not running:
         # Nothing runs and none of them fits: the first one past its cooldown runs alone, rather
         # than all work waiting for memory that only finished work gives back.
@@ -390,11 +472,13 @@ def _threads(job: Job, limit: int, free: _Free) -> int:
 
 
 def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, policy: Policy, *,
-           busy: bool, places: list[int] | None = None, lone: bool = False, held: bool = False) -> list[Action]:
+           busy: bool, places: list[int] | None = None, lone: bool = False, held: bool = False,
+           slots: int | None = None) -> list[Action]:
     """The queued jobs to start. `places`: how many new sessions may start, and how many more
     by closing a session whose worker has a check waiting (Machine.session_places,
     session_reserved). `lone`: the one job in `queued` is all that waits, queued or suspended.
-    `held`: the Integrator has the machine, since a build of its waits for permits."""
+    `held`: the Integrator has the machine, since a build of its waits for permits. `slots`: the
+    build slots that jobs may still take (Machine.build_slots)."""
     actions: list[Action] = []
     owners: dict[tuple[int, str], int] = {}
     for job in running:
@@ -417,8 +501,19 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
         if (policy.integrator_first and considered is not None and considered.lane == "integrator"
                 and not (actions and actions[-1].job_id == considered.id)):
             held = True  # An Integrator job waits to start: nothing else starts before it.
-        # Owners take turns within a class: fewest running first, then queue order.
-        eligible = [job for job in remaining if load(job) < policy.per_owner]
+        # Owners take turns within a class: fewest running first, then queue order. A job that
+        # builds in a slot waits while every build slot is taken: started now, it would wait for
+        # one with its sources read and its place among the running jobs, behind whatever
+        # started before it. Here it keeps the queue's order and holds nobody up: it takes no
+        # reservation, no validation's place, and not the Integrator's turn.
+        eligible = [job for job in remaining if load(job) < policy.per_owner and _placed(job, slots)]
+        # What is pinned goes next, after the Integrator's jobs that can be considered (in the
+        # queue's order they come first, then the pinned), whatever its owner runs. One that
+        # cannot start now keeps everything behind it waiting.
+        head = next((job for job in remaining if job.lane != "integrator"), None)
+        pinned = False
+        if head is not None and head.pinned is not None and not any(job.lane == "integrator" for job in eligible):
+            pinned, eligible = True, [head]
         if not eligible:
             break
         official = [job for job in eligible if job.lane == "official"]
@@ -431,7 +526,9 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
                       and any(job.requeues or _urgent(job, now, policy) for job in official) else None)
         # The development check that has waited longest, once it has waited long.
         starved = min(starving, key=lambda job: (job.submitted_at, job.id)) if starving and not integrator else None
-        if starved is not None and (validation is None or starved.submitted_at < validation.submitted_at):
+        if pinned:
+            job = eligible[0]
+        elif starved is not None and (validation is None or starved.submitted_at < validation.submitted_at):
             job = starved
         elif validation is not None:
             job = validation  # No check has waited long, or this validation has waited longer.
@@ -442,23 +539,29 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
                       key=lambda job: (job.pinned is None, load(job), rank(job, now, policy)))
         remaining.remove(job)
         considered = job
+        if pinned and not _placed(job, slots):
+            break  # Every build slot is taken: it waits for one, and everything else for it.
         if held and job.lane != "integrator" and (job.lane != "interactive"
                                                   or others >= policy.integrator_spare_threads):
             # The Integrator has the machine: other work waits for it, but for the development
-            # checks that the spare threads still let start.
+            # checks that the spare threads still let start. A pinned job waits for it too.
+            if pinned:
+                break
             continue
         place = None  # Which count of `places` its new session takes from.
         if places is not None and job.session and not job.warm:
             if places[0] > 0:
                 place = 0
-            elif places[1] > 0 and now - job.submitted_at >= policy.warm_wait_seconds:
+            elif places[1] > 0 and (pinned or now - job.submitted_at >= policy.warm_wait_seconds):
                 place = 1
+            elif pinned:
+                break  # Every session is in use: it waits for one to end, and everything else for it.
             else:
                 # Every session is in use or its worker's next check waits: started now, the
                 # check would use a build slot instead, at several times the cost. It waits and
                 # holds nobody up.
                 continue
-        limit = job.threads if job.shape == "build" else min(job.threads, policy.single_threads)
+        limit = min(job.threads, policy.single_threads) if job.shape == "single" else job.threads
         if lone and job.lane == "official" and job.shape == "build" and policy.validation_idle_threads > limit:
             # Nothing else waits for the idle threads: its build takes them, as many as it has
             # modules to compile at once. What it does not use goes back within minutes.
@@ -468,7 +571,7 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
         spared = held and job.lane != "integrator"
         if spared:
             limit = min(limit, policy.integrator_spare_threads - others)
-        if large and job.lane != "integrator":
+        if large and job.lane != "integrator" and not pinned:
             # One large job at a time: beside it this one takes only as many processes as keep it
             # from being large itself. Large with one process, it waits for the large job to end
             # and holds nobody up: it takes no place of the validations' and no reservation.
@@ -485,23 +588,29 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
             if threads:
                 actions.append(Action("start", job.id, threads, "fits"))
                 free.take(threads, *job.need(threads))
+                slots = slots - 1 if slots is not None and job.slot else slots
                 owners[(CLASSES[job.lane], job.owner)] = load(job) + 1
                 others += threads if job.lane != "integrator" else 0
                 large = large or _large(job, threads, policy)
                 if places is not None and place is not None:
                     places[place] -= 1
                 continue
+            if pinned:
+                break  # Nothing starts before it, so no place needs keeping for it.
             reservation = _reserve(job, running, free, now)
             # The place kept is a large job's: another large one, started now, would run in it.
             large = large or _large(job, max(job.min_threads, 1), policy)
             continue
         if not threads:
+            if pinned:
+                break
             continue
         memory, commit = job.need(threads)
         shadow, spare = reservation
         # A check the spare threads let start does not wait for the Integrator's place.
         if spared or now + job.seconds <= shadow or spare.fits(threads, memory, commit):
             actions.append(Action("start", job.id, threads, "backfill"))
+            slots = slots - 1 if slots is not None and job.slot else slots
             large = large or _large(job, threads, policy)
             others += threads if job.lane != "integrator" else 0
             free.take(threads, memory, commit)
@@ -510,6 +619,8 @@ def _admit(queued: list[Job], running: list[Job], free: _Free, now: float, polic
             owners[(CLASSES[job.lane], job.owner)] = load(job) + 1
             if places is not None and place is not None:
                 places[place] -= 1
+        elif pinned:
+            break  # It would delay the Integrator's job that waits: it waits, and everything else for it.
     return actions
 
 
@@ -540,7 +651,10 @@ def allowances(jobs: list[Job], demand: Mapping[str, Demand], threads: int, now:
     more threads would give it); and then the development checks that still go on.
 
     A job keeps what its running processes hold, and always may hold one thread: a process that
-    runs is never stopped for another job, and every job goes on. Its processes that wait are
+    runs is never stopped for another job, and every job goes on. One whose build waits for a
+    build slot runs nothing and may hold none (`lent`); the thread it asks for again once it has
+    the slot is kept from the others' waiting processes, for `plan` to give it back (`regain`),
+    though not from the Integrator while it has the machine. Its processes that wait are
     given threads in the queue's order, `compile_threads` each while there are that many, up to the
     job's own threads; what is then left is what `plan` starts queued jobs with. While the
     Integrator has the machine, nothing else is given a thread: its builds take all that other
@@ -557,7 +671,9 @@ def allowances(jobs: list[Job], demand: Mapping[str, Demand], threads: int, now:
     running = sorted((job for job in jobs if job.state == "running"), key=lambda job: rank(job, now, policy))
     none = Demand()
     used = {job.id: demand.get(job.id, none).used for job in running}
-    allowed = {job.id: max(1, used[job.id]) for job in running}
+    allowed = {job.id: max(0 if job.lent else 1, used[job.id]) for job in running}
+    # For the pinned job that goes next: no build is given them, unless the Integrator has the machine.
+    kept = kept_threads(jobs, policy)
 
     def give(job: Job, free: int) -> int:
         """Give its waiting processes threads out of `free`; what is left of it."""
@@ -574,7 +690,7 @@ def allowances(jobs: list[Job], demand: Mapping[str, Demand], threads: int, now:
         limit = threads - others - spare  # What the Integrator's builds may hold together.
         for job in integrators:
             if spare:
-                allowed[job.id] = max(1, min(allowed[job.id], limit))
+                allowed[job.id] = max(0 if job.lent else 1, min(allowed[job.id], limit))
             limit -= allowed[job.id]
         free = max(0, limit)
         for job in integrators:
@@ -592,7 +708,7 @@ def allowances(jobs: list[Job], demand: Mapping[str, Demand], threads: int, now:
             if others <= policy.integrator_spare_threads:
                 spared.add(job.id)
         return allowed, True, spared
-    free = threads - sum(allowed.values())
+    free = threads - sum(allowed.values()) - sum(job.lent for job in running if job.regains is not None) - kept
     for job in running:
         free = give(job, free)
     return allowed, False, set()
@@ -606,8 +722,11 @@ def idle_allowances(jobs: list[Job], demand: Mapping[str, Demand], allowed: Mapp
     (allowances) with those added. A job holds them until the processes they went to end; the
     next decision starts queued jobs first again."""
     running = sorted((job for job in jobs if job.state == "running"), key=lambda job: rank(job, now, policy))
-    result = {job.id: allowed.get(job.id, max(1, job.assigned)) for job in running}
-    free = threads - sum(result.values())
+    # One whose build waits for a build slot holds none, whatever the decision gave it before, and
+    # what it asks for again once it has the slot is no idle thread.
+    result = {job.id: 0 if job.lent else allowed.get(job.id, max(1, job.assigned)) for job in running}
+    free = (threads - sum(result.values()) - sum(job.lent for job in running if job.regains is not None)
+            - kept_threads(jobs, policy))
     none = Demand()
     for job in running:
         if free <= 0:

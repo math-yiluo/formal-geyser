@@ -14,7 +14,7 @@ from formal_geyser.coordination.runtime import (
     WorkerRunner,
 )
 from formal_geyser.coordination.runtime.codex import TurnOutcome
-from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker
+from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker, two_workers
 from tests.coordination.test_fault_isolation_policy import execute
 from tests.coordination.test_fault_isolation_policy import peers as peers
 from tests.coordination.test_runtime_failure_isolation import runtime as runtime
@@ -29,7 +29,9 @@ async def assignment_intent(hub, run):
 
 
 async def recruitment_intent(hub, run):
-    """The prepared recruitment decision of a new task whose first executor finished its first turn."""
+    """The prepared recruitment decision of a new task whose first executor finished its first turn
+    (the two-worker mode)."""
+    await two_workers(hub)
     task = await execute(hub, "task.publish", {"contract": {
         "title": "Separable work", "objective": "Exercise decision recovery."}})
     worker = await execute(hub, "worker.register")
@@ -166,6 +168,7 @@ async def test_failed_decision_is_decided_again_after_quiet(runtime, monkeypatch
 
 async def test_failed_recruitment_retries_without_choosing_no(runtime, monkeypatch):
     hub, run = runtime
+    await two_workers(hub)  # A first turn's recruitment decision.
     first = await WorkerRunner(hub, lambda: ScriptedHarness([ScriptedTurn([])])).run_once(run["id"])
     intent = (await hub.due_recruitment_intents(run["id"]))[0]
     with pytest.raises(Exception):

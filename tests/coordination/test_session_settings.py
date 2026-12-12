@@ -81,9 +81,12 @@ async def test_a_role_choice_applies_to_new_conversations_only(hub):
                                                           "apply_to_existing": True})
     assert models["worker"]["codex"] == {"model": "gpt-6.1-sol", "effort": "high", "source": "operator",
                                          "kept_by_existing": 0, "chosen_for_existing": 0}
-    # Reviewers keep their own: [reviewers] model and the project's review_effort.
+    # Reviewers keep their own: [reviewers] model and the project's review_effort. On Claude they
+    # have none until the operator chooses.
     assert models["review"] == {"codex": {"model": "gpt-6-astra", "effort": "max", "source": "config",
-                                          "kept_by_existing": 0, "chosen_for_existing": 0}}
+                                          "kept_by_existing": 0, "chosen_for_existing": 0},
+                                "claude": {"model": None, "effort": None, "source": None,
+                                           "kept_by_existing": 0, "chosen_for_existing": 0}}
     # The running conversation keeps its own; the next one starts with the choice.
     assert (await hub.session_settings(worker["id"]))["model"] == "gpt-6-astra"
     await hub.release_conversation(worker["id"], "rotation")
@@ -98,13 +101,17 @@ async def test_a_role_choice_applies_to_new_conversations_only(hub):
 
 async def test_each_role_has_its_own_choice_and_none_takes_anothers(hub, tmp_path_factory):
     models = (await hub.backend_status())["role_models"]
+    unset = {"model": None, "effort": None, "source": None, "kept_by_existing": 0, "chosen_for_existing": 0}
+    # [integrator] names the Integrator's Codex model; on Claude it has none until the operator chooses.
     assert models["integrator"] == {"codex": {"model": "gpt-6-astra", "effort": "max", "source": "config",
-                                              "kept_by_existing": 0, "chosen_for_existing": 0}}
+                                              "kept_by_existing": 0, "chosen_for_existing": 0}, "claude": unset}
     models = await command(hub, "runtime.set_role_model", {"role": "integrator", "backend": "codex",
                                                           "model": "gpt-6.1-terra", "effort": "medium"})
     assert (models["integrator"]["codex"]["model"], models["review"]["codex"]["model"]) == ("gpt-6.1-terra", "gpt-6-astra")
-    with pytest.raises(HubError):  # The Integrator runs on Codex.
-        await command(hub, "runtime.set_role_model", {"role": "integrator", "backend": "claude", "model": "claude-opus-5-5"})
+    models = await command(hub, "runtime.set_role_model", {"role": "integrator", "backend": "claude",
+                                                          "model": "claude-opus-5-5", "effort": "xhigh"})
+    assert (models["integrator"]["claude"]["model"], models["integrator"]["claude"]["source"]) == ("claude-opus-5-5", "operator")
+    assert (models["integrator"]["codex"]["model"], models["worker"]["claude"]["effort"]) == ("gpt-6.1-terra", "xhigh")
     # Where only the workers are chosen, reviewers and the Integrator have nothing.
     other = tmp_path_factory.mktemp("plain")
     initialize(other, ProjectConfig(codex=CodexConfig(model="gpt-6-astra", effort="xhigh")))
@@ -163,8 +170,51 @@ async def test_a_role_choice_reaches_existing_workers_only_when_applied_to_them(
                                                       "apply_to_existing": "yes"})
 
 
+async def test_the_integrator_moves_to_the_other_backend_between_turns_on_the_operators_word(hub):
+    integrator = await command(hub, "worker.register", {"kind": "integrator"})
+    reviewer = await command(hub, "worker.register", {"kind": "review"})
+    assert integrator["backend"] == "codex"
+    await bind(hub, integrator["id"], "thread-codex", {"model": "gpt-6-astra", "effort": "max"})
+    # A reviewer keeps its backend, and the Integrator does not move to an account where it has no model.
+    with pytest.raises(HubError) as refused:
+        await command(hub, "worker.select_backend", {"worker_id": reviewer["id"], "backend": "claude"})
+    assert refused.value.code == "INVALID_INPUT"
+    with pytest.raises(HubError) as refused:
+        await command(hub, "worker.select_backend", {"worker_id": integrator["id"], "backend": "claude"})
+    assert refused.value.code == "CHOICE_REQUIRED"
+    assert (await hub.worker(integrator["id"]))["thread_id"] == "thread-codex"
+    await command(hub, "runtime.set_role_model", {"role": "integrator", "backend": "claude",
+                                                  "model": "claude-opus-5-5", "effort": "xhigh"})
+    # A turn of its that runs is not cut: the move waits for the operator to ask again.
+    await hub.db.call(lambda c: c.execute("UPDATE workers SET active_attempt='running' WHERE id=?", (integrator["id"],)))
+    with pytest.raises(HubError) as refused:
+        await command(hub, "worker.select_backend", {"worker_id": integrator["id"], "backend": "claude"})
+    assert refused.value.code == "INTEGRATOR_BUSY"
+    await hub.db.call(lambda c: c.execute("UPDATE workers SET active_attempt=NULL WHERE id=?", (integrator["id"],)))
+    # Between turns its conversation ends, and its next turn begins a new one on Claude.
+    moved = await command(hub, "worker.select_backend", {"worker_id": integrator["id"], "backend": "claude"})
+    assert moved == {"worker_id": integrator["id"], "backend": "claude", "requested_backend": None}
+    worker = await hub.worker(integrator["id"])
+    assert (worker["backend"], worker["thread_id"]) == ("claude", None)
+    assert await hub.session_settings(integrator["id"]) == {
+        "backend": "claude", "kind": "integrator", "model": "claude-opus-5-5", "effort": "xhigh", "new": True}
+    kinds = [event["kind"] for event in await hub.events() if event.get("worker_id") == integrator["id"]]
+    assert kinds[-3:] == ["worker.backend_requested", "worker.conversation_released", "worker.backend_switched"]
+    # And back, once its Claude conversation is between turns.
+    await bind(hub, integrator["id"], "thread-claude", {"model": "claude-opus-5-5", "effort": "xhigh"})
+    back = await command(hub, "worker.select_backend", {"worker_id": integrator["id"], "backend": "codex"})
+    assert back["backend"] == "codex"
+    assert await hub.session_settings(integrator["id"]) == {
+        "backend": "codex", "kind": "integrator", "model": "gpt-6-astra", "effort": "max", "new": True}
+    # Asking for the backend it is on changes nothing and ends no conversation.
+    await bind(hub, integrator["id"], "thread-codex-2", {"model": "gpt-6-astra", "effort": "max"})
+    same = await command(hub, "worker.select_backend", {"worker_id": integrator["id"], "backend": "codex"})
+    assert same["backend"] == "codex" and (await hub.worker(integrator["id"]))["thread_id"] == "thread-codex-2"
+
+
 async def test_role_choices_are_checked(hub):
-    for payload in ({"role": "review", "backend": "claude", "model": "claude-opus-5-5"},  # Reviewers run on Codex.
+    for payload in ({"role": "review", "backend": "gemini", "model": "claude-opus-5-5"},
+                    {"role": "review", "backend": "claude", "model": "claude-opus-5-5", "effort": "ultra"},  # Codex's.
                     {"role": "dispatcher", "backend": "codex", "model": "gpt-6-astra"},
                     {"role": "worker", "backend": "claude", "effort": "extreme"},
                     {"role": "worker", "backend": "codex", "model": "two words"}):

@@ -29,6 +29,8 @@ BATCH_DELAY_MS = 13 * 60 * 1000
 BATCH_THRESHOLD = 5
 BATCH_DELAY_MAX_MINUTES = 7 * 24 * 60
 BATCH_THRESHOLD_MAX = 1000
+# A new batch of public notes starts no sooner than this after the previous one ended.
+NOTES_BATCH_REST_MS = 30 * 60 * 1000
 # A contribution deferred for a fault of the service returns to the queue by itself once a batch of
 # mathematics has been published since, or after this long: if the fault lasts, it is deferred again.
 FAULT_RETRY_MS = 6 * 60 * 60 * 1000
@@ -79,6 +81,8 @@ CREATE TABLE IF NOT EXISTS integration_deferred(
  candidate_id TEXT PRIMARY KEY REFERENCES artifacts(id),reason TEXT NOT NULL,created_at INTEGER NOT NULL);
 CREATE TABLE IF NOT EXISTS integration_retries(
  candidate_id TEXT PRIMARY KEY REFERENCES artifacts(id),awaits_json TEXT NOT NULL,created_at INTEGER NOT NULL);
+CREATE TABLE IF NOT EXISTS integration_candidate_files(
+ candidate_id TEXT PRIMARY KEY REFERENCES artifacts(id),snapshot TEXT NOT NULL,files_json TEXT NOT NULL);
 """
 
 
@@ -128,6 +132,8 @@ class BatchIntegration:
         _basis_valid: Any
         _require_original_validation: Any
         _review_acceptance: Any
+        _review_waiver: Any
+        _waiver_report: Any
         _candidate_repository: Any
         _internal_task: Any
         _new_worker: Any
@@ -154,6 +160,8 @@ class BatchIntegration:
         content: Any
         _archive_ledger: Any
         _checked_record_body: Any
+        _library_door_held: Any
+        _library_door_entered: Any
 
     def _batch_enabled(self, c):
         return c.execute("SELECT 1 FROM integrator_control WHERE id=1").fetchone() is not None
@@ -169,23 +177,33 @@ class BatchIntegration:
         self._event(c, "integration.enabled", "singleton", {})
         return True
 
+    # A candidate enters a batch on its reviewer's acceptance, or on the waiver that stands in its
+    # place (review_scope.py): the two tables a queue is read from, and when each row was made.
+    _CLEARANCES = (("review_acceptances a", "a.created_at", ""),
+                   ("review_waivers a", "a.decided_at", "AND a.state='waived' "))
+    _UNQUEUED = ("AND NOT EXISTS(SELECT 1 FROM integration_deferred d WHERE d.candidate_id=a.candidate_id) "
+                 "AND NOT EXISTS(SELECT 1 FROM integration_batch_items i JOIN integration_batches b ON b.id=i.batch_id "
+                 "WHERE i.candidate_id=a.candidate_id AND b.ended_at IS NULL AND i.state='included')")
+
     def _batch_waiting(self, c):
         """Cheap scheduling hint; exact eligibility is checked only at admission."""
-        return c.execute(
-            "SELECT count(*) AS count,min(a.created_at) AS oldest,"
+        rows = [c.execute(
+            f"SELECT count(*) AS count,min({moment}) AS oldest,"
             "COALESCE(sum(CASE WHEN f.kind='note.wiki' THEN 1 ELSE 0 END),0) AS documents "
-            "FROM review_acceptances a JOIN artifacts f ON f.id=a.candidate_id "
-            "JOIN review_requests r ON r.task_id=a.review_task_id WHERE r.state='integrating' "
-            "AND NOT EXISTS(SELECT 1 FROM integration_deferred d WHERE d.candidate_id=a.candidate_id) "
-            "AND NOT EXISTS(SELECT 1 FROM integration_batch_items i JOIN integration_batches b ON b.id=i.batch_id "
-            "WHERE i.candidate_id=a.candidate_id AND b.ended_at IS NULL AND i.state='included')"
-        ).fetchone()
+            f"FROM {table} JOIN artifacts f ON f.id=a.candidate_id "
+            f"JOIN review_requests r ON r.task_id=a.review_task_id WHERE r.state='integrating' {only}"
+            + self._UNQUEUED).fetchone() for table, moment, only in self._CLEARANCES]
+        oldest = [row["oldest"] for row in rows if row["oldest"] is not None]
+        return {"count": sum(row["count"] for row in rows), "oldest": min(oldest) if oldest else None,
+                "documents": sum(row["documents"] for row in rows)}
 
     def _batch_rule(self, c) -> dict:
         """When a new batch starts: once `threshold` contributions wait, or once `delay_minutes`
         have passed since the previous batch of mathematics ended (a batch of public notes does
-        not count; before the first, since the oldest contribution has waited). The operator's
-        choice applies from the next admission pass; a field left unset is the default."""
+        not count; before the first, since the oldest contribution has waited). Public notes are
+        outside both numbers: they go at once, except during the rest after a batch of notes
+        (`_notes_rest_until`). The operator's choice applies from the next admission pass; a
+        field left unset is the default."""
         row = c.execute("SELECT delay_minutes,threshold FROM integrator_batch_preferences WHERE id=1").fetchone()
         delay = row["delay_minutes"] if row is not None else None
         threshold = row["threshold"] if row is not None else None
@@ -214,6 +232,17 @@ class BatchIntegration:
         self._event(c, "runtime.integrator_batch_selected", "runtime", values)
         return self._batch_rule(c)
 
+    def _notes_rest_until(self, c):
+        """Until when no new batch of public notes starts: `NOTES_BATCH_REST_MS` after the last
+        batch made of notes alone ended, published or empty; None when there has been none.
+        Notes that wait meanwhile count for nothing, and mathematics starts under its own rule."""
+        row = c.execute(
+            "SELECT b.ended_at FROM integration_batches b WHERE b.ended_at IS NOT NULL "
+            "AND EXISTS(SELECT 1 FROM integration_batch_items i WHERE i.batch_id=b.id) "
+            "AND NOT EXISTS(SELECT 1 FROM integration_batch_items i JOIN artifacts a ON a.id=i.candidate_id "
+            "WHERE i.batch_id=b.id AND a.kind<>'note.wiki') ORDER BY b.ended_at DESC LIMIT 1").fetchone()
+        return None if row is None else row[0] + NOTES_BATCH_REST_MS
+
     def _batch_admission_key(self, c, waiting):
         """A negative scheduling hint, never cached publication authority."""
         evidence = c.execute("SELECT COALESCE(max(sequence),0) FROM evidence").fetchone()[0]
@@ -225,23 +254,26 @@ class BatchIntegration:
 
     def _batch_eligible(self, c, *, report_failures=False):
         result = []
-        for row in c.execute(
-            "SELECT a.* FROM review_acceptances a JOIN review_requests r ON r.task_id=a.review_task_id "
-            "WHERE r.state='integrating' AND NOT EXISTS(SELECT 1 FROM integration_deferred d "
-            "WHERE d.candidate_id=a.candidate_id) AND NOT EXISTS(SELECT 1 FROM integration_batch_items i "
-            "JOIN integration_batches b ON b.id=i.batch_id WHERE i.candidate_id=a.candidate_id "
-            "AND b.ended_at IS NULL AND i.state='included') ORDER BY a.created_at,a.review_task_id"
-        ).fetchall():
+        rows = []
+        for table, moment, only in self._CLEARANCES:
+            # A waived candidate has no reviewer: reviewer_id is None until a batch takes it.
+            reviewer = "NULL" if only else "a.reviewer_id"
+            rows += [dict(row) for row in c.execute(
+                f"SELECT a.review_task_id,a.candidate_id,{reviewer} AS reviewer_id,{moment} AS created_at "
+                f"FROM {table} JOIN review_requests r ON r.task_id=a.review_task_id "
+                f"WHERE r.state='integrating' {only}" + self._UNQUEUED)]
+        for row in sorted(rows, key=lambda row: (row["created_at"], row["review_task_id"])):
             try:
                 binding = self._candidate_binding(c, row["candidate_id"])
                 if (
                     self._get(c, "artifacts", row["candidate_id"])["status"] != "staged"
                     or not self._basis_valid(c, binding)
-                    or not self._can_review(c, row["review_task_id"], row["reviewer_id"])
+                    or (row["reviewer_id"] is not None
+                        and not self._can_review(c, row["review_task_id"], row["reviewer_id"]))
                 ):
                     continue
                 self._require_original_validation(c, binding)
-                result.append({**dict(row), "binding": binding,
+                result.append({**row, "binding": binding,
                                "documentation": self._get(c, "artifacts", row["candidate_id"])["kind"] == "note.wiki"})
             except (HubError, ValueError, OSError) as error:
                 if report_failures:
@@ -269,7 +301,12 @@ class BatchIntegration:
             return None
         batch = c.execute("SELECT * FROM integration_batches WHERE ended_at IS NULL").fetchone()
         created = batch is None
+        # An operator edit being published holds the door (library_edit.py): no batch is admitted,
+        # and an open batch not bound to the head waits, so that the edit's head is the next one.
+        held = self._library_door_held(c)
         if batch is None:
+            if held:
+                return None
             if (scope is not None and control["worker_id"] not in scope
                     and INTEGRATOR_GROUP not in getattr(scope, "groups", ())):
                 # An individual resume creates no new work, except that a resumed Integrator, on
@@ -282,10 +319,17 @@ class BatchIntegration:
             rule = self._batch_rule(c)
             delay, threshold = rule["delay_minutes"] * 60_000, rule["threshold"]
             origin = control["last_finished_at"] if control["last_finished_at"] is not None else waiting["oldest"]
-            if not waiting["documents"] and waiting["count"] < threshold and self.clock() < origin + delay:
+            # During the rest after a batch of notes, the notes that wait start nothing.
+            rest = self._notes_rest_until(c) if waiting["documents"] else None
+            resting = rest is not None and self.clock() < rest
+            notes = 0 if resting else waiting["documents"]
+            if resting and waiting["count"] == waiting["documents"]:
                 return None
-            # A changed rule is a new decision, whatever was decided under the old one.
-            hint_key = (*self._batch_admission_key(c, waiting), delay, threshold)
+            if not notes and waiting["count"] - waiting["documents"] < threshold and self.clock() < origin + delay:
+                return None
+            # A changed rule is a new decision, whatever was decided under the old one; so is
+            # the end of the notes' rest.
+            hint_key = (*self._batch_admission_key(c, waiting), delay, threshold, resting)
             hint = self._batch_admission_hint
             if hint is not None and hint[0] == hint_key and self.clock() < hint[1]:
                 return None
@@ -293,7 +337,12 @@ class BatchIntegration:
             if not eligible:
                 self._batch_admission_hint = (hint_key, self.clock() + 30_000)
                 return None
-            # Public notes form a cheap standalone batch; never mix them with mathematics.
+            if resting:
+                eligible = [item for item in eligible if not item["documentation"]]
+                if not eligible:
+                    self._batch_admission_hint = (hint_key, min(self.clock() + 30_000, rest))
+                    return None
+            # Public notes form a standalone batch; never mix them with mathematics.
             documents = [item for item in eligible if item["documentation"]]
             eligible = documents or eligible
             # The cheap count is an upper bound. Preserve the exact threshold for other work.
@@ -352,7 +401,9 @@ class BatchIntegration:
                         batch_id,
                         item["candidate_id"],
                         item["review_task_id"],
-                        item["reviewer_id"],
+                        # A waived candidate names the Integrator of its batch where a reviewed
+                        # one names its reviewer; its row in review_waivers says which it is.
+                        item["reviewer_id"] or worker_id,
                         canonical(self._review_basis(item["binding"])),
                         item["created_at"],
                     ),
@@ -368,6 +419,8 @@ class BatchIntegration:
             batch = c.execute(
                 "SELECT * FROM integration_batches WHERE id=?", (batch_id,)
             ).fetchone()
+        if held and batch["state"] == "collecting" and not batch["workspace_id"]:
+            return None
         worker = self._get(c, "workers", batch["worker_id"])
         if (
             worker["active_attempt"]
@@ -458,11 +511,13 @@ class BatchIntegration:
             request = c.execute(
                 "SELECT state FROM review_requests WHERE task_id=?", (item["review_task_id"],)
             ).fetchone()
+            # A waiver clears the candidate as an acceptance does; a candidate has one or the other.
+            cleared = (self._review_waiver(c, item["review_task_id"]) is not None if acceptance is None
+                       else acceptance["reviewer_id"] == item["reviewer_id"]
+                       and self._can_review(c, item["review_task_id"], item["reviewer_id"]))
             if (
                 request["state"] != "integrating"
-                or acceptance is None
-                or acceptance["reviewer_id"] != item["reviewer_id"]
-                or not self._can_review(c, item["review_task_id"], item["reviewer_id"])
+                or not cleared
                 or not self._basis_valid(c, binding)
                 or json.loads(item["binding_json"]) != self._review_basis(binding)
             ):
@@ -569,10 +624,16 @@ class BatchIntegration:
                 "for a retry. A wait on its publication goes on.")
 
     def _mathematics_published_since(self, c, since):
-        return c.execute(
+        """Whether Lean has been published since `since`: by a batch of mathematics, or by an
+        operator edit that changed more than Markdown (library_edit.py), whose validation built the
+        Library as a batch's does."""
+        batch = c.execute(
             "SELECT 1 FROM integration_batches b WHERE b.state='published' AND b.ended_at>=? AND EXISTS("
             "SELECT 1 FROM integration_batch_items i JOIN artifacts a ON a.id=i.candidate_id "
-            "WHERE i.batch_id=b.id AND i.state='published' AND a.kind<>'note.wiki') LIMIT 1", (since,)).fetchone() is not None
+            "WHERE i.batch_id=b.id AND i.state='published' AND a.kind<>'note.wiki') LIMIT 1", (since,)).fetchone()
+        return batch is not None or c.execute(
+            "SELECT 1 FROM library_edit_publications WHERE lean_changed=1 AND created_at>=? LIMIT 1", (since,)
+        ).fetchone() is not None
 
     def _settle_deferred_retries(self, c):
         """Decide the automatic retries of deferred contributions, when no batch is open. One
@@ -630,25 +691,32 @@ class BatchIntegration:
         selected = self._batch_basis(c, batch)
         if batch["state"] == "publishing":
             raise HubError("PUBLICATION_PENDING", "Finish the submitted publication")
-        if not batch["workspace_id"]:
-            workspace_id = uuid4().hex
+        if not batch["workspace_id"] and self._library_door_entered(c):
+            # Not reached while the door works as designed: an edit enters only while the
+            # Integrator works on no batch, and no batch is handed to it until the edit lets go.
+            raise HubError("LIBRARY_EDIT_PUBLISHING", "An operator edit of the Library is being published; prepare "
+                           "the batch again once it is published, on the head it makes", 409)
+        # A checkout the batch already has is prepared further or moved to the batch as it now is
+        # (repository.prepare). `fresh` replaces one that cannot be: it is let go as it stands.
+        kept = bool(batch["workspace_id"]) and not p.get("fresh")
+        if not kept:
+            if batch["workspace_id"]:
+                self._integration_workspace_released()
+            if batch.get("round") and batch["round"]["state"] in {"frozen", "validated"}:
+                c.execute("UPDATE integration_batch_rounds SET state='invalidated' WHERE id=?", (batch["round_id"],))
             c.execute(
-                "UPDATE integration_batches SET workspace_id=?,state='preparing' WHERE id=?",
-                (workspace_id, batch["id"]),
+                "UPDATE integration_batches SET workspace_id=?,state='preparing',target_head=NULL,"
+                "prepared_json=NULL,round_id=NULL WHERE id=?",
+                (uuid4().hex, batch["id"]),
             )
-        else:
-            workspace_id = batch["workspace_id"]
-        return {
-            **self._batch(c, batch["id"]),
-            "sources": [
-                {
-                    "candidate": {key: self._get(c, "artifacts", x["candidate_id"])[key]
-                                  for key in ("id", "snapshot", "body_sha")},
-                    "repository": self._candidate_repository(c, x["candidate_id"]),
-                }
-                for x in selected
-            ],
-        }
+        sources = []
+        for x in selected:
+            candidate = {key: self._get(c, "artifacts", x["candidate_id"])[key]
+                         for key in ("id", "snapshot", "body_sha")}
+            repository = self._candidate_repository(c, x["candidate_id"])
+            sources.append({"candidate": candidate, "repository": repository,
+                            "files": self._stored_candidate_files(c, candidate, repository["paths"])})
+        return {**self._batch(c, batch["id"]), "sources": sources, "workspace_kept": kept}
 
     def _integrator_prepare_store(self, c, p, actor, attempt, batch):
         self._role(actor, Role.RUNNER)
@@ -807,12 +875,25 @@ class BatchIntegration:
             # publication go on (_publication_outcome).
             c.execute("INSERT INTO integration_retries VALUES(?,?,?)",
                       (p["candidate_id"], canonical(retry), self.clock()))
-        c.execute(
-            "UPDATE integration_batches SET state='collecting',workspace_id=NULL,target_head=NULL,prepared_json=NULL,round_id=NULL WHERE id=?",
-            (batch["id"],),
-        )
-        if batch["workspace_id"]:
-            self._integration_workspace_released()  # The next preparation starts a fresh checkout.
+        if batch.get("round") and batch["round"]["state"] in {"frozen", "validated"}:
+            # The round froze a tree with this contribution in it: it is never published.
+            c.execute("UPDATE integration_batch_rounds SET state='invalidated' WHERE id=?", (batch["round_id"],))
+        if batch["workspace_id"] and any(
+                x["state"] == "included" and x["candidate_id"] != p["candidate_id"] for x in batch["items"]):
+            # The batch keeps its checkout: the next preparation takes this contribution's files
+            # out of it (repository.prepare) and leaves the other files as they are, the
+            # Integrator's edits among them. Until then nothing is frozen from it.
+            c.execute(
+                "UPDATE integration_batches SET state='preparing',target_head=NULL,prepared_json=NULL,round_id=NULL WHERE id=?",
+                (batch["id"],),
+            )
+        else:
+            c.execute(
+                "UPDATE integration_batches SET state='collecting',workspace_id=NULL,target_head=NULL,prepared_json=NULL,round_id=NULL WHERE id=?",
+                (batch["id"],),
+            )
+            if batch["workspace_id"]:
+                self._integration_workspace_released()  # Nothing is left to prepare in it.
         self._notify(
             c,
             self._candidate_binding(c, p["candidate_id"])["task_id"],
@@ -861,26 +942,63 @@ class BatchIntegration:
         c.execute("UPDATE workers SET state='draining' WHERE id=?", (attempt["worker_id"],))
         return {"runtime_directive": "drain_for_review", "batch_id": batch["id"]}
 
+    @staticmethod
+    def _selected_files(paths, files):
+        """The hash of each of `paths` in a snapshot's list of files; None where it has no such file."""
+        wanted = set(paths)
+        found = {x["path"]: x["sha256"] for x in files if x["path"] in wanted}
+        return {path: found.get(path) for path in paths}
+
+    def _record_candidate_files(self, c, candidate_id, snapshot, files):
+        """Keep the hashes of a candidate's selected files (_selected_files of its snapshot): what
+        a batch's source tree takes from that candidate, so no preparation reads its snapshot,
+        which lists every file of its author's workspace."""
+        c.execute("INSERT OR REPLACE INTO integration_candidate_files VALUES(?,?,?)",
+                  (candidate_id, snapshot, canonical(files)))
+
+    def _stored_candidate_files(self, c, candidate, paths):
+        row = c.execute("SELECT snapshot,files_json FROM integration_candidate_files WHERE candidate_id=?",
+                        (candidate["id"],)).fetchone()
+        if row is None or row["snapshot"] != candidate["snapshot"]:
+            return None
+        files = json.loads(row["files_json"])
+        return files if set(files) == set(paths) else None
+
     def _batch_source_tree(self, plan):
+        """The tree the batch's contributions make of the Library's head, taken in their order.
+
+        Each contribution changes only its selected paths: a path it left as its base had it is
+        skipped, one the batch has not changed since that base takes the contribution's file, and
+        any other becomes a marked conflict. So of a contribution's snapshot and of its base's,
+        each listing the whole Library, only the hashes of those paths are used. The
+        contribution's are stored when it is staged (_record_candidate_files); a source without
+        them has its snapshot read here, and the hashes are returned to be stored. A base's
+        snapshot is read once for all the contributions made on it.
+        """
+        started = time.monotonic()
         repository = self._repository()
         target = repository.head()
-        original = {
-            x["path"]: x["sha256"]
-            for x in self.blobs.get_json(repository.snapshot(target, self.blobs))["files"]
-        }
+
+        def listed(snapshot):
+            return self.blobs.get_json(snapshot)["files"]
+
+        original = {x["path"]: x["sha256"] for x in listed(repository.snapshot(target, self.blobs))}
         files = dict(original)
+        selected: dict[str, set[str]] = {}
+        for source in plan["sources"]:
+            selected.setdefault(source["repository"]["base_commit"], set()).update(source["repository"]["paths"])
+        baselines = {commit: {path: original.get(path) for path in paths} if commit == target
+                     else self._selected_files(sorted(paths), listed(repository.snapshot(commit, self.blobs)))
+                     for commit, paths in selected.items()}
         conflicts = []
+        learned = {}
         for source in plan["sources"]:
             artifact, binding = source["candidate"], source["repository"]
-            baseline = {
-                x["path"]: x["sha256"]
-                for x in self.blobs.get_json(
-                    repository.snapshot(binding["base_commit"], self.blobs)
-                )["files"]
-            }
-            incoming = {
-                x["path"]: x["sha256"] for x in self.blobs.get_json(artifact["snapshot"])["files"]
-            }
+            baseline = baselines[binding["base_commit"]]
+            incoming = source.get("files")
+            if incoming is None:
+                incoming = self._selected_files(binding["paths"], listed(artifact["snapshot"]))
+                learned[artifact["id"]] = (artifact["snapshot"], incoming)
             for path in binding["paths"]:
                 before, current, new = baseline.get(path), files.get(path), incoming.get(path)
                 if current == new or new == before:
@@ -900,7 +1018,10 @@ class BatchIntegration:
             {"files": [{"path": p, "sha256": s} for p, s in sorted(files.items())]}
         )
         changed = sorted(p for p in set(original) | set(files) if original.get(p) != files.get(p))
-        return snapshot, target, changed, conflicts
+        logger.info("Batch %s: the source tree of %d contributions on %d bases took %.1f s (%d snapshots read "
+                    "for their selected files)", plan.get("id"), len(plan["sources"]), len(baselines),
+                    time.monotonic() - started, len(learned))
+        return snapshot, target, changed, conflicts, learned
 
     async def resolve_integration_batch(self, actor, paths):
         _, batch = await self.db.call(lambda c: self._active_batch(c, actor))
@@ -910,7 +1031,8 @@ class BatchIntegration:
 
     async def freeze_integration_batch(self, actor):
         _, batch = await self.db.call(lambda c: self._active_batch(c, actor))
-        if not batch.get("workspace"):
+        if not batch.get("workspace") or batch["state"] in {"collecting", "preparing"}:
+            # After a deferral the checkout still holds the deferred contribution's files.
             raise HubError("BATCH_NOT_PREPARED", "Prepare the batch before validating it", 422)
         return await pools.run(pools.INTEGRATION, self._repository().finalize, Path(batch["workspace"]), self.blobs)
 
@@ -940,10 +1062,16 @@ class BatchIntegration:
             for item in batch["items"]:
                 artifact = self._artifact(c, item["candidate_id"])
                 host = self._task(c, artifact["task_id"], artifact["task_revision"])
+                acceptance = self._review_acceptance(c, item["review_task_id"])
+                waiver = None if acceptance is not None else self._review_waiver(c, item["review_task_id"])
+                if waiver is not None:
+                    # No reviewer accepted it: the Integrator is shown what stands in the report's place.
+                    acceptance = {"waived": True, "report": self._waiver_report(
+                        c, waiver, self._candidate_binding(c, item["candidate_id"]))}
                 result.append({"item": item, "artifact": artifact, "host": host,
                                "review": self._task(c, item["review_task_id"]),
                                "conditions": self._conditions(c, host),
-                               "acceptance": self._review_acceptance(c, item["review_task_id"])})
+                               "acceptance": acceptance})
             return result
         return await self.db.call(read)
 
@@ -1106,10 +1234,31 @@ class BatchIntegration:
     async def prepare_integration_batch(self, actor, command):
         plan = await command("integrator.prepare.reserve", {}, actor=actor, suffix=":reserve")
         retention = await self.reclaim_integration_workspaces(actor, limit=RECLAIM_PER_PREPARATION)
-        snapshot, target, paths, conflicts = await pools.run(pools.INTEGRATION, self._batch_source_tree, plan)
-        prepared = await pools.run(
-            pools.INTEGRATION, self._repository().prepare, self.blobs, snapshot, target, Path(plan["workspace"]), paths
-        )
+        snapshot, target, paths, conflicts, learned = await pools.run(
+            pools.INTEGRATION, self._batch_source_tree, plan)
+        if learned:
+            def remember(c):
+                for candidate_id, (source, files) in learned.items():
+                    self._record_candidate_files(c, candidate_id, source, files)
+            await self.db.call(remember, write=True)
+        started = time.monotonic()
+        try:
+            prepared = await pools.run(pools.INTEGRATION, self._repository().prepare, self.blobs, snapshot,
+                                       target, Path(plan["workspace"]), paths, plan["workspace_kept"])
+        except Exception as error:
+            if not plan["workspace_kept"]:
+                raise
+            # Whatever keeps the checkout the batch had from becoming the batch as it now is (the
+            # Library's head moved, an earlier preparation of it never ended, a fault in the move
+            # itself), the batch is not held up by it: the checkout is let go as it stands, to be
+            # recorded and reclaimed, and a fresh one takes its place.
+            logger.warning("Batch %s: its checkout is not kept (%s: %s); a fresh one is prepared",
+                           plan["id"], type(error).__name__, error)
+            plan = await command("integrator.prepare.reserve", {"fresh": True}, actor=actor, suffix=":fresh")
+            prepared = await pools.run(pools.INTEGRATION, self._repository().prepare, self.blobs, snapshot,
+                                       target, Path(plan["workspace"]), paths)
+        logger.info("Batch %s: its checkout took %.1f s (%s)", plan["id"], time.monotonic() - started,
+                    "kept" if prepared.get("checkout") else "fresh")
         prepared["candidate_conflicts"] = conflicts
         prepared["workspace_retention"] = retention
         bound = Actor(
@@ -1231,6 +1380,15 @@ class BatchIntegration:
                     (batch["round_id"], candidate_id),
                 ).fetchone()[0]
                 accepted = self._review_acceptance(c, review_id)
+                waiver = self._review_waiver(c, review_id) if accepted is None else None
+                waived = waiver is not None
+                if accepted is None and waiver is None:
+                    raise HubError("INDEPENDENT_ACCEPTANCE_REQUIRED",
+                                   "A published contribution needs its review's acceptance or waiver")
+                if waived:
+                    # A waived candidate: the records of its publication say so where a
+                    # reviewed one's carry its reviewer's report (review_scope.py).
+                    accepted = {"report": self._waiver_report(c, waiver, self._candidate_binding(c, candidate_id))}
                 report = {
                     **accepted["report"],
                     "integration_id": projection,
@@ -1286,11 +1444,13 @@ class BatchIntegration:
                     "UPDATE task_members SET runnable=0,work_reason='batch_published' WHERE task_id=?",
                     (review_id,),
                 )
-                # An in-flight answer may finish; do not kill it to retire a reviewer.
-                c.execute(
-                    "UPDATE workers SET state='retired',work_intention='retired' WHERE id=? AND active_attempt IS NULL",
-                    (item["reviewer_id"],),
-                )
+                # An in-flight answer may finish; do not kill it to retire a reviewer. A waived
+                # candidate has none: its item names the Integrator, which stays.
+                if not waived:
+                    c.execute(
+                        "UPDATE workers SET state='retired',work_intention='retired' WHERE id=? AND active_attempt IS NULL",
+                        (item["reviewer_id"],),
+                    )
                 self._event(
                     c,
                     "review.submitted",
@@ -1300,9 +1460,12 @@ class BatchIntegration:
                         "verdict": "approve",
                         "basis_valid": True,
                         "report_material_sha256": self.blobs.put_json(report),
+                        **({"waived": True} if waived else {}),
                     },
                     binding["task_id"],
-                    item["reviewer_id"],
+                    # A waived item names the Integrator where a reviewer would stand: the record is
+                    # the author's news, not a message to the Integrator.
+                    None if waived else item["reviewer_id"],
                 )
                 self._event(
                     c,
@@ -1357,7 +1520,7 @@ class BatchIntegration:
         kinds = {row[0] for row in c.execute("SELECT a.kind FROM integration_batch_items i JOIN artifacts a "
                                              "ON a.id=i.candidate_id WHERE i.batch_id=?", (batch["id"],))}
         if kinds != {"note.wiki"}:
-            # The delay counts from the last batch of mathematics: public notes, which go at once,
+            # The delay counts from the last batch of mathematics: batches of public notes
             # would otherwise hold mathematics back each time.
             c.execute("UPDATE integrator_control SET last_finished_at=? WHERE id=1", (self.clock(),))
         if state == "published":

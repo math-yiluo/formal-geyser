@@ -5,11 +5,16 @@ from uuid import uuid4
 
 import pytest
 
-from formal_geyser.coordination.collaboration import completion_requirement, standing_requirements
+from formal_geyser.coordination.collaboration import (
+    completion_requirement,
+    replaced_requirements,
+    standing_requirements,
+)
 from formal_geyser.coordination.errors import HubError
 from formal_geyser.coordination.models import Actor, Command, Role
 from formal_geyser.coordination.monitoring import read_database
 from formal_geyser.coordination.plugins import load_plugin
+from formal_geyser.coordination.storage import canonical
 from tests.coordination.lifecycle_helpers import finish_ordinary, select_review
 from tests.coordination.publication_helpers import file_payload, new_hub, publish_batch
 
@@ -300,6 +305,135 @@ def test_standing_requirements_drop_only_first_requirements_repointed_to_a_later
                {"key": "c", "artifact_id": "y"}, {"key": "d", "task_id": "w", "task_revision": 4}]
     # Only `a` is re-pointed: `b` names the same revision, `c` an artifact, `d` another task.
     assert standing_requirements(first, current) == first[1:] + current
+    # The operator replaced `d` by the requirement on another task: the current one stands for it.
+    assert standing_requirements(first, current, frozenset({"d"})) == first[1:3] + current
+
+
+def test_a_replacement_counts_only_while_both_contracts_still_carry_what_it_records():
+    first = [{"key": "a", "task_id": "t", "task_revision": 1}]
+    current = [{"key": "a", "task_id": "w", "task_revision": 2}]
+    row = {"key": "a", "original_json": canonical(first[0]), "replacement_json": canonical(current[0])}
+    assert replaced_requirements([row], first, current) == frozenset({"a"})
+    # A later revision changed the requirement under the key again, or dropped it.
+    assert replaced_requirements([row], first, [{"key": "a", "task_id": "x", "task_revision": 1}]) == frozenset()
+    assert replaced_requirements([row], first, []) == frozenset()
+    assert replaced_requirements([row], first, current + [{"key": "a", "task_id": "x", "task_revision": 1}]) == frozenset()
+    # The row is of another first requirement than the one the first contract has.
+    assert replaced_requirements([row], [{"key": "a", "task_id": "u", "task_revision": 1}], current) == frozenset()
+    assert replaced_requirements([], first, current) == frozenset()
+
+
+async def test_the_operator_replaces_a_first_requirement_by_one_on_another_task(hub):
+    # A task requires the whole of a long programme, though the one statement it needs is the
+    # target of a child task whose proof is accepted, and unfinished tasks name it in their first
+    # contracts. A revision that only names the child task lets it be claimed and never be closed.
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    programme = await publish(hub, "A long programme")  # It does not close here.
+    child = await publish(hub, "The one statement of the programme that is needed")
+    plain = await publish(hub, "Behind the programme, revised without a replacement", requirements=[needs(programme)])
+    middle = await publish(hub, "Behind the programme", requirements=[needs(programme)])
+    consumer = await publish(hub, "Names the task behind the programme in its first contract",
+                             requirements=[needs(middle)])
+    author = await claim(hub, child, run)
+    proved = await command(hub, "artifact.stage", file_payload(
+        hub, author, kind="record", data={"result": "The statement"}), author)
+    await machine_accept(hub, proved)
+    await peer_accept(hub, proved, run)
+    await finish_ordinary(hub, child["id"], author, artifact_ids=[proved["id"]])
+    await quiet(hub, author)
+    on_child = [needs(await hub.task(child["id"]))]  # Under the same key as the first requirement.
+
+    async def revise(task, **more):
+        return await command(hub, "task.revise", {
+            "task_id": task["id"], "revision": 1, "reason": "The child task's statement is all this task needs.",
+            "contract": {**task["contract"], "requirements": on_child}, **more})
+
+    async def finish(task):
+        worker = await claim(hub, await hub.task(task["id"]), run)
+        built = await command(hub, "artifact.stage", file_payload(
+            hub, worker, kind="record", data={"result": "Built on the statement"}), worker)
+        await machine_accept(hub, built)
+        await peer_accept(hub, built, run)
+        await finish_ordinary(hub, task["id"], worker, artifact_ids=[built["id"]])
+        await quiet(hub, worker)
+
+    # What `replaces` may name: a key of the first contract's requirements on a task, for which
+    # the revised contract has one requirement, on another task.
+    for wrong, contract in ((["absent"], {"requirements": on_child}), ([], {"requirements": on_child}),
+                            (["result", "result"], {"requirements": on_child}),
+                            (["result"], {"requirements": [needs(programme)]}),
+                            (["result"], {"requirements": [{"key": "result", "artifact_id": proved["id"]}]}),
+                            (["result"], {"requirements": []})):
+        with pytest.raises(HubError) as refused:
+            await command(hub, "task.revise", {
+                "task_id": middle["id"], "revision": 1, "reason": "Not a replacement.",
+                "contract": {**middle["contract"], **contract}, "replaces": wrong})
+        assert refused.value.code in {"REQUIREMENT_NOT_REPLACEABLE", "INVALID_INPUT"}
+    assert (await hub.task(middle["id"]))["revision"] == 1
+
+    # Without `replaces` the first requirement stands: the task is claimed, and cannot close.
+    await revise(plain)
+    with pytest.raises(HubError) as refused:
+        await finish(plain)
+    assert refused.value.code == "PREREQUISITES_MISSING"
+
+    # With it, the requirement on the child task is the one a completion answers.
+    revised = await revise(middle, replaces=["result"])
+    assert revised["revision"] == 2
+    conditions = await hub.db.call(lambda c: hub._conditions(c, hub._task(c, middle["id"])))
+    assert "requirement:result" not in conditions and "current-requirement:result" in conditions
+    events = await hub.db.call(lambda c: [row["payload_json"] for row in c.execute(
+        "SELECT payload_json FROM events WHERE kind='task.requirement_replaced' AND object_id=?", (middle["id"],))])
+    assert len(events) == 1 and programme["id"] in events[0] and child["id"] in events[0]
+    assert not await hub.db.call(lambda c: hub._requirement(c, needs(middle)))
+    await finish(middle)
+    assert (await hub.task(middle["id"]))["state"] == "done"
+    # The task that names it at its first revision is met by its completion at the second, which
+    # differs from the first in its requirements only.
+    assert await hub.db.call(lambda c: hub._requirement(c, needs(middle)))
+    await finish(consumer)
+    assert (await hub.task(consumer["id"]))["state"] == "done"
+
+
+async def test_only_the_operator_replaces_a_first_requirement(hub):
+    await publish(hub, "Task 0")  # Completing it would stop the project.
+    run = await start(hub)
+    programme = await publish(hub, "A long programme")
+    other = await publish(hub, "Another task")
+    middle = await publish(hub, "Behind the programme", requirements=[needs(programme)])
+    host = await publish(hub, "An open task")
+    publisher = await claim(hub, host, run)
+    owned = await command(hub, "task.publish", {"contract": {
+        "title": "A worker's own task", "objective": "Produce and review a bounded software record.",
+        "requirements": [needs(programme)]}}, publisher)
+    # Its publisher may revise it, and may not take a requirement of its first contract away.
+    with pytest.raises(HubError) as refused:
+        await command(hub, "task.revise", {
+            "task_id": owned["id"], "revision": 1, "reason": "Depend on another task instead.",
+            "contract": {**owned["contract"], "requirements": [needs(other)]}, "replaces": ["result"]}, publisher)
+    assert refused.value.code == "FORBIDDEN"
+    assert (await hub.task(owned["id"]))["revision"] == 1
+    # A later revision that changes the requirement again lets the first one stand as before.
+    await command(hub, "task.revise", {
+        "task_id": middle["id"], "revision": 1, "reason": "Another task gives what is needed.",
+        "contract": {**middle["contract"], "requirements": [needs(other)]}, "replaces": ["result"]})
+
+    def replaced():
+        return hub.db.call(lambda c: hub._replaced_requirements(
+            c, middle["id"], hub._original_task(c, middle["id"])["contract"]["requirements"],
+            hub._task(c, middle["id"])["contract"]["requirements"]))
+    assert await replaced() == frozenset({"result"})
+    await command(hub, "task.revise", {
+        "task_id": middle["id"], "revision": 2, "reason": "A third task after all.",
+        "contract": {**middle["contract"], "requirements": [needs(host)]}})
+    assert await replaced() == frozenset()
+    # Replaced anew by the operator, the newest replacement is the one that counts.
+    await command(hub, "task.revise", {
+        "task_id": middle["id"], "revision": 3, "reason": "The third task, as a replacement.",
+        "contract": {**middle["contract"], "requirements": [needs(host)], "title": "Behind the programme, again"},
+        "replaces": ["result"]})
+    assert await replaced() == frozenset({"result"})
 
 
 async def test_an_invalidated_completion_meets_no_requirement_through_a_result_of_an_earlier_revision(hub):

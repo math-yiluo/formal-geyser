@@ -328,8 +328,10 @@ async def task_relations(hub, task_id: str) -> dict:
                               "UNION SELECT repair_task_id FROM completion_evidence_invalidations WHERE task_id=?)",
                               (task_id, task_id, task_id))
         reviews = [dict(row) for row in c.execute(
-            "SELECT r.task_id AS id,r.state,r.candidate_id,r.created_at,p.verdict,p.reviewer_id FROM review_requests r "
-            "LEFT JOIN peer_review_receipts p ON p.review_task_id=r.task_id WHERE r.host_task_id=? "
+            "SELECT r.task_id AS id,r.state,r.candidate_id,r.created_at,p.verdict,p.reviewer_id,"
+            "v.review_task_id IS NOT NULL AS waived FROM review_requests r "
+            "LEFT JOIN peer_review_receipts p ON p.review_task_id=r.task_id "
+            "LEFT JOIN review_waivers v ON v.review_task_id=r.task_id AND v.state='waived' WHERE r.host_task_id=? "
             "ORDER BY r.created_at DESC,r.task_id DESC LIMIT ?", (task_id, REVIEW_LIMIT))]
         links, notes = collect(hub, c, task_id=task_id)
         needs = [link for link in links if link.target == task_id]
@@ -348,7 +350,8 @@ async def task_relations(hub, task_id: str) -> dict:
                  "relation": "repair" if row["repair_of"] == task_id and row["source_task_id"] != task_id else "published"}
                 for row in children[:CHILD_LIMIT]]},
             "reviews": {"counts": review_counts(c, [task_id]).get(task_id, dict(NO_REVIEWS)),
-                        "items": [{**row, "reviewer_name": names.get(row["reviewer_id"])} for row in reviews]},
+                        "items": [{**row, "waived": bool(row["waived"]),
+                                   "reviewer_name": names.get(row["reviewer_id"])} for row in reviews]},
             "needs": [asdict(link) for link in needs], "needed_by": [asdict(link) for link in needed_by],
             "notes": [asdict(note) for note in notes if note.task == task_id],
             "tasks": nodes, "agents": names,

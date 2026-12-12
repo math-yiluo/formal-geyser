@@ -1,20 +1,25 @@
 """One machine validation of the complete final tree, recorded for every contribution."""
 from __future__ import annotations
 
+from .coordination import instance_wording
 from .coordination.knowledge import documentation_report
 from .coordination.storage import collected_thread_call
 
 
-async def validate_batch(plugin, hub, items, snapshot_sha, *, base_snapshot=None):
-    """Each report carries its contribution's publication policy and the exact final snapshot."""
+async def validate_batch(plugin, hub, items, snapshot_sha, *, base_snapshot=None, rebuild=None):
+    """Each report carries its contribution's publication policy and the exact final snapshot.
+    `rebuild` names the edited Library modules whose rebuild the Integrator keeps (rebuild_cost.py);
+    it reaches a plugin's final-tree validation only when the Integrator gave it."""
     if base_snapshot is not None and items and all(item["artifact"]["kind"] == "note.wiki" for item in items):
-        report = await collected_thread_call(documentation_report, hub.blobs, base_snapshot, snapshot_sha)
+        report = await collected_thread_call(documentation_report, hub.blobs, base_snapshot, snapshot_sha,
+                                             instance_wording.enabled(hub))
         if report is not None:
             return {item["artifact"]["id"]: {**report, "policy": item["task"]["contract"]["acceptance_policy"]}
                     for item in items}
     final_tree = getattr(plugin, "validate_final_tree", None)
     if callable(final_tree):
-        report = (await final_tree(hub, items, snapshot_sha)).model_dump(mode="json")
+        kept = {"rebuild": [str(path) for path in rebuild]} if rebuild else {}
+        report = (await final_tree(hub, items, snapshot_sha, **kept)).model_dump(mode="json")
         return {item["artifact"]["id"]: {**report, "policy": item["task"]["contract"]["acceptance_policy"]}
                 for item in items}
     reports = {}

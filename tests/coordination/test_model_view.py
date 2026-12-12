@@ -156,6 +156,18 @@ def test_recovery_notifications_preserve_the_reason_without_native_provenance_id
     assert error["details"] == {"task_id": "needed-task", "revision": 3}
 
 
+def test_the_record_of_a_tool_result_is_no_notification(tmp_path):
+    # Every development check leaves a private record, and a sync does not list each of them as
+    # a notification.
+    packet = context(tmp_path)
+    packet["updates"] = [{"kind": "record.private", "object_id": "diagnostic-1", "payload": {}},
+                         {"kind": "artifact.withdrawn", "object_id": "needed-artifact", "payload": {}}]
+    view = project_packet(packet)
+    assert [item["event"] for item in view["notifications"]] == ["artifact.withdrawn"]
+    packet["updates"] = packet["updates"][:1]
+    assert "notifications" not in project_packet(packet)
+
+
 def test_reviewer_identity_messages_and_notifications_survive_the_model_boundary(tmp_path):
     packet = context(tmp_path)
     packet["worker_id"] = "internal-reviewer"

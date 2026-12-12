@@ -7,10 +7,12 @@ from __future__ import annotations
 
 import asyncio
 import collections
+import dataclasses
 import errno
 import functools
 import json
 import os
+import random
 import shutil
 import sqlite3
 import subprocess
@@ -32,13 +34,14 @@ from formal_geyser.lean_service.osjobs import JobGroup, Usage
 from formal_geyser.lean_service.sandbox import CodexSandbox, Unsandboxed
 from formal_geyser.lean_service.scheduler import GIB
 from formal_geyser.lean_service.service import LeanService
+from formal_geyser.lean_service.sessions import CheckTimedOut
 from formal_geyser.process import ProcessResult, ProcessRunner
 from tests.conftest import FakeRunner
 from tests.lean_service_helpers import LocalClient
 
 # The audited Codex as scripts/setup-linux.sh installs it, if it is installed.
 CODEX = next((path for path in native_candidates(
-    Path(__file__).resolve().parents[1] / ".tools/codex-0.167.2/node_modules/@openai") if path.is_file()), None)
+    Path(__file__).resolve().parents[1] / ".tools/codex-0.177.3/node_modules/@openai") if path.is_file()), None)
 
 
 class Gated(FakeRunner):
@@ -94,6 +97,103 @@ def workspace(tmp_path, name="work", files=None):
     return directory
 
 
+async def test_identical_development_timeouts_are_temporarily_refused(proof_case, tmp_path, monkeypatch):
+    hub, _, artifact = proof_case
+    work = workspace(tmp_path, files={"Probe.lean": "import Dep\ndef x := y",
+                                      "Dep.lean": "def y := 1", "Other.lean": "def z := 1"})
+    overlay = workspace(tmp_path, "overlay", {"Dep.lean": "def y := 2"})
+    request = spec(hub, lane="interactive", directory=work, modules=["Probe"])
+    request["request"]["overlay"] = str(overlay)
+    now = [time.time()]
+    service = await started(hub, config=LeanServiceConfig(sessions=1, check_minutes=30, per_owner=1),
+                            clock=lambda: now[0])
+    entered, release = asyncio.Event(), asyncio.Event()
+    calls = []
+
+    async def timeout(*args, **kwargs):
+        calls.append(kwargs["owner"])
+        entered.set()
+        await release.wait()
+        raise CheckTimedOut()
+
+    monkeypatch.setattr(service.sessions, "check", timeout)
+    try:
+        first = await service.submit(request)
+        await asyncio.wait_for(entered.wait(), 15)
+        queued = await service.submit(request)
+        assert queued["id"] != first["id"]
+        release.set()
+        original = (await service.wait(first["id"], 30))["result"]
+        assert original["lane_timeout"] and not original["definitive"]
+        skipped = (await service.wait(queued["id"], 30))["result"]
+        assert skipped["previous_timeout"] == first["id"] and not skipped["definitive"]
+        assert not executor.timed_out(skipped)  # This queued check spent no Lean time.
+        (work / "Other.lean").write_text("def z := 2")
+        (work / "Dep.lean").write_text("def y := 3")  # Still shadowed by the overlay.
+        again = await service.submit({**request, "label": "new label"})
+        assert again["id"] == first["id"] and again["deduplicated"]
+        assert "retry unchanged after" in again["result"]["compilation"]["reason"]
+        assert "previous_timeout" not in (await service.wait(first["id"], 0))["result"]
+        assert calls == ["w1"]
+
+        (overlay / "Dep.lean").write_text("def y := 4")
+        changed = await service.submit(request)
+        assert changed["id"] != first["id"]
+        assert (await service.wait(changed["id"], 30))["result"]["lane_timeout"]
+        other_owner = await service.submit({**request, "owner": "w2"})
+        assert (await service.wait(other_owner["id"], 30))["result"]["lane_timeout"]
+        inspect = {"module": "Probe", "declaration": "x"}
+        for different in ({**request["request"], "inspections": [inspect]},
+                          {**request["request"], "kernel_replay": True}):
+            other = await service.submit({**request, "request": different})
+            assert not other["deduplicated"]
+            await service.cancel(other["id"])
+        official = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        assert (await service.wait(official["id"], 30))["result"]["compilation"]["ok"]
+        now[0] += 1801
+        retry = await service.submit(request)
+        assert not retry["deduplicated"]
+        assert (await service.wait(retry["id"], 30))["result"]["lane_timeout"]
+        assert calls == ["w1", "w1", "w2", "w1"]
+    finally:
+        release.set()
+        await service.close()
+
+
+@pytest.mark.parametrize("sessions", [0, 1])
+async def test_build_timeout_guard_distinguishes_lane_and_process_limits(proof_case, tmp_path, sessions):
+    hub, _, _ = proof_case
+    work = workspace(tmp_path, files={"A.lean": "def a := 1", "B.lean": "def b := 1"})
+    request = spec(hub, lane="interactive", directory=work, modules=["A", "B"])
+    builds = []
+
+    class SlowBuild(FakeRunner):
+        async def run(self, argv, **kwargs):
+            if "build" in argv:
+                builds.append(kwargs["timeout"])
+                await asyncio.sleep(kwargs["timeout"])
+                return ProcessResult(tuple(argv), None, "", "", kwargs["timeout"], timed_out=True)
+            return await super().run(argv, **kwargs)
+
+    now = time.time()
+    service = await started(hub, SlowBuild(), config=LeanServiceConfig(sessions=sessions, check_minutes=0.02),
+                            clock=lambda: now)
+    try:
+        first = await service.submit(request)
+        assert (await service.wait(first["id"], 30))["result"]["lane_timeout"]
+        assert (await service.submit(request))["id"] == first["id"]
+        assert len(builds) == 1
+        env = request["request"]["environment"]
+        request["request"]["environment"] = {**env, "limits": {**env.get("limits", {}), "timeout_seconds": 0.05}}
+        for _ in range(2):
+            new = await service.submit(request)
+            result = (await service.wait(new["id"], 30))["result"]
+            assert not new["deduplicated"] and executor.timed_out(result) and not result.get("lane_timeout")
+        assert len(builds) == 3
+    finally:
+        await service.close()
+
+
 async def test_official_checks_of_one_input_are_one_job_whose_definitive_result_is_reused(proof_case):
     hub, _, artifact = proof_case
     runner = Gated()
@@ -132,6 +232,188 @@ async def test_an_unavailable_result_is_not_reused(proof_case):
         await service.close()
 
 
+async def test_a_check_that_has_not_started_follows_its_replay_setting(proof_case):
+    hub, _, artifact = proof_case
+    body = {**spec(hub, snapshot=artifact["snapshot"]), "replay_setting": "replay_proofs"}
+    service = await started(hub)
+    try:
+        await asyncio.gather(service.set_settings({"paused_lanes": ["official"], "replay_proofs": False}),
+                             service.set_settings({"replay_statements": False}))
+        assert not service.config.replay_statements and not service.config.replay_proofs
+        waiting = await service.submit(body)
+        job = service.jobs[waiting["id"]]
+        assert job.spec.request.kernel_replay is False and job.row["replay_setting"] == "replay_proofs"
+        assert (await service.submit(body))["id"] == waiting["id"]
+        # What does not follow: a check that named no setting, and a development check.
+        unnamed = await service.submit(spec(hub, snapshot=artifact["snapshot"], modules=("Baseline",), replay=False))
+        development = await service.submit({**spec(hub, snapshot=artifact["snapshot"], modules=("Candidate",)),
+                                            "replay_setting": "replay_dev_checks"})
+        queued = executor.content_key(job.spec)
+        assert job.row["content_key"] == queued
+
+        await service.set_settings({"replay_proofs": True, "replay_dev_checks": True, "replay_statements": None})
+        # The job its clients know, now the check it will run: its key and its record say so.
+        assert service.jobs[waiting["id"]] is job and job.spec.request.kernel_replay is True
+        assert job.row["content_key"] == executor.content_key(job.spec) != queued
+        stored = service.store.get(waiting["id"])
+        assert stored["content_key"] == job.row["content_key"] and stored["estimate_key"] == job.row["estimate_key"]
+        assert executor.JobSpec.model_validate_json(stored["spec_json"]) == job.spec
+        assert [item["kernel_replay"] for item in service.status()["jobs"] if item["id"] == waiting["id"]] == [True]
+        assert (await service.submit(body))["id"] == waiting["id"]
+        assert service.jobs[unnamed["id"]].spec.request.kernel_replay is False
+        assert service.jobs[development["id"]].spec.request.kernel_replay is False
+
+        # A setting changed with the lane's opening holds for the checks the opening starts.
+        await service.set_settings({"paused_lanes": [], "replay_proofs": False})
+        unchecked = (await service.wait(waiting["id"], 30))["result"]["compilation"]
+        assert unchecked["ok"] and unchecked["kernel_replay_requested"] is False and "kernel_replay" not in unchecked
+        assert service.store.get(waiting["id"])["content_key"] == queued
+        again = await service.submit(body)
+        assert (again["id"], again["state"], again["deduplicated"]) == (waiting["id"], "done", True)
+    finally:
+        await service.close()
+
+
+async def test_a_check_that_runs_keeps_its_replay_choice(proof_case):
+    hub, _, artifact = proof_case
+    body = {**spec(hub, snapshot=artifact["snapshot"]), "replay_setting": "replay_proofs"}
+    runner = Gated()
+    entered, release = runner.hold(builds("Candidate"))
+    service = await started(hub, runner)
+    try:
+        running = await service.submit(body)
+        await asyncio.wait_for(entered.wait(), 30)
+        await service.set_settings({"replay_proofs": False})
+        assert service.jobs[running["id"]].spec.request.kernel_replay is True
+        # The check as it is asked for now is another check.
+        other = await service.submit(body)
+        assert other["id"] != running["id"] and not other["deduplicated"]
+        release.set()
+        checked = (await service.wait(running["id"], 30))["result"]["compilation"]
+        unchecked = (await service.wait(other["id"], 30))["result"]["compilation"]
+        assert checked["ok"] and checked["kernel_replay_requested"] is True and checked["kernel_replay"]["ok"]
+        assert unchecked["ok"] and unchecked["kernel_replay_requested"] is False and "kernel_replay" not in unchecked
+        # What has ended keeps its record: with replay asked for again, the checked result answers.
+        await service.set_settings({"replay_proofs": True})
+        assert (await service.submit(body))["id"] == running["id"]
+    finally:
+        await service.close()
+
+
+async def test_at_a_start_every_named_check_takes_its_replay_setting_as_it_is(proof_case):
+    hub, _, artifact = proof_case
+    body = {**spec(hub, snapshot=artifact["snapshot"]), "replay_setting": "replay_proofs"}
+    def name(job, value):
+        db = sqlite3.connect(path)
+        with db:
+            db.execute("UPDATE jobs SET replay_setting=? WHERE id=?", (value, job))
+        db.close()
+
+    service = await started(hub)
+    try:
+        await service.set_settings({"paused_lanes": ["official"]})
+        waiting = await service.submit(body)
+        assert service.jobs[waiting["id"]].spec.request.kernel_replay is True
+        path = service.state_dir / "service.sqlite3"
+    finally:
+        await service.close()
+    # A job of a service of before has no setting's name: it keeps its choice.
+    name(waiting["id"], None)
+    without = LeanServiceConfig(replay_proofs=False)
+    service = await started(hub, config=without)
+    try:
+        assert service.jobs[waiting["id"]].spec.request.kernel_replay is True
+    finally:
+        await service.close()
+    # Named, it takes what project.toml has at this start; the lane is still paused.
+    name(waiting["id"], "replay_proofs")
+    service = await started(hub, config=without)
+    try:
+        job = service.jobs[waiting["id"]]
+        assert job.spec.request.kernel_replay is False and job.row["content_key"] == executor.content_key(job.spec)
+        assert service.settings()["replay_proofs"]["source"] == "config"
+        assert (await service.submit(body))["id"] == waiting["id"]
+        await service.set_settings({"paused_lanes": []})
+        unchecked = (await service.wait(waiting["id"], 30))["result"]["compilation"]
+        assert unchecked["ok"] and unchecked["kernel_replay_requested"] is False and "kernel_replay" not in unchecked
+    finally:
+        await service.close()
+
+
+async def test_a_validation_attempt_follows_the_choice_of_its_waiting_check(proof_case):
+    hub, _, artifact = proof_case
+    body = {**spec(hub, snapshot=artifact["snapshot"]), "replay_setting": "replay_proofs",
+            "validation_attempt": "a" * 64}
+    service = await started(hub)
+
+    def bound(attempt):
+        binding = service.store.validation_attempt(attempt * 64)
+        return binding["job_id"], bool(binding["kernel_replay"])
+
+    try:
+        await service.set_settings({"paused_lanes": ["official"]})
+        first = await service.submit(body)
+        assert bound("a") == (first["id"], True)
+        await service.set_settings({"replay_proofs": False})
+        assert bound("a") == (first["id"], False)
+        # The attempt comes again after a TaskHub restart, and another attempt asks for the same check.
+        again = await service.submit({**body, "recovering": True})
+        second = await service.submit({**body, "validation_attempt": "b" * 64})
+        assert again["id"] == second["id"] == first["id"] and len(service.jobs) == 1
+        assert bound("b") == (first["id"], False)
+        await service.set_settings({"replay_proofs": True})
+        assert bound("a") == bound("b") == (first["id"], True)
+        # A binding whose write was lost is set right by the attempt's next submission.
+        service.store.follow_validations(first["id"], False)
+        assert (await service.submit(body))["id"] == first["id"] and bound("a") == (first["id"], True)
+
+        await service.set_settings({"paused_lanes": [], "replay_proofs": False})
+        done = (await service.wait(first["id"], 30))["result"]["compilation"]
+        assert done["ok"] and done["kernel_replay_requested"] is False and "kernel_replay" not in done
+        # Ended, the check answers its attempts as it ran, whatever the setting becomes.
+        await service.set_settings({"replay_proofs": True})
+        kept = await service.submit({**body, "recovering": True})
+        assert (kept["id"], kept["state"]) == (first["id"], "done") and bound("a") == (first["id"], False)
+        # Another attempt takes the setting as it is.
+        new = await service.submit({**body, "validation_attempt": "c" * 64})
+        assert new["id"] != first["id"] and bound("c") == (new["id"], True)
+        assert (await service.wait(new["id"], 30))["result"]["compilation"]["kernel_replay"]["ok"]
+    finally:
+        await service.close()
+
+
+@pytest.mark.parametrize("reattach", [False, True])
+async def test_legacy_success_without_a_replay_receipt_is_rechecked_for_a_strict_request(proof_case, reattach):
+    hub, _, artifact = proof_case
+    body = spec(hub, snapshot=artifact["snapshot"], replay=True)
+    strict = executor.JobSpec.model_validate(body)
+    service = await started(hub)
+    try:
+        # No replay markers exist. Recreate a legacy success indexed under the strict key.
+        weak = await service.submit(spec(hub, snapshot=artifact["snapshot"], replay=False))
+        legacy = (await service.wait(weak["id"], 30))["result"]
+        assert legacy["compilation"]["ok"] and "kernel_replay" not in legacy["compilation"]
+        legacy["compilation"].pop("kernel_replay_requested")
+        service.store.update(weak["id"], result=legacy, content_key=executor.content_key(strict),
+                             spec_json=strict.model_dump_json())
+    finally:
+        await service.close()
+
+    service = await started(hub)
+    try:
+        old = (await service.wait(weak["id"], 0))["result"]
+        assert not old["compilation"]["ok"] and old["compilation"]["unreadable_output"] and not old["definitive"]
+        if reattach:
+            body.update(validation_attempt="a" * 64, recovering=True, previous_job=weak["id"])
+        fresh = await service.submit(body)
+        assert not fresh["deduplicated"] and fresh["id"] != weak["id"]
+        checked = (await service.wait(fresh["id"], 30))["result"]["compilation"]
+        assert checked["ok"] and checked["kernel_replay"]["replayed_modules"]
+        assert json.loads(service.store.get(weak["id"])["result_json"]) == legacy
+    finally:
+        await service.close()
+
+
 async def test_a_development_check_reads_working_files_in_place_and_ends_with_its_caller(proof_case, tmp_path):
     hub, _, _ = proof_case
     work = workspace(tmp_path, files={"Other.lean": "def Other.value : Nat := 1\n", "Other.md": "Prose.",
@@ -146,9 +428,12 @@ async def test_a_development_check_reads_working_files_in_place_and_ends_with_it
         # Where the check's time went, step by step.
         assert {"doctor", "sources", "digest", "heartbeats", "compilation", "release", "library_check",
                 "event_loop_lag"} <= result["timings"].keys()
-        assert {"library_check", "sources", "slot", "recover", "synchronize", "outputs", "build", "unchanged",
-                "release_check"} <= compilation["timings"].keys()
+        assert {"library_check", "sources", "slot", "recover", "synchronize", "outputs", "build", "setup_files",
+                "unchanged", "release_check"} <= compilation["timings"].keys()
         assert all(seconds >= 0 for seconds in [*result["timings"].values(), *compilation["timings"].values()])
+        # The slot keeps the compiled outputs and none of the setup files Lake wrote for the build.
+        assert list(Path(compilation["workspace"]).rglob("*.olean"))
+        assert not list(Path(compilation["workspace"]).rglob("*.setup.json"))
         slot = Path(compilation["workspace"]) / "source"
         assert sorted(path.relative_to(slot).as_posix() for path in slot.rglob("*.lean")) == ["Other.lean"]
         assert not (work / ".lake").exists() and not list(work.rglob("*.olean"))
@@ -489,7 +774,7 @@ async def test_a_validation_takes_at_most_a_few_threads(proof_case):
         await narrow.close()
 
 
-async def test_builds_past_the_build_slot_limit_wait_for_a_slot(proof_case):
+async def test_a_check_that_builds_in_a_slot_starts_only_when_one_is_free(proof_case, tmp_path):
     hub, _, artifact = proof_case
     assert LeanServiceConfig().build_slots == 8
     runner, started_builds = Gated(), []
@@ -502,15 +787,296 @@ async def test_builds_past_the_build_slot_limit_wait_for_a_slot(proof_case):
         second = await service.submit(spec(hub, snapshot=artifact["snapshot"], owner="w2", inspections=[
             {"module": "Candidate", "declaration": "Candidate.target", "statement": "Baseline.target"}]))
         assert second["id"] != first["id"]
-        await asyncio.sleep(0.5)
-        assert service.jobs[second["id"]].sched.state == "running"  # Started, and waiting for the slot.
+        # A development check that builds in its worker's own directory takes no slot, and runs.
+        check = await service.submit(spec(hub, lane="interactive", owner="w3", directory=workspace(tmp_path),
+                                          modules=["Other"],
+                                          inspections=[{"module": "Other", "declaration": "Other.value"}]))
+        assert (await service.wait(check["id"], 30))["result"]["inspections"][0]["ok"]
+        await until(lambda: service.jobs[second["id"]].slot_queue >= 1.0, 30)  # Two decisions and more.
+        # The one slot is taken: the second validation waits in the queue, where it holds nothing,
+        # instead of starting only to wait for the slot with a thread of its own.
+        status = service.status()
+        assert [(item["state"], item["threads"]) for item in status["jobs"]] == [("running", 2), ("queued", 0)]
+        assert (status["build_slots"], status["build_slots_taken"], status["threads_in_use"]) == (1, 1, 2)
+        assert status["counts"] == {"running": 1, "queued": 1, "suspended": 0, "slot": 0}
         assert len(started_builds) == 1
         release.set()
         results = [(await service.wait(job["id"], 30))["result"] for job in (first, second)]
         assert all(result["compilation"]["ok"] for result in results)
         assert [Path(result["compilation"]["workspace"]).name for result in results] == ["0", "0"]
-        assert results[1]["compilation"]["timings"]["slot"] >= 0.4
+        # Its time in the queue while no slot was free is kept, and its build waited for none.
+        assert results[0]["timings"]["slot_queue"] == 0 and results[1]["timings"]["slot_queue"] >= 0.9
+        assert results[1]["compilation"]["timings"]["slot"] < 2.0  # Less than the first one's build was held.
+        assert "slot_threads" not in results[1]["compilation"]["timings"]
+        assert service.store.get(second["id"])["queue_seconds"] >= results[1]["timings"]["slot_queue"]
+        assert "slot_queue" not in (await service.wait(check["id"], 1))["result"]["timings"]
+        assert service.status()["build_slots_taken"] == 0
     finally:
+        await service.close()
+    # Without a limit on builds the scheduler counts none.
+    unlimited = await started(hub, config=LeanServiceConfig(build_slots=0))
+    try:
+        assert unlimited.status()["build_slots"] is None and unlimited._machine().build_slots is None
+    finally:
+        await unlimited.close()
+
+
+class Slot:
+    """Holds a build slot as another process would: the scheduler does not know of it, so a
+    check it starts finds the slot taken and waits for it."""
+
+    def __init__(self, workspace):
+        self.directory = Path(workspace)
+        self._held = None
+
+    def take(self):
+        from formal_geyser.lake_build import _workspace
+
+        self._held = _workspace(self.directory.parent, 1)
+        assert self._held.__enter__() == self.directory
+
+    def free(self):
+        held, self._held = self._held, None
+        if held is not None:
+            held.__exit__(None, None, None)
+
+
+async def slot_of(service, hub, artifact):
+    """The one build slot of a service with `build_slots = 1`, from a validation that used it."""
+    done = await service.wait((await service.submit(spec(hub, snapshot=artifact["snapshot"], owner="first")))["id"], 30)
+    return Slot(done["result"]["compilation"]["workspace"])
+
+
+def inspected(hub, artifact, **kwargs):
+    """Another validation of the same snapshot: its inspection makes it a job of its own."""
+    return spec(hub, snapshot=artifact["snapshot"], inspections=[
+        {"module": "Candidate", "declaration": "Candidate.target", "statement": "Baseline.target"}], **kwargs)
+
+
+def development(hub, tmp_path, **kwargs):
+    """A development check that builds in its worker's own directory, without a slot."""
+    return spec(hub, lane="interactive", directory=workspace(tmp_path), modules=["Other"],
+                inspections=[{"module": "Other", "declaration": "Other.value"}], **kwargs)
+
+
+async def test_the_slot_that_comes_free_is_the_integrators_which_holds_nobody_up_while_it_waits(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    entered, release = runner.hold(builds("Candidate"))
+    service = await started(hub, runner, config=LeanServiceConfig(build_slots=1, integrator_first=True))
+    try:
+        first = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await asyncio.wait_for(entered.wait(), 30)
+        review = await service.submit(inspected(hub, artifact, owner="w2"))
+        batch = await service.submit(spec(hub, lane="integrator", owner="integrator", label="batch",
+                                          snapshot=artifact["snapshot"], replay=False))
+        # Both wait in the queue for the one slot. The Integrator comes first, but a job of its
+        # that waits only for a slot does not have the machine: a development check that needs
+        # no slot runs meanwhile.
+        check = await service.submit(development(hub, tmp_path, owner="w3"))
+        assert (await service.wait(check["id"], 30))["result"]["inspections"][0]["ok"]
+        assert [service.jobs[item["id"]].sched.state for item in (review, batch)] == ["queued", "queued"]
+        assert not service._integrator_has_machine
+        release.set()
+        for item in (first, batch, review):
+            assert (await service.wait(item["id"], 30))["result"]["compilation"]["ok"]
+        # The slot went to the Integrator's job, though the validation had waited longer.
+        validation, integration = service.store.get(review["id"]), service.store.get(batch["id"])
+        assert validation["submitted_at"] < integration["submitted_at"]
+        assert integration["started_at"] < validation["started_at"]
+    finally:
+        release.set()
+        await service.close()
+
+
+async def test_a_job_whose_build_waits_for_a_slot_holds_no_thread_and_has_its_own_again_first(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    service = LeanService(hub.root, LeanServiceConfig(build_slots=1), runner=runner, threads=2,
+                          measure=lambda: (64 * GIB, 128 * GIB))
+    await service.start()
+    slot = await slot_of(service, hub, artifact)
+    built = lambda: len([argv for argv, _ in runner.calls if builds("Candidate")(argv)])  # noqa: E731
+    try:
+        slot.take()
+        waiting = await service.submit(inspected(hub, artifact, owner="w2"))
+        job = service.jobs[waiting["id"]]
+        await until(lambda: job.sched.lent)
+        # Started with both threads of the machine, it gave them back when its build found the
+        # slot taken: it is shown waiting for a slot, not running, and counts for no thread.
+        status = service.status()
+        [entry] = status["jobs"]
+        assert (entry["state"], entry["waits_for"], entry["threads"], job.sched.lent) == ("slot", "slot", 0, 2)
+        assert status["threads_in_use"] == 0
+        assert status["counts"] == {"running": 0, "queued": 0, "suspended": 0, "slot": 1}
+        assert (await service.wait(job.id, 0))["state"] == "slot"
+        # To the scheduler and in its row it is a running job still, with its place and its size.
+        assert (job.sched.state, service.store.get(job.id)["state"], status["build_slots_taken"]) == ("running", "running", 1)
+        assert job.sched.size() == job.sched.need(2)
+        # Another job starts with the threads it gave back.
+        entered, release = runner.hold(builds("Other"))
+        check = await service.submit(development(hub, tmp_path, owner="w3"))
+        await asyncio.wait_for(entered.wait(), 30)
+        assert service.jobs[check["id"]].sched.assigned == 2 and service.status()["threads_in_use"] == 2
+        # The slot comes free and the job takes it: it has no thread yet, since the check holds
+        # both, so it waits for them with the slot and computes nothing.
+        slot.free()
+        await until(lambda: job.sched.regains is not None)
+        await asyncio.sleep(1.5)  # A decision and more.
+        [entry] = [item for item in service.status()["jobs"] if item["id"] == job.id]
+        assert (entry["state"], entry["waits_for"], entry["threads"]) == ("slot", "threads", 0)
+        assert job.sched.lent == 2 and built() == 1
+        # The check ends: the threads it gives back are the job's, which builds with them.
+        release.set()
+        done = (await service.wait(job.id, 30))["result"]
+        assert done["compilation"]["ok"] and done["inspections"][0]["ok"] and built() == 2
+        assert (job.sched.lent, job.sched.regains, job.run_threads) == (0, None, 2)
+        # Both waits are in what the job records: for the slot, and with it for its threads.
+        timings = done["compilation"]["timings"]
+        assert timings["slot"] >= 0.2 and timings["slot_threads"] >= 1.0
+        assert (await service.wait(check["id"], 30))["result"]["inspections"][0]["ok"]
+        row = service.store.get(job.id)
+        assert row["requeues"] == 0 and row["suspensions"] == 0 and row["threads"] == 2
+    finally:
+        slot.free()
+        await service.close()
+
+
+async def test_a_job_that_has_its_slot_takes_its_threads_after_a_while_whatever_is_free(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    entered, release = runner.hold(builds("Other"))
+    service = LeanService(hub.root, LeanServiceConfig(build_slots=1), runner=runner, threads=2,
+                          measure=lambda: (64 * GIB, 128 * GIB))
+    await service.start()
+    service.policy = dataclasses.replace(service.policy, regain_seconds=1.0)
+    slot = await slot_of(service, hub, artifact)
+    try:
+        slot.take()
+        waiting = await service.submit(inspected(hub, artifact, owner="w2"))
+        job = service.jobs[waiting["id"]]
+        await until(lambda: job.sched.lent)
+        check = await service.submit(development(hub, tmp_path, owner="w3"))
+        await asyncio.wait_for(entered.wait(), 30)
+        slot.free()
+        # The check keeps both threads. A second after the job has the slot it builds all the
+        # same: a slot is not kept by a job that computes nothing.
+        done = (await service.wait(job.id, 30))["result"]
+        assert done["compilation"]["ok"] and 0.9 <= done["compilation"]["timings"]["slot_threads"] < 20
+        assert service.jobs[check["id"]].sched.state == "running"
+        release.set()
+        assert (await service.wait(check["id"], 30))["result"]["inspections"][0]["ok"]
+    finally:
+        slot.free()
+        release.set()
+        await service.close()
+
+
+async def test_a_job_cancelled_while_it_waits_for_a_slot_or_for_its_threads_ends_as_any_other(proof_case, tmp_path):
+    hub, _, artifact = proof_case
+    runner = Gated()
+    entered, release = runner.hold(builds("Other"))
+    service = LeanService(hub.root, LeanServiceConfig(build_slots=1), runner=runner, threads=2,
+                          measure=lambda: (64 * GIB, 128 * GIB))
+    await service.start()
+    slot = await slot_of(service, hub, artifact)
+    built = lambda: len([argv for argv, _ in runner.calls if builds("Candidate")(argv)])  # noqa: E731
+    try:
+        # Cancelled while its build waits for the slot, it ends cancelled and holds nothing.
+        slot.take()
+        first = await service.submit(inspected(hub, artifact, owner="w2"))
+        await until(lambda: service.jobs[first["id"]].sched.lent)
+        assert (await service.cancel(first["id"]))["outcome"] == "cancelled"
+        status = service.status()
+        assert not service.jobs and (status["threads_in_use"], status["build_slots_taken"]) == (0, 0)
+        # Cancelled while it has the slot and waits for its threads, it also gives the slot back.
+        second = await service.submit(inspected(hub, artifact, owner="w2"))
+        job = service.jobs[second["id"]]
+        assert second["id"] != first["id"]
+        await until(lambda: job.sched.lent)
+        check = await service.submit(development(hub, tmp_path, owner="w3"))
+        await asyncio.wait_for(entered.wait(), 30)
+        slot.free()
+        await until(lambda: job.sched.regains is not None)
+        assert (await service.cancel(job.id))["outcome"] == "cancelled" and built() == 1
+        assert service.store.get(job.id)["outcome"] == "cancelled"
+        release.set()
+        assert (await service.wait(check["id"], 30))["result"]["inspections"][0]["ok"]
+        # The next validation finds the slot free and its build waits for nothing.
+        third = (await service.wait((await service.submit(inspected(hub, artifact, owner="w2")))["id"], 30))["result"]
+        assert third["compilation"]["ok"] and Path(third["compilation"]["workspace"]) == slot.directory
+        assert "slot_threads" not in third["compilation"]["timings"]
+    finally:
+        slot.free()
+        release.set()
+        await service.close()
+
+
+async def test_a_job_stopped_with_the_service_while_it_waits_for_a_slot_is_queued_again(proof_case):
+    hub, _, artifact = proof_case
+    service = LeanService(hub.root, LeanServiceConfig(build_slots=1), runner=FakeRunner(), threads=2,
+                          measure=lambda: (64 * GIB, 128 * GIB))
+    await service.start()
+    slot = await slot_of(service, hub, artifact)
+    try:
+        slot.take()
+        waiting = await service.submit(inspected(hub, artifact, owner="w2"))
+        job = service.jobs[waiting["id"]]
+        await until(lambda: job.sched.lent)
+        assert service.store.get(job.id)["state"] == "running"  # What a restart queues again.
+    finally:
+        await service.close()
+    assert (job.sched.state, job.sched.lent, job.sched.regains, job.sched.assigned) == ("queued", 0, None, 0)
+    assert job.threaded.is_set() and service.store is not None
+    restarted = LeanService(hub.root, LeanServiceConfig(build_slots=1), runner=FakeRunner(), threads=2,
+                            measure=lambda: (64 * GIB, 128 * GIB))
+    await restarted.start()
+    try:
+        again = restarted.jobs[job.id]
+        assert again.row["requeues"] == 1 and again.sched.slot
+        # Started over, it waits for the slot again, which the other process still holds,
+        await until(lambda: again.sched.lent)
+        assert restarted.status()["counts"]["slot"] == 1
+        slot.free()
+        # and with the slot and its threads it ends as it would have.
+        done = await restarted.wait(job.id, 30)
+        assert done["state"] == "done" and done["result"]["compilation"]["ok"] and done["requeues"] == 1
+        assert done["result"]["compilation"]["timings"]["slot"] > 0
+    finally:
+        slot.free()
+        await restarted.close()
+
+
+async def test_no_more_waiting_builds_than_there_are_slots_give_their_threads_back(proof_case, tmp_path):
+    hub, _, _ = proof_case
+    service = await started(hub, config=LeanServiceConfig(build_slots=2))
+    try:
+        # Development checks that a session should have served: the scheduler does not count
+        # them as builds in a slot until their session fails and their builds wait for one.
+        check = executor.JobSpec.model_validate(spec(hub, lane="interactive", directory=workspace(tmp_path),
+                                                     modules=["Other"]))
+        jobs = []
+        for n in range(3):
+            sched = service._sched(f"check{n}", check, None, 0.0)
+            sched.state, sched.assigned = "running", 1
+            row = {"id": f"check{n}", "owner": f"w{n}", "label": "check", "submitted_at": 0.0, "threads": 1}
+            jobs.append(service_module.ServiceJob(row, check, sched))
+            assert sched.session and not sched.slot
+        service.jobs.update({job.id: job for job in jobs})
+        for job in jobs:
+            service.slot_waiting(job)
+        # Two give their thread back; the third keeps its own, as every waiting job did, so the
+        # jobs that are started only to wait stay bounded by the machine's threads.
+        assert [(job.sched.lent, job.sched.assigned, job.sched.slot) for job in jobs] == [
+            (1, 0, True), (1, 0, True), (0, 1, True)]
+        assert service._machine().build_slots == 0 and service.status()["counts"]["slot"] == 2
+        await service.slot_taken(jobs[2])  # It gave nothing back and waits for nothing.
+        # Told twice, a job gives back once.
+        service.slot_waiting(jobs[0])
+        assert jobs[0].sched.lent == 1
+    finally:
+        for job in jobs:
+            service.jobs.pop(job.id, None)
         await service.close()
 
 
@@ -776,9 +1342,10 @@ async def test_a_job_that_ends_before_or_while_the_plan_freezes_or_thaws_it_stay
     service = SimpleNamespace(_signal=LeanService._signal, clock=lambda: 100.0, _write=write)
 
     def job(state, group_of=lambda job: None):
-        job = SimpleNamespace(id="job", sched=SimpleNamespace(state=state, suspended_at=None, suspended_for=None),
+        job = SimpleNamespace(id="job", sched=SimpleNamespace(state=state, suspended_at=None, suspended_for=None,
+                                                              paused=False),
                               row={"state": state, "suspensions": 0}, borrowed=[], runnable=asyncio.Event(),
-                              suspended_since=None, paused_total=lambda now: 5.0)
+                              suspended_since=None, paused_total=lambda now: 5.0, freezing=asyncio.Lock())
         job.group = group_of(job)
         return job
 
@@ -829,7 +1396,8 @@ async def test_a_freeze_that_fails_is_undone_and_the_job_runs_on():
     def job(group, borrowed=()):
         return SimpleNamespace(id="job", group=group, borrowed=list(borrowed), runnable=asyncio.Event(),
                                sched=SimpleNamespace(state="running", suspended_at=None, suspended_for=None),
-                               row={"state": "running", "suspensions": 0}, suspended_since=None)
+                               row={"state": "running", "suspensions": 0}, suspended_since=None,
+                               freezing=asyncio.Lock())
 
     # The job's own cgroup cannot be frozen.
     failed = job(Group(fail={"suspend"}))
@@ -852,6 +1420,277 @@ async def test_a_freeze_that_fails_is_undone_and_the_job_runs_on():
     with pytest.raises(OSError):
         await LeanService._suspend(service, stuck, "memory")
     assert stuck.runnable.is_set() and requeued == ["job"] and updates == []
+
+
+class Cgroup:
+    """A job's or a session's processes as a freeze sees them: frozen or not. Each change is made
+    where the service makes it, on a thread, and may be held at a gate before it lands."""
+
+    peak_private_memory = 0
+
+    def __init__(self, frozen=False, delay=None):
+        self.frozen, self.calls, self.delay = frozen, [], delay
+        self.entered = {"suspend": threading.Event(), "resume": threading.Event()}
+        self.gates: dict[str, threading.Event] = {}
+
+    def hold(self, action):
+        gate = self.gates[action] = threading.Event()
+        return gate
+
+    def change(self, action, frozen):
+        self.entered[action].set()
+        gate = self.gates.pop(action, None)
+        if gate is not None:
+            assert gate.wait(10)
+        if self.delay is not None:
+            time.sleep(self.delay())
+        self.calls.append(action)
+        self.frozen = frozen
+
+    def suspend(self):
+        self.change("suspend", True)
+
+    def resume(self):
+        self.change("resume", False)
+
+    def oom_kills(self):
+        return 0
+
+    def usage(self):
+        return Usage(0.0, 0, 0, 0, 1)
+
+
+def freezing_case(state, **group):
+    """A job in `state` with its cgroup, and of the service what freezes and thaws it."""
+    async def write(job, *names):
+        pass
+
+    job = SimpleNamespace(
+        id="job", group=Cgroup(state == "suspended", **group), borrowed=[], runnable=asyncio.Event(),
+        freezing=asyncio.Lock(), suspended_since=None, paused_total=lambda now: 5.0, session_claim=False,
+        sched=SimpleNamespace(state=state, suspended_at=None, suspended_for=None, paused=False,
+                              observed_memory=0, observed_commit=0),
+        row={"state": state, "suspensions": 0, "suspended_seconds": 0.0, "paused": 0},
+        cpu_samples=collections.deque(), peak_committed=0, peak_observed=0, peak_borrowed=0, peak_borrowed_commit=0)
+    if state == "running":
+        job.runnable.set()
+    service = SimpleNamespace(_signal=LeanService._signal, clock=lambda: 100.0, _write=write, wake=lambda: None,
+                              _job=lambda job_id: job,
+                              view=lambda each: {"state": each.sched.state, "paused": each.sched.paused})
+    for name in ("_suspend", "_resume", "_undo_freeze", "pause"):
+        setattr(service, name, functools.partial(getattr(LeanService, name), service))
+    return service, job, job.group
+
+
+async def reached(event, seconds=10.0):
+    return await asyncio.to_thread(event.wait, seconds)
+
+
+async def test_the_sampler_does_not_freeze_a_job_whose_resume_is_under_way():
+    # The operator freezes a build and lets it run again. The resume waits on a thread for the
+    # thaw while the job's state still says suspended, and the sampler, which freezes what starts
+    # in a suspended job, must not freeze it after the thaw: nothing thaws a running job.
+    service, job, group = freezing_case("suspended")
+    thaw, late = group.hold("resume"), group.hold("suspend")
+    resume = asyncio.create_task(service._resume(job))
+    assert await reached(group.entered["resume"]) and job.sched.state == "suspended"
+    sample = asyncio.create_task(LeanService._sample_job(job))
+    assert not await reached(group.entered["suspend"], 0.3)  # It waits for the resume to end.
+    thaw.set()
+    await asyncio.wait_for(resume, 10)
+    late.set()
+    await asyncio.wait_for(sample, 10)  # The job runs by then: the sampler freezes nothing.
+    assert (job.sched.state, group.frozen, group.calls) == ("running", False, ["resume"])
+    assert job.runnable.is_set() and not job.freezing.locked()
+
+
+async def test_a_resume_does_not_overtake_the_samplers_freeze():
+    # The other order: the sampler's freeze is on its thread when the resume begins. A thaw that
+    # landed before that freeze left the job frozen and recorded as running, as above.
+    service, job, group = freezing_case("suspended")
+    group.frozen = False  # Something of the job started since it was suspended.
+    late = group.hold("suspend")
+    sample = asyncio.create_task(LeanService._sample_job(job))
+    assert await reached(group.entered["suspend"])
+    resume = asyncio.create_task(service._resume(job))
+    assert not await reached(group.entered["resume"], 0.3)
+    late.set()
+    await asyncio.wait_for(asyncio.gather(sample, resume), 10)
+    assert (job.sched.state, group.frozen, group.calls) == ("running", False, ["suspend", "resume"])
+
+
+async def test_the_operator_freezes_a_job_whose_resume_is_under_way():
+    # The freeze found the job suspended, froze nothing, and the resume then let it run: paused,
+    # and running.
+    service, job, group = freezing_case("suspended")
+    thaw = group.hold("resume")
+    resume = asyncio.create_task(service._resume(job))
+    assert await reached(group.entered["resume"])
+    freeze = asyncio.create_task(service.pause("job", True))
+    await asyncio.sleep(0.2)
+    assert not freeze.done() and not job.sched.paused  # It waits for the resume to end.
+    thaw.set()
+    assert await asyncio.wait_for(freeze, 10) == {"state": "suspended", "paused": True}
+    await asyncio.wait_for(resume, 10)
+    assert (job.sched.state, job.sched.suspended_for, group.frozen) == ("suspended", "operator", True)
+    assert group.calls == ["resume", "suspend"] and not job.runnable.is_set()
+    # A resume planned before the operator froze it leaves it frozen; one after they let it run thaws it.
+    await service._resume(job)
+    assert (job.sched.state, group.frozen) == ("suspended", True)
+    await service.pause("job", False)
+    await service._resume(job)
+    assert (job.sched.state, group.frozen, job.runnable.is_set()) == ("running", False, True)
+    # Frozen while it is suspended already, or queued, it only stays so.
+    for state in ("suspended", "queued"):
+        service, job, group = freezing_case(state)
+        assert (await service.pause("job", True))["paused"] and group.calls == [] and job.sched.state == state
+
+
+async def test_a_session_taken_while_a_job_is_frozen_or_thawed_ends_as_the_job_does():
+    # A check takes its resident session when its run reaches it, which may be while the job's own
+    # cgroup is frozen or thawed on a thread. The session is then frozen or left running by the
+    # state the job still has, and a freeze or thaw that counted the job's groups before misses it.
+    service, job, group = freezing_case("suspended")
+    thaw = group.hold("resume")
+    resume = asyncio.create_task(service._resume(job))
+    assert await reached(group.entered["resume"])
+    session = Cgroup()
+    service_module.JobRunner(service, job).borrow(session)
+    assert session.frozen  # The job is suspended still.
+    thaw.set()
+    await asyncio.wait_for(resume, 10)
+    assert (job.sched.state, group.frozen, session.frozen) == ("running", False, False)
+
+    service, job, group = freezing_case("running")
+    freeze = group.hold("suspend")
+    suspend = asyncio.create_task(service._suspend(job, "memory_critical"))
+    assert await reached(group.entered["suspend"])
+    session = Cgroup()
+    service_module.JobRunner(service, job).borrow(session)
+    assert not session.frozen  # The job runs still.
+    freeze.set()
+    await asyncio.wait_for(suspend, 10)
+    assert (job.sched.state, group.frozen, session.frozen) == ("suspended", True, True)
+    assert session.calls == ["suspend"] and group.calls == ["suspend"]  # Each once.
+
+
+async def test_a_real_cgroup_runs_once_its_job_is_resumed_whatever_the_sampler_did(tmp_path):
+    # The two orders above with the kernel's freezer and a process that counts: after the resume
+    # the cgroup is thawed and the process counts on.
+    class Held(JobGroup):
+        def __init__(self):
+            super().__init__()
+            self.entered = {"suspend": threading.Event(), "resume": threading.Event()}
+            self.gates: dict[str, threading.Event] = {}
+
+        def hold(self, action):
+            self.entered[action].clear()
+            gate = self.gates[action] = threading.Event()
+            return gate
+
+        def wait(self, action):
+            self.entered[action].set()
+            gate = self.gates.pop(action, None)
+            assert gate is None or gate.wait(10)
+
+        def suspend(self):
+            self.wait("suspend")
+            return super().suspend()
+
+        def resume(self):
+            self.wait("resume")
+            return super().resume()
+
+    counter = tmp_path / "count"
+    tick = ("import os, sys, time\nn = 0\nwhile True:\n    n += 1\n    open(sys.argv[1] + '.new', 'w').write(str(n))\n"
+            "    os.replace(sys.argv[1] + '.new', sys.argv[1])\n    time.sleep(0.02)\n")
+
+    async def count():
+        for _ in range(250):
+            try:
+                return int(counter.read_text())
+            except (OSError, ValueError):
+                await asyncio.sleep(0.02)
+        raise AssertionError("the process never counted")
+
+    async def counts():
+        before = await count()
+        await asyncio.sleep(0.5)
+        return await count() > before
+
+    service, job, _ = freezing_case("running")
+    group = job.group = Held()
+    frozen = lambda: (group.path / "cgroup.freeze").read_text().strip() == "1"  # noqa: E731
+    run = asyncio.create_task(ProcessRunner().run([sys.executable, "-c", tick, str(counter)], cwd=tmp_path,
+                                                  group=group, register=False))
+    try:
+        assert await counts()
+        # The sampler meets a resume that waits for its thaw.
+        await service._suspend(job, "operator")
+        assert job.sched.state == "suspended" and frozen() and not await counts()
+        thaw, late = group.hold("resume"), group.hold("suspend")
+        resume = asyncio.create_task(service._resume(job))
+        assert await reached(group.entered["resume"])
+        sample = asyncio.create_task(LeanService._sample_job(job))
+        await asyncio.sleep(0.3)
+        thaw.set()
+        await asyncio.wait_for(resume, 10)
+        late.set()
+        await asyncio.wait_for(sample, 10)
+        assert job.sched.state == "running" and not frozen() and await counts()
+        # A resume meets the sampler's freeze on its thread.
+        await service._suspend(job, "operator")
+        assert frozen() and not await counts()
+        late = group.hold("suspend")
+        sample = asyncio.create_task(LeanService._sample_job(job))
+        assert await reached(group.entered["suspend"])
+        resume = asyncio.create_task(service._resume(job))
+        await asyncio.sleep(0.3)
+        late.set()
+        await asyncio.wait_for(asyncio.gather(sample, resume), 10)
+        assert job.sched.state == "running" and not frozen() and await counts()
+    finally:
+        for gate in list(group.gates.values()):
+            gate.set()
+        group.terminate()
+        await asyncio.wait_for(asyncio.gather(run, return_exceptions=True), 30)
+        group.close()
+
+
+async def test_freezes_and_thaws_at_once_leave_the_cgroup_as_the_jobs_state_says():
+    # The plan's suspends and resumes, the operator's freezes and the sampler, all at once, each
+    # change of the cgroup taking a moment on its thread.
+    chance = random.Random(20261127)
+    service, job, group = freezing_case("running", delay=lambda: chance.random() * 0.003)
+    sampling = True
+
+    async def sampler():
+        while sampling:
+            await LeanService._sample_job(job)
+            await asyncio.sleep(0)
+
+    async def agrees():
+        async with job.freezing:  # Nothing is under way.
+            assert group.frozen == (job.sched.state == "suspended")
+            assert job.runnable.is_set() == (job.sched.state == "running")
+
+    samplers = [asyncio.create_task(sampler()) for _ in range(2)]
+    try:
+        for _ in range(40):
+            await asyncio.gather(service.pause("job", True), service._resume(job),
+                                 service._suspend(job, "memory_critical"))
+            await agrees()
+            assert job.sched.state == "suspended" and job.sched.paused
+            await asyncio.gather(service._resume(job), service.pause("job", False), service._resume(job),
+                                 service._suspend(job, "memory_critical"), service._resume(job))
+            await agrees()
+            await service._resume(job)
+            await agrees()
+            assert job.sched.state == "running" and not job.sched.paused
+    finally:
+        sampling = False
+        await asyncio.wait_for(asyncio.gather(*samplers), 10)
+    await agrees()
 
 
 async def test_a_job_without_its_cgroup_ends_unavailable_instead_of_waiting(proof_case, monkeypatch):
@@ -1769,7 +2608,9 @@ async def test_the_operator_pins_holds_sizes_and_starts_over_one_job(proof_case,
         ids = [item["id"] for item in waiting]
         order = lambda: [item["id"] for item in service.status()["jobs"] if item["state"] == "queued"]  # noqa: E731
         assert order() == ids
-        # Pinned, the third is first of the waiting ones; a second pin goes behind it.
+        # Pinned, the third is first of the waiting ones; a second pin goes behind it. (No
+        # validation starts meanwhile: a pinned one would, whatever its owner runs.)
+        await service.set_settings({"paused_lanes": ["official"]})
         pinned = await service.pin(ids[2], True)
         assert pinned["pinned"] and pinned["position"] == 1
         await service.pin(ids[1], True)
@@ -1779,6 +2620,7 @@ async def test_the_operator_pins_holds_sizes_and_starts_over_one_job(proof_case,
         # A held job does not start when its turn comes; a job's own thread limit stands in for its class's.
         held = await service.pause(ids[1], True)
         assert held["paused"] and service.jobs[ids[1]].sched.paused
+        await service.set_settings({"paused_lanes": []})
         usual = service.jobs[ids[0]].sched.threads
         sized = await service.set_threads(ids[0], 3)
         assert (sized["most"], sized["thread_cap"], service.jobs[ids[0]].sched.threads) == (3, 3, 3)
@@ -1813,6 +2655,125 @@ async def test_the_operator_pins_holds_sizes_and_starts_over_one_job(proof_case,
         assert all(not job.sched.paused for job in again.jobs.values())
     finally:
         await again.close()
+
+
+async def test_a_development_check_that_has_waited_long_is_pinned_once(proof_case, tmp_path):
+    hub, _, _ = proof_case
+    now = [1000.0]
+    config = LeanServiceConfig(check_pin_minutes=45)
+
+    def check(name, owner):
+        return spec(hub, lane="interactive", owner=owner, replay=False, modules=[name], label=name,
+                    directory=workspace(tmp_path, name, {name + ".lean": "-- " + name + "\n"}))
+
+    def polled(service):
+        for job in service.jobs.values():
+            job.row["last_polled_at"] = now[0]  # Their clients still wait for them.
+
+    service = await started(hub, Gated(), config=config, clock=lambda: now[0])
+    try:
+        await service.set_settings({"paused_lanes": ["interactive", "official"]})
+        ids = []
+        for name, owner in (("One", "w1"), ("Two", "w2"), ("Three", "w3")):
+            ids.append((await service.submit(check(name, owner)))["id"])
+            now[0] += 1
+        review = await service.submit(spec(hub, owner="w4", replay=False, modules=["Four"], label="Four",
+                                           directory=workspace(tmp_path, "Four", {"Four.lean": "-- Four\n"})))
+        await service.pause(ids[2], True)
+        now[0] += 44 * 60
+        polled(service)
+        await service.schedule()
+        assert not any(job.sched.pinned for job in service.jobs.values())
+        now[0] += 60
+        polled(service)
+        await service.schedule()
+        # The two development checks that wait, not the one the operator holds, and no validation.
+        assert [service.jobs[job_id].sched.pinned for job_id in ids] == [now[0], now[0], None]
+        assert service.jobs[review["id"]].sched.pinned is None
+        assert service.view(service.jobs[ids[0]])["pinned"] and service.store.get(ids[0])["pinned_at"] == now[0]
+        # Pinned at once, the one that has waited longer goes first.
+        queued = [item["id"] for item in service.status()["jobs"] if item["state"] == "queued"]
+        assert queued[:2] == ids[:2]
+        # A pin the operator takes away stays away, and the held check is left alone once let go.
+        await service.pin(ids[0], False)
+        await service.pause(ids[2], False)
+        now[0] += 600
+        polled(service)
+        await service.schedule()
+        assert service.jobs[ids[0]].sched.pinned is None and service.jobs[ids[2]].sched.pinned is not None
+    finally:
+        await service.close()
+    # After a restart too: the rule does not pin again the job whose pin was taken away.
+    again = await started(hub, Gated(), config=config, clock=lambda: now[0])
+    try:
+        polled(again)
+        await again.schedule()
+        assert again.jobs[ids[0]].sched.pinned is None and again.jobs[ids[1]].sched.pinned is not None
+    finally:
+        await again.close()
+    # 0: no check is pinned for having waited.
+    never = await started(hub, Gated(), config=LeanServiceConfig(check_pin_minutes=0), clock=lambda: now[0])
+    try:
+        await never.pin(ids[1], False)
+        never.jobs[ids[1]].row["pin_rule_done"] = None
+        now[0] += 7200
+        polled(never)
+        await never.schedule()
+        assert never.jobs[ids[1]].sched.pinned is None
+    finally:
+        await never.close()
+
+
+async def test_while_a_pinned_job_lacks_memory_nothing_else_starts_and_idle_sessions_are_closed(proof_case, tmp_path,
+                                                                                              monkeypatch):
+    hub, _, artifact = proof_case
+    runner, memory = Gated(), [64 * GIB]
+    entered, release = runner.hold(builds("Candidate"))
+    service = LeanService(hub.root, LeanServiceConfig(check_pin_minutes=0), runner=runner, threads=8,
+                          measure=lambda: (memory[0], 2 * memory[0]))
+    await service.start()
+    closed = []
+
+    async def evict(**kwargs):
+        if "keep" in kwargs:
+            closed.append(kwargs)
+        return 1
+
+    monkeypatch.setattr(service.sessions, "evict", evict)
+    try:
+        first = await service.submit(spec(hub, snapshot=artifact["snapshot"]))
+        await asyncio.wait_for(entered.wait(), 30)
+        await service.set_settings({"paused_lanes": ["interactive"]})
+        large, small = [(await service.submit(spec(
+            hub, lane="interactive", owner=owner, replay=False, modules=[name], label=name,
+            directory=workspace(tmp_path, name, {name + ".lean": "-- " + name + "\n"}))))["id"]
+            for name, owner in (("Large", "w2"), ("Small", "w3"))]
+        sized = service.jobs[large].sched
+        sized.memory = sized.commit = 30 * GIB
+        await service.pin(large, True)
+        memory[0] = 20 * GIB  # 16 GiB after the reserve: the pinned check needs 30.
+        await service.set_settings({"paused_lanes": []})
+        await service.schedule()
+        # It cannot start, and the small check that would fit does not start before it; an idle
+        # session is closed for its memory, never its own worker's.
+        assert (sized.state, service.jobs[small].sched.state) == ("queued", "queued")
+        assert closed and closed[-1]["one"] is True and closed[-1]["largest"] is True
+        assert closed[-1]["keep"] == ({service.jobs[large].session_key} - {None})
+        # Not while a session is still being closed: its memory is not back yet.
+        closed.clear()
+        monkeypatch.setattr(type(service.sessions), "closing", property(lambda pool: True))
+        await service.schedule()
+        assert not closed and sized.state == "queued"
+        monkeypatch.undo()
+        # With the memory it starts, and then the other.
+        memory[0] = 64 * GIB
+        release.set()
+        assert (await service.wait(large, 60))["state"] == "done"
+        assert (await service.wait(small, 60))["state"] == "done"
+        assert (await service.wait(first["id"], 60))["state"] == "done"
+    finally:
+        release.set()
+        await service.close()
 
 
 async def test_the_services_routes_carry_the_operators_controls(proof_case, tmp_path):

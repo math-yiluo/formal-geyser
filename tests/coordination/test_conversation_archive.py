@@ -84,6 +84,44 @@ async def test_a_conversation_bound_to_a_worker_is_bound(hub):
     assert thread not in await hub.db.read(bound_conversations)
 
 
+async def test_what_a_retired_worker_left_bound_is_not_bound(hub):
+    task = await hub.execute(Command(name="task.publish", key=uuid4().hex, payload={
+        "contract": {"title": "Retired", "objective": "Leave a conversation."}}), Actor(role=Role.OPERATOR))
+    run = await hub.execute(Command(name="run.start", key=uuid4().hex, payload={}), Actor(role=Role.OPERATOR))
+    worker = await hub.execute(Command(name="worker.register", key=uuid4().hex, payload={}), Actor(role=Role.OPERATOR))
+    await hub.execute(Command(name="task.claim", key=uuid4().hex, payload={
+        "task_id": task["id"], "revision": task["revision"], "run_id": run["id"], "worker_id": worker["id"]}),
+        Actor(role=Role.OPERATOR))
+    thread, successor = str(uuid4()), str(uuid4())
+    await hub.execute(Command(name="worker.bind_session", key=uuid4().hex, payload={
+        "worker_id": worker["id"], "thread_id": thread, "model": "m", "codex_home": None, "codex_profile": {},
+        "settings": {"model": "m", "effort": "high"}}), Actor(role=Role.RUNNER))
+
+    def unfinished_rotation(c):
+        c.execute("INSERT INTO rotations(id,worker_id,thread_id,reason,mode,state,new_thread_id,requested_at) "
+                  "VALUES(?,?,?,?,?,?,?,?)",
+                  (uuid4().hex, worker["id"], thread, "context", "aggressive", "ready", successor, 0))
+
+    def retire(c):
+        c.execute("UPDATE workers SET state='retired' WHERE id=?", (worker["id"],))
+
+    await hub.db.write(unfinished_rotation)
+    assert {thread, successor} <= await hub.db.read(bound_conversations)
+    await hub.db.write(retire)
+    assert not {thread, successor} & await hub.db.read(bound_conversations)
+
+
+def test_a_ledger_without_worker_states_keeps_every_conversation_bound():
+    with sqlite3.connect(":memory:") as c:
+        c.executescript(
+            "CREATE TABLE workers(id TEXT, thread_id TEXT);"
+            "CREATE TABLE rotations(thread_id TEXT, new_thread_id TEXT, state TEXT);"
+            "INSERT INTO workers VALUES('w','a');"
+            "INSERT INTO rotations VALUES('b','c','ready');"
+            "INSERT INTO rotations VALUES('d','e','completed');")
+        assert bound_conversations(c) == {"a", "b", "c"}
+
+
 def test_codex_log_keeps_a_day_and_gives_pages_back(tmp_path):
     path = tmp_path / "logs_2.sqlite"
     db = sqlite3.connect(path, isolation_level=None)

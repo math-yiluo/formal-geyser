@@ -13,7 +13,7 @@ import logging
 from contextvars import ContextVar
 from copy import deepcopy
 from pathlib import Path
-from time import monotonic
+from time import monotonic, monotonic_ns
 from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
@@ -857,8 +857,13 @@ class NativeWorkflow:
             return None
         integration = self._integration(c, publication["integration_id"])
         acceptance = c.execute("SELECT * FROM review_acceptances WHERE candidate_id=?", (candidate_id,)).fetchone()
+        # A waived candidate has no acceptance: its waiver stands in the archived receipt
+        # (review_scope.py). Without either, nothing cleared the candidate.
+        waiver = None if acceptance is not None else c.execute(
+            "SELECT * FROM review_waivers WHERE candidate_id=? AND state='waived'", (candidate_id,)).fetchone()
         report = json.loads(acceptance["report_json"]) if acceptance is not None else {}
-        if (acceptance is None or acceptance["reviewer_id"] != publication["reviewer_id"]
+        if waiver is None and (
+                acceptance is None or acceptance["reviewer_id"] != publication["reviewer_id"]
                 or report.get("verdict") != "approve" or report.get("qualifications")):
             raise HubError("INDEPENDENT_ACCEPTANCE_REQUIRED", "Archive promotion requires the publication's unqualified independent acceptance")
         if (integration["state"] != "published" or integration["commit"] != publication["commit_sha"]
@@ -870,7 +875,9 @@ class NativeWorkflow:
         evidence = [dict(row) for row in c.execute("SELECT * FROM evidence WHERE artifact_id=? ORDER BY sequence", (candidate_id,))]
         receipt = {"artifact_id": candidate_id, "disposition": "published",
                    "publication": {key: value for key, value in dict(publication).items() if key != "created_at"},
-                   "independent_acceptance": dict(acceptance), "validation": integration["validation"],
+                   **({"review_waiver": dict(waiver)} if waiver is not None
+                      else {"independent_acceptance": dict(acceptance)}),
+                   "validation": integration["validation"],
                    "submitted_snapshot": record["snapshot"], "evidence": evidence}
         return self._relocate_artifact(c, candidate_id, "artifacts", receipt, recovery=True)
 
@@ -884,7 +891,9 @@ class NativeWorkflow:
             head = await self.db.call(lambda c: self._require_recorded_repository_head(c, repository))
         except (FileNotFoundError, ValueError) as error:
             raise HubError("LIBRARY_NOT_INITIALIZED", "Initialize the managed Library before starting workers") from error
-        view = await pools.run(pools.LIBRARY, self.content.public_view, repository, self.blobs, head)
+        # Callers that wait together for one view share the walk that shows it unchanged.
+        view = await pools.run(pools.LIBRARY, self.content.public_view, repository, self.blobs, head,
+                               monotonic_ns())
 
         def current():
             target = self.content.library_root / "current.json"

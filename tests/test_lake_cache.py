@@ -41,6 +41,30 @@ async def test_build_wait_for_maintenance_is_async_and_cancellable(tmp_path):
         assert held  # Neither cancelled waiters nor completed builds leak a lock.
 
 
+def test_setup_files_of_a_build_are_removed_and_nothing_else(tmp_path):
+    workspace = tmp_path / "slot"
+    assert lake_cache.drop_setup_files(workspace) == 0  # No build yet: nothing to walk.
+    ir, lib = workspace / ".lake/build/ir", workspace / ".lake/build/lib/lean"
+    for name in ("A/B.setup.json", "A/C/D.setup.json", "Top.setup.json"):
+        write(ir / name, "{}")
+    kept = [ir / "A/B.c", ir / "A/B.c.hash", ir / "A/setup.json", ir / "A/B.setup.json.bak",
+            lib / "A/B.olean", lib / "A/B.setup.json", workspace / "source/A/B.setup.json"]
+    for path in kept:
+        write(path)
+    outside = tmp_path / "elsewhere"
+    write(outside / "E.setup.json", "{}")
+    if hasattr(os, "symlink"):
+        try:
+            os.symlink(outside, ir / "linked", target_is_directory=True)
+            os.symlink(outside / "E.setup.json", ir / "A/link.setup.json")
+        except OSError:
+            pass  # No right to make links here: the rest still holds.
+    assert lake_cache.drop_setup_files(workspace) == 3
+    assert not [path for path in ir.rglob("*.setup.json") if not path.is_symlink()]
+    assert all(path.is_file() for path in kept) and (outside / "E.setup.json").is_file()
+    assert lake_cache.drop_setup_files(workspace) == 0
+
+
 def test_size_skips_a_file_disappearing_between_checks(tmp_path, monkeypatch):
     lost, kept = tmp_path / "lost", tmp_path / "kept"
     write(lost)

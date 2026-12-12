@@ -36,13 +36,23 @@ async def assignment_decision(hub, run_id):
     return intent
 
 
+async def two_workers(hub):
+    """Put the project in the two-worker mode (team_mode.py), the operator's choice: a first
+    executor's first turn then asks whether its task gets a collaborator. Tests of that paradigm
+    need it; the default mode is single-worker."""
+    return await _command(hub, "runtime.set_team_mode", {"mode": "two-worker"})
+
+
 async def open_collaboration(hub, task_id, *, invitation="Independently verify the remaining conditions."):
-    """Supply a deterministic first-turn choice without invoking a model.
+    """Supply a deterministic first-turn choice without invoking a model, in the two-worker mode
+    (which it chooses for the project).
 
     Low-level Hub tests have no running native process. They may keep an attempt
     open across this synthetic native-turn boundary to test fencing directly.
     Runtime tests should drive the corresponding helper through their harness.
     """
+    if (await hub.team_mode())["mode"] != "two-worker":
+        await two_workers(hub)
     task = await hub.task(task_id)
     lifecycle = task["collaboration"].get("recruitment")
     if lifecycle is None:

@@ -41,6 +41,8 @@ import sqlite3
 import subprocess
 import threading
 import time
+from collections.abc import Generator
+from contextlib import closing
 from pathlib import Path, PurePosixPath
 from typing import Any
 from uuid import uuid4
@@ -86,17 +88,21 @@ def _git(repository: Path, *args: str) -> bytes:
 
 
 def _published_commit(db: sqlite3.Connection) -> str | None:
-    """The Library's last recorded publication in the ledger snapshot, or its initial commit."""
-    row = db.execute("SELECT commit_sha FROM repository_publications ORDER BY created_at DESC,rowid DESC LIMIT 1"
-                     ).fetchone()
-    if row is None:
-        row = db.execute("SELECT object_id FROM events WHERE kind='repository.initialized' "
-                         "ORDER BY created_at DESC,rowid DESC LIMIT 1").fetchone()
+    """The Library's last recorded publication in the ledger snapshot, a batch's or an operator
+    edit's, or its initial commit."""
+    from .library_edit import latest_recorded_publication
+
+    commit = latest_recorded_publication(db)
+    if commit is not None:
+        return commit
+    row = db.execute("SELECT object_id FROM events WHERE kind='repository.initialized' "
+                     "ORDER BY created_at DESC,rowid DESC LIMIT 1").fetchone()
     return row[0] if row is not None else None
 
 
-def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str, str]]:
-    """Write the files of `commit` under `target`, read-only on the repository; their paths and hashes."""
+def commit_entries(repository: Path, commit: str) -> list[tuple[str, bytes]]:
+    """The files of `commit`, each path with its object id, read-only on the repository; an entry
+    that is not a plain file is refused."""
     entries = []
     for item in _git(repository, "ls-tree", "-r", "-z", "--full-tree", commit).split(b"\0"):
         if not item:
@@ -107,6 +113,12 @@ def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str
         if kind != b"blob" or mode not in (b"100644", b"100755") or ".." in PurePosixPath(path).parts:
             raise ValueError(f"The Library commit {commit} holds an entry that is not a plain file: {path}")
         entries.append((path, obj))
+    return entries
+
+
+def commit_files(repository: Path, entries: list[tuple[str, bytes]]) -> Generator[tuple[str, bytes], None, None]:
+    """Each entry's path and content, read through one `git cat-file --batch`, read-only on the
+    repository. Close the iterator (contextlib.closing) when stopping early: that ends git."""
     process = subprocess.Popen(["git", "--git-dir", str(repository), "cat-file", "--batch"],
                                stdin=subprocess.PIPE, stdout=subprocess.PIPE)
     assert process.stdin is not None and process.stdout is not None
@@ -121,7 +133,6 @@ def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str
             pass  # The reader stopped and ended git.
     writer = threading.Thread(target=feed, daemon=True)
     writer.start()
-    files = []
     try:
         for path, obj in entries:
             header = process.stdout.readline().split()
@@ -129,10 +140,7 @@ def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str
                 raise ValueError(f"Git did not return the blob {obj.decode()} of {path}")
             body = process.stdout.read(int(header[2]))
             process.stdout.read(1)  # The newline after each object.
-            destination = target / path
-            destination.parent.mkdir(parents=True, exist_ok=True)
-            destination.write_bytes(body)
-            files.append({"path": path, "sha256": _sha(body)})
+            yield path, body
     except BaseException:
         process.kill()
         raise
@@ -140,8 +148,31 @@ def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str
         writer.join()
         status = process.wait()
     if status != 0:
-        raise ValueError(f"git cat-file failed reading the Library commit {commit}")
+        raise ValueError("git cat-file failed reading the Library")
+
+
+def _export_commit(repository: Path, commit: str, target: Path) -> list[dict[str, str]]:
+    """Write the files of `commit` under `target`, read-only on the repository; their paths and hashes."""
+    files = []
+    with closing(commit_files(repository, commit_entries(repository, commit))) as bodies:
+        for path, body in bodies:
+            destination = target / path
+            destination.parent.mkdir(parents=True, exist_ok=True)
+            destination.write_bytes(body)
+            files.append({"path": path, "sha256": _sha(body)})
     return files
+
+
+def published_library(project: Path) -> tuple[Path, str | None]:
+    """The instance's Library repository and its last recorded publication (or its initial
+    commit), read from the ledger read-only: the service may be serving."""
+    state = project.resolve() / ".task-based"
+    db = sqlite3.connect(f"file:{state / 'state.sqlite3'}?mode=ro", uri=True, timeout=60)
+    try:
+        commit = _published_commit(db)
+    finally:
+        db.close()
+    return state / "repository.git", commit
 
 
 def _write_json(path: Path, value: Any) -> None:
@@ -401,7 +432,9 @@ def carried_contract(entry: dict, carried: set[str], references: dict, environme
               f"(it was revision {entry['revision']}, {entry['state']}). Its workers, their conversations and "
               f"workspaces, its candidates and reviews stayed behind; its shared draft and the shared DAGs "
               f"came along. Ids of other carried tasks still name them here; any other id names a record "
-              f"of the previous instance.")
+              f"of the previous instance. Worker and task numbers and ids in this task's words are records "
+              f"of the instances, not Library content: a Library file names the results, files and sources "
+              f"they stand for.")
     if migrated:
         header += (" The Library of this instance is not the previous instance's: it was changed between the "
                    "two. A file, a path or a declaration named in this task's words, its draft or below may "

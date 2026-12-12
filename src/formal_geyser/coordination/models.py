@@ -2,7 +2,7 @@ from __future__ import annotations
 
 import re
 from enum import StrEnum
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
 from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
@@ -31,7 +31,7 @@ class Limits(StrictModel):
 
 
 # The one Codex version whose app-server protocol this runtime was audited against.
-AUDITED_CODEX_VERSION = "0.167.2"
+AUDITED_CODEX_VERSION = "0.177.3"
 
 
 class RoleEfforts(StrictModel):
@@ -191,9 +191,14 @@ class ClaudeConfig(RoleEfforts):
 
 
 class RepositoryConfig(StrictModel):
+    """The Library's Git repository. instance_wording: whether a candidate's validation and a
+    batch's final validation refuse lines they write into Library files that name workers,
+    reviewers or tasks by number, ids of records, or worker authors (instance_wording.py). On
+    unless the project turns it off, for example for a false alarm while it is repaired."""
     enabled: bool = False
     branch: str = Field(default="main", min_length=1, max_length=200)
     executable: str = Field(default="git", min_length=1, max_length=4000)
+    instance_wording: bool = True
 
     @field_validator("branch")
     @classmethod
@@ -226,8 +231,27 @@ class GitSyncConfig(StrictModel):
         return self
 
 
+ReplaySetting = Literal[
+    "replay_dev_checks", "replay_definitions", "replay_statements", "replay_proofs", "replay_builds",
+    "replay_integrations", "replay_initial", "replay_adopted", "replay_deferred", "replay_name_index",
+]
+REPLAY_SETTINGS = get_args(ReplaySetting)
+
+
 class LeanServiceConfig(StrictModel):
     """The project's Lean service, which starts every Lean and Lake process (lean_service)."""
+    # Each check takes the effective value of its setting when submitted; a check of a frozen
+    # snapshot goes on following it until it starts (lean_service.service.LeanService._follow).
+    replay_dev_checks: bool = False
+    replay_definitions: bool = True
+    replay_statements: bool = True
+    replay_proofs: bool = True
+    replay_builds: bool = True
+    replay_integrations: bool = True
+    replay_initial: bool = True
+    replay_adopted: bool = False
+    replay_deferred: bool = True
+    replay_name_index: bool = True
     threads: int | None = Field(default=None, ge=1, le=1024)  # Thread capacity; default: logical cores.
     reserve_gib: float = Field(default=4, ge=0, allow_inf_nan=False)  # Kept free for the system and agents.
     commit_reserve_gib: float = Field(default=8, ge=0, allow_inf_nan=False)
@@ -275,8 +299,11 @@ class LeanServiceConfig(StrictModel):
     # compile holds the threads it was given until it ends, so more than it uses is wasted on it.
     compile_threads: int = Field(default=2, ge=1, le=64)
     # The most Lake builds at once, of every lane. Each holds a build slot with a full copy of the
-    # Library's build. A build past it waits, first come first served, for a slot to free; 0: no
-    # limit.
+    # Library's build.
+    # The scheduler starts a check that builds in a slot only while one is free for it; a build
+    # that still finds every slot held (another process's, or a check whose session failed)
+    # waits, first come first served, for one to free, and its job holds no thread meanwhile.
+    # 0: no limit.
     build_slots: int = Field(default=8, ge=0, le=1024)
     # Worker processes for each check's reading, syncing and hashing of the Library sources and
     # build outputs; 0 runs that work in the service's own threads, which share one interpreter.
@@ -291,8 +318,22 @@ class LeanServiceConfig(StrictModel):
     # the inspection and kernel replay that run without heartbeats.
     check_minutes: float = Field(default=30, ge=0, allow_inf_nan=False)
     validation_minutes: float = Field(default=60, ge=0, allow_inf_nan=False)
-    # A check one of whose Lean processes holds more private memory than this (resident or swapped
-    # out) is stopped and ends unavailable, as one past its time (0: no limit).
+    # With `compile_permits`, the Integrator's build of a batch is ended this long after its
+    # first module failed to compile (0: never): from then on no new compile starts, those that
+    # run end by themselves, and the build reports the errors it met, with everything it
+    # compiled kept for the next round's build. Lake compiles all that is not behind a failed
+    # module and reports only when it ends, which can be hours after its first error. The
+    # minutes let a build that meets several errors close together report them in one round.
+    integrator_error_minutes: float = Field(default=5, ge=0, allow_inf_nan=False)
+    # A development check that has waited this long to start is pinned by the service, as by the
+    # operator's *Pin first*: it goes before every job that is not pinned but the Integrator's, and
+    # no other job starts until it has (0: never). Once for a job: one whose pin the operator took away stays without.
+    # Without the pin a large check waits while smaller jobs start in the memory that comes free.
+    check_pin_minutes: float = Field(default=45, ge=0, allow_inf_nan=False)
+    # A check one of whose Lean processes holds more private memory than this (resident or
+    # swapped out) is stopped and ends unavailable, as one past its time (0: no limit). Without
+    # it one inspection that grows can exhaust the machine's memory, and every check is then
+    # stopped and queued again.
     process_memory_gib: float = Field(default=12, ge=0, allow_inf_nan=False)
     # The most memory the Lean service and every process it starts may hold together, which the
     # kernel enforces on its scope (MemoryMax): past it the kernel reclaims and then ends one of the
@@ -311,8 +352,10 @@ class LeanServiceConfig(StrictModel):
 
 
 Effort = Literal["low", "medium", "high", "xhigh", "max"]
-# The efforts Codex 0.167.2's models advertise (each lists its own in model_catalog; Codex's
-# protocol takes any it advertises). The Dispatcher and the Waker run on Codex and take these.
+# The efforts most models of Codex 0.177.3 advertise (each lists its own in model_catalog: the luna
+# models stop at `max`, gpt-6.3-astra adds `persistent`; Codex's protocol takes any a model
+# advertises). The Dispatcher and the Waker take these on Codex; on Claude
+# they take Claude Code's (Effort), chosen by the operator.
 CodexEffort = Literal["low", "medium", "high", "xhigh", "max", "ultra"]
 
 
@@ -328,6 +371,20 @@ class RoleModelConfig(StrictModel):
     No default; the operator's recorded choice overrides it."""
     model: str | None = Field(default=None, min_length=1, max_length=200)
     effort: str | None = Field(default=None, min_length=1, max_length=100)
+
+
+class IntegratorConfig(RoleModelConfig):
+    """The Integrator's model and effort (RoleModelConfig), and duplicate_names: whether the final
+    validation of a batch checks that no name is declared by two modules of the Library (before
+    Lean from the batch's text, after the build from the compiled modules; duplicate_names.py).
+    On unless the project turns it off, for example while the Lean service cannot read names.
+
+    rebuild_limit: the final validation of a batch ends before Lean when the batch edits a
+    module the Library already has with more than this many modules of the Library behind it
+    (the module and all that import it, directly or through others, which the build compiles
+    again), unless the Integrator keeps that edit by name (rebuild_cost.py). 0: not checked."""
+    duplicate_names: bool = True
+    rebuild_limit: int = Field(default=1000, ge=0, le=10_000_000)
 
 
 RotationMode = Literal["conservative", "aggressive"]
@@ -361,9 +418,9 @@ class AssignmentConfig(StrictModel):
     """The backend and rotation mode each new agent gets, by role. A list applies by worker
     number and repeats: Worker 0 takes its first entry, Worker 1 the next. What this leaves
     open follows the operator's backend choice and the project's rotation mode; the operator
-    can still change an agent's mode later. Reviewers and the Integrator run on Codex, whatever
-    backend workers use: their models are chosen for Codex only (session_settings), so the plan
-    names no backend for them."""
+    can still change an agent's mode later. Reviewers, the Integrator, the Dispatcher and the
+    Waker run on their role's backend, whatever backend workers use: Codex until the operator
+    chooses (runtime.set_role_backend), so the plan names no backend for them."""
     worker_backends: list[Backend] = Field(default_factory=list, max_length=64)
     worker_rotation: list[RotationMode] = Field(default_factory=list, max_length=64)
     reviewer_rotation: RotationMode | None = None
@@ -399,6 +456,32 @@ class ConcurrencyConfig(StrictModel):
 
 UsageRecordingMode = Literal["live", "turn", "off"]
 USAGE_RECORDING_MODES = ("live", "turn", "off")
+
+# How many workers an ordinary task may have (team_mode.py): its first executor alone, or also
+# one collaborator that a decision after the first executor's first turn may recruit.
+TeamModeName = Literal["single-worker", "two-worker"]
+SINGLE_WORKER: TeamModeName = "single-worker"
+TWO_WORKER: TeamModeName = "two-worker"
+TEAM_MODES = (SINGLE_WORKER, TWO_WORKER)
+
+# Which staged candidates get an independent reviewer (review_scope.py): every one, only those
+# that add or change a definition or a statement, or none. A candidate without a reviewer still
+# needs its machine validation and the Integrator's batch.
+ReviewScopeName = Literal["all", "definitions", "none"]
+REVIEW_ALL: ReviewScopeName = "all"
+REVIEW_DEFINITIONS: ReviewScopeName = "definitions"
+REVIEW_NONE: ReviewScopeName = "none"
+REVIEW_SCOPES = (REVIEW_ALL, REVIEW_DEFINITIONS, REVIEW_NONE)
+
+
+# What a contract's requirements do (hub._requirements_gate). gating: a task is offered, claimed,
+# staged from and completed only while each of its requirements holds. advisory: they are hints.
+# Every task is offered at once, the tasks whose requirements hold before the others
+# (lifecycle._admission_key); what a proof needs is checked where the mathematics needs it, when
+# its candidate is built (the target statement and every import must be in the tree it builds on).
+RequirementsMode = Literal["gating", "advisory"]
+GATING: RequirementsMode = "gating"
+ADVISORY: RequirementsMode = "advisory"
 
 
 class CoordinationConfig(StrictModel):
@@ -437,6 +520,14 @@ class ProjectConfig(StrictModel):
     # The initial choice for fresh workers; the operator's recorded switch overrides it.
     # The assignment plan, where it names a backend, overrides both.
     new_worker_backend: Backend = "codex"
+    # Whether an ordinary task keeps its one worker (single-worker) or may recruit one
+    # collaborator after its first turn (two-worker); the operator's recorded choice overrides it.
+    team_mode: TeamModeName = SINGLE_WORKER
+    # Which staged candidates get an independent reviewer: all of them, only those that add or
+    # change a definition or a statement, or none; the operator's recorded choice overrides it.
+    review_scope: ReviewScopeName = REVIEW_ALL
+    # Whether a contract's requirements gate the task or only order its admission (RequirementsMode).
+    requirements: RequirementsMode = GATING
     assignment: AssignmentConfig = Field(default_factory=AssignmentConfig)
     concurrency: ConcurrencyConfig = Field(default_factory=ConcurrencyConfig)
     repository: RepositoryConfig = Field(default_factory=RepositoryConfig)
@@ -449,7 +540,16 @@ class ProjectConfig(StrictModel):
     waits: WaitConfig = Field(default_factory=WaitConfig)
     waker: WakerConfig = Field(default_factory=WakerConfig)
     reviewers: RoleModelConfig = Field(default_factory=RoleModelConfig)
-    integrator: RoleModelConfig = Field(default_factory=RoleModelConfig)
+    integrator: IntegratorConfig = Field(default_factory=IntegratorConfig)
+
+    @field_validator("integrator", mode="before")
+    @classmethod
+    def integrator_choices(cls, value):
+        """The Integrator's model choices given as a RoleModelConfig, as the reviewers' are, keep
+        the duplicate-name check at its default."""
+        if isinstance(value, RoleModelConfig) and not isinstance(value, IntegratorConfig):
+            return IntegratorConfig(**value.model_dump())
+        return value
 
     @model_validator(mode="after")
     def sync_repository(self):

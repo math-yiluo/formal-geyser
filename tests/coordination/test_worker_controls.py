@@ -37,11 +37,15 @@ async def case(tmp_path):
 
 
 async def finish_first_turn(hub, attempt):
-    """Complete a first turn and decline recruitment, leaving the worker ready to continue."""
+    """Complete a first turn, leaving the worker ready to continue: in the two-worker mode its
+    recruitment decision declines a collaborator; in the single-worker mode none is asked."""
     await hub.ordinary_turn_completed(attempt["worker_id"], attempt["id"])
     helpers = await hub.due_recruitment_intents(attempt["run_id"])
-    assert len(helpers) == 1
-    await hub.decide_recruitment(helpers[0]["id"], False, "")
+    if (await hub.team_mode())["mode"] == "two-worker":
+        assert len(helpers) == 1
+        await hub.decide_recruitment(helpers[0]["id"], False, "")
+    else:
+        assert helpers == []
 
 
 async def two_ready_workers(hub, run):

@@ -33,7 +33,9 @@ from formal_geyser.lean_service.scheduler import GIB  # noqa: E402
 from formal_geyser.registry import EnvironmentUnavailable, file_sha256  # noqa: E402
 
 # Stands for the compiler. With a source file it says what it was started with, holds HOLD_BYTES
-# of memory and runs until `<source>.end` is there; without one it answers and ends.
+# of memory and runs until `<source>.end` is there; without one it answers and ends. It writes the
+# compiled file it was asked for only if `<source>.write` is there: a compile that leaves none is
+# what a module with an error leaves.
 COMPILER = """
 import json, os, sys, time
 sources = [item for item in sys.argv[1:] if item.endswith(".lean")]
@@ -45,6 +47,11 @@ with open(sources[0] + ".started", "w") as stream:
     json.dump({"threads": os.environ.get("LEAN_NUM_THREADS"), "arguments": sys.argv[1:], "pid": os.getpid()}, stream)
 while not os.path.exists(sources[0] + ".end"):
     time.sleep(0.02)
+if os.path.exists(sources[0] + ".write"):
+    output = sys.argv[sys.argv.index("-o") + 1]
+    os.makedirs(os.path.dirname(output), exist_ok=True)
+    with open(output, "w") as stream:
+        stream.write("compiled")
 """
 
 
@@ -67,14 +74,15 @@ class Clock:
 class Build:
     """A job's Lake build, as far as the permits see it: compiles that start through the gate."""
 
-    def __init__(self, root: Path, permits: Permits, job: str = "job", estimate: int = GIB, **environment):
+    def __init__(self, root: Path, permits: Permits, job: str = "job", estimate: int = GIB,
+                 end_after_error: float | None = None, **environment):
         self.root, self.permits, self.job = root / job, permits, job
         self.lean = compiler(self.root / "toolchain")
         self.processes: list[subprocess.Popen] = []
         permits.add(job, estimate=estimate, pids=lambda: [process.pid for process in self.processes])
         self.environment = {**os.environ, "LEAN_NUM_THREADS": "8", **environment,
                             **permits.build(job, self.root / "scratch" / "permits", root=self.root / "slot",
-                                            lean=self.lean)}
+                                            lean=self.lean, end_after_error=end_after_error)}
 
     def compile(self, module: str, seen: bool = True) -> Path:
         """Start a compile of `module` through the gate and, with `seen`, step the permits until
@@ -103,7 +111,10 @@ class Build:
             return None
 
     @staticmethod
-    def end(source: Path) -> None:
+    def end(source: Path, wrote: bool = False) -> None:
+        """Let the compile of `source` end; with `wrote`, having written its compiled file."""
+        if wrote:
+            Path(str(source) + ".write").write_text("", encoding="utf-8")
         Path(str(source) + ".end").write_text("", encoding="utf-8")
 
     def close(self) -> None:
@@ -154,6 +165,9 @@ def test_the_module_of_a_compile_is_read_from_where_lake_has_it_written():
     assert compiled_module(arguments, "/other") == (None, "/slot/source/Library/Area/Name.lean")
     assert compiled_module(["A.lean", "-o", ".lake/build/lib/lean/A/B.olean"], "/slot") == ("A.B", "A.lean")
     assert compiled_module(["A.lean", "-o", "../x/.lake/build/lib/lean/A/B.olean"], "/slot") == (None, "A.lean")
+    # The compiled file itself is known only below the directory the build runs in.
+    assert permits_module._compiled(arguments, "/slot")[2] == "/slot/.lake/build/lib/lean/Library/Area/Name.olean"
+    assert permits_module._compiled(arguments)[2] is None and permits_module._compiled(arguments, "/other")[2] is None
     assert compiled_module(["A.lean", "-o", "/slotted/.lake/build/lib/lean/A.olean"], "/slot") == (None, "A.lean")
 
 
@@ -267,6 +281,104 @@ def test_grants_follow_the_jobs_threads_the_memory_and_the_order_they_asked_in(g
     assert permits.demand()["job"].used == 1
 
 
+def _head(gate, sizes: dict[str, tuple[int, float]], *, running_for: float = permits_module.HEAD_SECONDS):
+    """A build with `Long` running and `Big`, which does not fit, at the head of what waits:
+    it has waited `running_for` seconds, and so long `Long` has run. The modules' sizes (GiB) and
+    the seconds their compiles run are `sizes`."""
+    permits, clock, build = gate
+    permits.compile_threads = 1
+    for module, (size, seconds) in sizes.items():
+        permits.sizes[module], permits.seconds[module] = size * GIB, seconds
+    job = build()
+    permits.allow({"job": 6}, order=["job"], memory=2 * GIB, commit=2 * GIB)
+    long = job.compile("Long")
+    settle(permits, lambda: job.started(long) is not None)  # Nothing of the job ran: whatever memory there is.
+    big = job.compile("Big")
+    clock.now += running_for
+    return permits, clock, job, long, big
+
+
+def _decide(permits: Permits, memory: int) -> None:
+    """A decision made from what the permits hold now, with `memory` to let in."""
+    permits.demand()
+    permits.allow({"job": 6}, order=["job"], memory=memory, commit=memory)
+
+
+def test_behind_a_head_that_waits_for_memory_only_what_cannot_delay_it_goes_first(gate):
+    # Sized with the margin: Long 4.6 GiB, Big 9.2, Quick and Slow 1.15; New was never measured
+    # and counts at what its job gives one process, 1 GiB, with nothing known of how long it runs.
+    permits, clock, job, long, big = _head(gate, {"Long": (4, 300.0), "Big": (8, 300.0), "Quick": (1, 30.0),
+                                                 "Slow": (1, 400.0)})
+    quick, slow, new = job.compile("Quick"), job.compile("Slow"), job.compile("New")
+    # Big cannot start before Long ends, 240 s from now, and does not fit even then (4 + 4.6 GiB):
+    # it starts when nothing of the job runs. Quick ends before that and goes first. Slow would
+    # still run then, and of New nothing says it would not: both fit now, and both wait.
+    _decide(permits, 4 * GIB)
+    settle(permits, lambda: job.started(quick) is not None)
+    for _ in range(5):
+        permits.step()
+    assert [job.started(source) is not None for source in (big, slow, new)] == [False, False, False]
+    assert permits.demand()["job"].used == 2
+    # With 7 GiB to let in, Big fits once Quick and Long have ended, and 3.55 GiB are to spare
+    # beside it then: Slow and New fit in that and may run on past Big's start.
+    _decide(permits, 7 * GIB)
+    settle(permits, lambda: job.started(slow) is not None and job.started(new) is not None)
+    assert job.started(big) is None and permits.demand()["job"].used == 4
+    # A further one that would still run then finds too little left to spare beside Big: of the
+    # 3.55 GiB, Slow and New have 2.15 (New is not taken to have ended by then: nothing says how
+    # long it runs), and it is sized at 2.3.
+    permits.sizes["Slower"], permits.seconds["Slower"] = 2 * GIB, 500.0
+    slower = job.compile("Slower")
+    for _ in range(5):
+        permits.step()
+    assert job.started(slower) is None and job.started(big) is None
+    # Long and Quick end. Until a decision lets more in, Big waits for Slow and New to end as
+    # well, and Slower would still run then. With its memory there, Big starts before Slower.
+    job.end(long)
+    job.end(quick)
+    settle(permits, lambda: permits.demand()["job"].used == 2)
+    for _ in range(5):
+        permits.step()
+    assert job.started(slower) is None and job.started(big) is None
+    _decide(permits, 10 * GIB)
+    settle(permits, lambda: job.started(big) is not None)
+    assert job.started(slower) is None
+
+
+def test_a_head_waits_for_a_compile_past_its_time_half_as_long_again_as_it_has_run(gate):
+    # Long's compile runs 100 s and has run 200: it is taken to run 100 more (scheduler.OVERDUE).
+    permits, clock, job, long, big = _head(gate, {"Long": (4, 100.0), "Big": (8, 300.0), "Mid": (1, 90.0),
+                                                 "Slow": (1, 150.0)}, running_for=200.0)
+    mid, slow = job.compile("Mid"), job.compile("Slow")
+    _decide(permits, 4 * GIB)
+    settle(permits, lambda: job.started(mid) is not None)
+    for _ in range(5):
+        permits.step()
+    assert job.started(slow) is None and job.started(big) is None
+
+
+def test_a_module_never_measured_goes_before_a_head_by_the_time_modules_mostly_run(gate):
+    permits, clock, _ = gate
+    for index in range(100):  # Enough modules measured: 0.5 GiB and 10 s each, three of them 500 s.
+        permits.sizes[f"Known{index}"], permits.seconds[f"Known{index}"] = GIB // 2, 500.0 if index < 3 else 10.0
+    permits, clock, job, long, big = _head(gate, {"Long": (4, 300.0), "Big": (8, 300.0)})
+    new = job.compile("New")
+    _decide(permits, 4 * GIB)
+    settle(permits, lambda: job.started(new) is not None)  # Taken to run 10 s: it ends before Long does.
+    assert job.started(big) is None
+    # Nothing says how long a compile runs that names no module of the build: it waits.
+    outside = job.root / "Outside.lean"
+    outside.write_text("", encoding="utf-8")
+    job.processes.append(subprocess.Popen(
+        [sys.executable, "-I", "-S", str(GATE), str(job.lean), str(outside), "-o", str(job.root / "Outside.olean")],
+        env=job.environment))
+    settle(permits, lambda: job.process(outside) is not None)
+    _decide(permits, 4 * GIB)
+    for _ in range(5):
+        permits.step()
+    assert job.started(outside) is None
+
+
 def test_a_job_the_decision_blocks_or_does_not_name_is_given_nothing_and_its_wait_is_counted(gate):
     permits, clock, build = gate
     job = build()
@@ -334,6 +446,106 @@ def test_one_compile_moves_a_modules_size_up_at_once_and_down_slowly_if_it_ran_i
     assert permits.finished() == [("M", 4 * GIB, 100.0), ("M", 4 * GIB, 100.0), ("M", int(4 * GIB * 0.9), 60.0),
                                   ("M", 6 * GIB, 60.0)]
     assert permits.finished() == []
+
+
+def test_a_short_compile_that_wrote_its_compiled_file_brings_the_modules_record_down(tmp_path):
+    permits = Permits(tmp_path / "permits")
+    permits._record("M", 21 * GIB, 1744.0)
+    # Rewritten to compile in two minutes: no compile of it reaches half of the old time again.
+    # One that left no compiled file says nothing, as before;
+    permits._record("M", 2 * GIB, 110.0)
+    assert (permits.sizes["M"], permits.seconds["M"]) == (21 * GIB, 1744.0)
+    # one that wrote it was a full compile of the module as it is now.
+    permits._record("M", 2 * GIB, 110.0, completed=True)
+    assert (permits.sizes["M"], permits.seconds["M"]) == (2 * GIB, 110.0)
+    # About as long as the last full one, a compile still lowers the size a tenth at a time,
+    permits._record("M", GIB, 100.0, completed=True)
+    assert (permits.sizes["M"], permits.seconds["M"]) == (int(2 * GIB * 0.9), 100.0)
+    # and a higher peak counts at once, with the seconds of a compile that wrote its file.
+    permits._record("M", 3 * GIB, 20.0, completed=True)
+    assert (permits.sizes["M"], permits.seconds["M"]) == (3 * GIB, 20.0)
+    assert [item[1:] for item in permits.finished()] == [
+        (21 * GIB, 1744.0), (21 * GIB, 1744.0), (2 * GIB, 110.0), (int(2 * GIB * 0.9), 100.0), (3 * GIB, 20.0)]
+
+
+def test_what_a_compile_left_says_whether_it_ran_in_full(gate):
+    permits, clock, build = gate
+    job = build(HOLD_BYTES=str(48 * 2**20))
+    for module in ("A", "B"):
+        permits.sizes[module], permits.seconds[module] = 4 * GIB, 1000.0
+    permits.allow({"job": 8}, order=["job"], memory=64 * GIB, commit=64 * GIB)
+    wrote, failed = job.compile("A"), job.compile("B")
+    settle(permits, lambda: job.started(wrote) is not None and job.started(failed) is not None)
+    clock.now += 2.0
+    settle(permits, lambda: job.process(wrote).peak > 0 and job.process(failed).peak > 0)
+    clock.now += 3.0
+    job.end(wrote, wrote=True)
+    job.end(failed)
+    settle(permits, lambda: permits.demand()["job"].used == 0)
+    # A: five seconds against a thousand on record, and its compiled file is there.
+    assert 40 * 2**20 < permits.sizes["A"] < 200 * 2**20 and 3.0 <= permits.seconds["A"] <= 6.0
+    # B left none: a compile that failed, which moves nothing down.
+    assert (permits.sizes["B"], permits.seconds["B"]) == (4 * GIB, 1000.0)
+    state = permits._jobs["job"]
+    assert (state.failures, state.failed, state.ending, state.refusals) == (1, ["B"], False, 0)
+    # A build that did not ask for it is never ended for an error.
+    assert permits.built("job") is None
+
+
+def test_a_build_is_ended_some_time_after_its_first_failed_compile(gate):
+    permits, clock, build = gate
+    permits.compile_threads = 1
+    job = build(end_after_error=60.0)
+    permits.allow({"job": 2}, order=["job"], memory=64 * GIB, commit=64 * GIB)
+    sources = {name: job.compile(name) for name in ("A", "B", "C")}
+    settle(permits, lambda: job.started(sources["A"]) is not None and job.started(sources["B"]) is not None)
+    assert job.started(sources["C"]) is None
+    job.end(sources["A"])  # A fails: it leaves no compiled file.
+    # Until the time is up the build goes on as before: C takes the thread A gave back.
+    settle(permits, lambda: job.started(sources["C"]) is not None)
+    clock.now += 59.0
+    sources["D"] = job.compile("D")
+    for _ in range(3):
+        permits.step()
+    held = permits.demand()["job"]
+    assert (held.used, held.waiting) == (2, 1) and job.process(sources["D"]).refused is False
+    # Then every compile that waits is refused, and so is one that asks later: each ends as the
+    # gate ends a refused compile, having started no compiler.
+    spec = importlib.util.spec_from_file_location("lean_gate_for_test", GATE)
+    lean_gate = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(lean_gate)
+    assert lean_gate.REFUSED == permits_module.REFUSED
+    clock.now += 2.0
+    sources["E"] = job.compile("E")
+    for process in job.processes[3:]:
+        assert process.wait(timeout=30) == lean_gate.REFUSED_CODE
+    settle(permits, lambda: len(permits._jobs["job"].processes) == 2)
+    held = permits.demand()["job"]
+    assert (held.used, held.waiting, held.overdue) == (2, 0, 0)
+    assert job.started(sources["D"]) is None and job.started(sources["E"]) is None
+    # Those that run end by themselves, and their records count as any compile's.
+    job.end(sources["B"], wrote=True)
+    job.end(sources["C"], wrote=True)
+    settle(permits, lambda: permits.demand()["job"].used == 0)
+    assert permits.built("job") == {"after_seconds": 60.0, "failed": 1, "failed_modules": ["A"], "refused": 2}
+    # The job's next build starts anew.
+    permits.build("job", job.root / "scratch" / "permits", root=job.root / "slot", lean=job.lean)
+    state = permits._jobs["job"]
+    assert (state.grace, state.failed_at, state.failed, state.ending, state.refusals) == (None, None, [], False, 0)
+
+
+def test_a_compile_whose_output_is_not_known_never_counts_as_failed(gate):
+    permits, clock, build = gate
+    job = build(end_after_error=0.0)
+    # As a build whose directory the service was not told: no compile names a file it can read.
+    permits._jobs["job"].root = None
+    permits.allow({"job": 2}, order=["job"], memory=64 * GIB, commit=64 * GIB)
+    source = job.compile("A")
+    settle(permits, lambda: job.started(source) is not None)
+    job.end(source)
+    settle(permits, lambda: permits.demand()["job"].used == 0)
+    state = permits._jobs["job"]
+    assert (state.failures, state.failed_at, state.ending) == (0, None, False)
 
 
 def test_jobs_are_served_in_the_order_of_the_decision_from_one_budget(gate):

@@ -9,6 +9,11 @@ through `apiKeyHelper`, and sends nothing until the CLI reports that key as its 
 OpenAI profile's activation (`openai`) starts a gateway for the session (openai_gateway) that runs
 the CLI's requests on OpenAI with the profile's key; the CLI reaches it with a token of the
 session's own, read the same way.
+
+A decision (`decision`, with `outputSchema`) is a new session without any tool, whose system prompt
+is the instructions alone and whose answer is one JSON object of that schema: Claude Code takes
+the schema when it starts and reports the answer as its result's structured output, which the
+bridge passes on as the turn's final message.
 """
 from __future__ import annotations
 
@@ -39,8 +44,16 @@ WRITE_TOOLS = frozenset({"Write", "Edit", "MultiEdit", "NotebookEdit"})
 READ_TOOLS = ["Read", "Glob", "Grep"]
 WORK_TOOLS = ["Bash", "Read", "Write", "Edit", "Glob", "Grep", "TodoWrite"]
 DENIED_TOOLS = ["Agent", "Task", "AskUserQuestion", "Skill", "SlashCommand"]
+# The tool by which Claude Code asks the model for an answer of a given schema (--json-schema):
+# the only one a decision's session has.
+ANSWER_TOOL = "StructuredOutput"
 # TaskHub replies stay inline; their packets are far below this.
 RESULT_CHARS = 200000
+# How much of a command's output arrives inline. Past it Claude Code saves the output to a file of
+# the session and gives the path with a preview of 2,000 characters, as it does at 30,000 when
+# nothing is set. A worker looks again into most of the outputs saved a
+# little above a low limit and reads much of their text back with further calls.
+SHELL_OUTPUT_CHARACTERS = 20000
 API_BILLING_PREFIXES = ("ANTHROPIC_", "CLAUDE_CODE_USE_")
 API_BILLING_KEYS = frozenset({"AWS_BEARER_TOKEN_BEDROCK", "CLAUDECODE"})
 # Claude Code starts each Bash command's shell with stdin from a socket it never writes or
@@ -202,15 +215,18 @@ def _rule(tool: str, path: Path, *, tree: bool = False) -> str:
 
 
 def settings_for(*, workspace: Path, home: Path, allowed_domains: list[str],
-                 protected: Sequence[str] = (), api_key: Path | None = None) -> dict[str, Any]:
+                 protected: Sequence[str] = (), api_key: Path | None = None,
+                 decision: bool = False) -> dict[str, Any]:
     """Permission rules and the OS sandbox for one session; nothing is loaded from files.
     Nothing reads the sign-in, the `protected` paths (native_permissions.protected_reads) or an
     API key's directory. With `api_key`, Claude Code itself runs `cat` on that file for the key
-    whenever it needs one (outside the sandbox, which only its commands run in)."""
-    allow = [*READ_TOOLS, "TodoWrite", f"mcp__{SERVER}__taskhub_actions", f"mcp__{SERVER}__taskhub_call",
-             "Bash", _rule("Edit", workspace, tree=True)]
+    whenever it needs one (outside the sandbox, which only its commands run in). A `decision`
+    is allowed its answer and nothing else."""
+    allow = [ANSWER_TOOL] if decision else [
+        *READ_TOOLS, "TodoWrite", f"mcp__{SERVER}__taskhub_actions", f"mcp__{SERVER}__taskhub_call",
+        "Bash", _rule("Edit", workspace, tree=True)]
     network: dict[str, Any] = {"deniedDomains": list(LOCAL_HOSTS)}
-    if "*" in allowed_domains:
+    if "*" in allowed_domains and not decision:
         # A bare-* WebFetch rule pre-allows every host for sandboxed commands; the
         # WebFetch tool itself is not in the session's tool set.
         allow.append("WebFetch(domain:*)")
@@ -222,6 +238,7 @@ def settings_for(*, workspace: Path, home: Path, allowed_domains: list[str],
     helper = {"apiKeyHelper": "cat " + shlex.quote(str(api_key))} if api_key is not None else {}
     return {
         **helper,
+        "bashOutputMaxChars": SHELL_OUTPUT_CHARACTERS,
         "permissions": {
             "allow": allow,
             "deny": [*(_rule("Read", path, tree=path.is_dir()) for path in denied), *DENIED_TOOLS],
@@ -415,6 +432,8 @@ class Bridge:
         # On an OpenAI profile, the session's gateway (openai_gateway) and its token's directory.
         self.gateway: Any = None
         self.gateway_directory: Path | None = None
+        # A decision's session: no tools, and an answer of the schema it was started with.
+        self.decision = False
         self.client: Any = None
         self.session: dict[str, Any] | None = None
         self.record: dict[str, Any] | None = None
@@ -472,6 +491,12 @@ class Bridge:
         if api_key is not None and (not isinstance(api_key, str) or not Path(api_key).is_absolute()):
             raise BridgeError("apiKeyFile must name an API key file by its absolute path")
         self.api_key = Path(api_key) if api_key is not None else None
+        self.decision = params.get("decision") is True
+        if self.decision and (method != "thread/start" or params.get("tools")
+                              or not isinstance(params.get("outputSchema"), dict)):
+            raise BridgeError("A decision is a new session without tools that has its answer's schema")
+        if not self.decision and params.get("outputSchema") is not None:
+            raise BridgeError("Only a decision's session has an answer schema")
         workspace = Path(params["cwd"]).resolve()
         self.workspace, self.params = workspace, params
         now = int(time.time() * 1000)
@@ -562,7 +587,7 @@ class Bridge:
         protected =[path for path in params.get("denyRead") or [] if isinstance(path, str) and Path(path).is_absolute()]
         settings = settings_for(workspace=workspace, home=self.home,
                                 allowed_domains=list(params.get("allowedDomains") or []), protected=protected,
-                                api_key=self.api_key)
+                                api_key=self.api_key, decision=self.decision)
         options: dict[str, Any] = {
             "cwd": str(workspace), "tools": list(tools),
             "allowed_tools": [name for name in tools if name not in WRITE_TOOLS]
@@ -578,6 +603,11 @@ class Bridge:
             "stderr": self.stderr.append,
             **launch,
         }
+        if self.decision:
+            # No built-in tool and no TaskHub tool; the instructions are the whole system prompt.
+            options.update(tools=[], allowed_tools=[ANSWER_TOOL], mcp_servers={},
+                           system_prompt=params.get("instructions", ""),
+                           output_format={"type": "json_schema", "schema": params["outputSchema"]})
         if self._model():
             options["model"] = self._model()
         if params.get("effort"):
@@ -676,6 +706,8 @@ class Bridge:
         raw_input = data.get("tool_input")
         tool_input: dict[str, Any] = raw_input if isinstance(raw_input, dict) else {}
         prefix = f"mcp__{SERVER}__"
+        if self.decision:
+            return {} if name == ANSWER_TOOL else self._deny("A decision has no tools: give only its answer")
         if name.startswith(prefix):
             if tool_use_id:
                 self._calls.setdefault(self._call_key(name[len(prefix):], tool_input), deque()).append(tool_use_id)
@@ -913,6 +945,13 @@ class Bridge:
             write_session(self.home, self.record)
         await self._cost(turn, result)
         if result.subtype == "success" and not result.is_error:
+            answer = getattr(result, "structured_output", None)
+            if self.decision and answer is not None:
+                # The decision's answer, as the turn's final message: what the model wrote
+                # beside it, if anything, is not the answer.
+                await self._notify("item/completed", {"turnId": turn.id, "item": {
+                    "type": "agentMessage", "id": "answer-" + turn.id, "phase": "finalAnswer",
+                    "text": json.dumps(answer, ensure_ascii=False, separators=(",", ":"))}})
             return "completed", None
         detail = "; ".join(result.errors or []) or result.result or result.subtype
         error: dict[str, Any] = {"message": f"Claude Code ended the turn: {detail}"[:4000]}

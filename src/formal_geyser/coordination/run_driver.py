@@ -33,7 +33,7 @@ WAKE_COMMANDS = frozenset({
     "artifact.accept", "artifact.withdraw", "artifact.record_replacement", "review.accept", "review.reject",
     "task.set_priority", "task.set_pinned",
     "worker.recover", "worker.resume", "group.resume", "run.resume", "run.reconcile_usage", "interruption.import",
-    "validation.recover", "validation.retry", "integrator.retry",
+    "validation.recover", "validation.retry", "integrator.retry", "library.edit.cancel",
     "talk.send", "message.send", "message.request", "literature.request", "literature.register",
     "request.resolve", "message.delivery.resolve", "worker.resume_work", "task.resume_work",
     "task.invitation.update", "task.invitation.withdraw", "task.complete.declare",
@@ -107,6 +107,9 @@ class RunDriver:
             tasks.append(self.integration_reclaim_task)
         if self.archive_task is not None:
             tasks.append(self.archive_task)
+        edits = getattr(self.hub, "library_edit_tasks", None)
+        if edits is not None:
+            tasks.extend(edits())
         return tasks
 
     async def _startup_recovery(self) -> bool:
@@ -246,6 +249,7 @@ class RunDriver:
             self._reclaim_retired()
             self._reclaim_integration()
             self._archive_conversations()
+            self._tend_library_edits()
             for run_id in tuple(self.armed):
                 if self.driving(run_id):
                     continue
@@ -253,6 +257,16 @@ class RunDriver:
                     continue
                 # The pass reads the run's controls itself, and ends at once if it admits nothing.
                 self.queue(run_id)
+
+    def _tend_library_edits(self) -> None:
+        """Start the work of operator edits of the Library that is due (library_edit.py)."""
+        tend = getattr(self.hub, "tend_library_edits", None)
+        if tend is None:
+            return
+        try:
+            tend()
+        except Exception as error:
+            logger.warning("Library edit work deferred: %s: %s", type(error).__name__, str(error)[:300])
 
     def _reclaim_retired(self) -> None:
         """Start a background pass retiring long-idle workers and reclaiming retired workers' workspaces when one is due."""

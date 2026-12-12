@@ -5,7 +5,7 @@ const fs = require('node:fs');
 const path = require('node:path');
 const {test} = require('node:test');
 const vm = require('node:vm');
-const {ProjectSetupStore, AGENT_ROWS} = require('../../src/formal_geyser/coordination/dashboard.js');
+const {ProjectSetupStore, AGENT_ROWS, roleBackendSummary} = require('../../src/formal_geyser/coordination/dashboard.js');
 
 function deferred() {
   let resolve, reject;
@@ -396,7 +396,7 @@ function setupRenderer(store) {
   const el = id => { if (!nodes.has(id)) nodes.set(id, new Element('div')); return nodes.get(id); };
   el('setup-dialog').open = true;
   // No run yet: the Agents and sessions panel shows, its Worker · Codex row being the setup choice.
-  const context = vm.createContext({setupStore: store, el, node: (tag, text) => new Element(tag, text), data: {runs: []}, AGENT_ROWS});
+  const context = vm.createContext({setupStore: store, el, node: (tag, text) => new Element(tag, text), data: {runs: []}, AGENT_ROWS, roleBackendSummary});
   const first = source.indexOf('  function setupOptions('), last = source.indexOf('  async function finishSetup(', first);
   assert.ok(first >= 0 && last > first);
   vm.runInContext(source.slice(first, last), context);

@@ -8,6 +8,11 @@ model. Native Git, Elan, and a supported native Codex executable must be install
 uv run taskctl init ~/my-instance --domain lean --from-library ~/existing-library
 ```
 
+The first seed build runs before the dashboard is available. On `taskctl init --domain lean`,
+`--seed-replay` enables replay and `--no-seed-replay` disables it. The flag sets the applicable
+`[lean_service]` default in `project.toml` (`replay_initial` for a plain seed,
+`replay_adopted` with `--adopt-build`).
+
 Add `--lean-lock FILE` to name the instance's Lean environment (see
 [Baselines and the lock](#baselines-and-the-lock)); without it the lock beside the supplied
 sources is used, and else the default baseline.
@@ -90,8 +95,12 @@ is never loaded and nothing is written into its checkout, so the only code of a 
 that runs is the elaboration of the compiled sources (the environment is
 `trusted-code-only`, as for the Library's own sources). A module that Mathlib or an earlier
 package already provides is refused. The compiled closure is registered with the
-environment as one more prebuilt library, hashed file by file like Mathlib's, and a final
-check imports Mathlib and every root together.
+environment as one more prebuilt library, hashed file by file like Mathlib's. A final check
+imports Mathlib by itself, and then the roots of each package by themselves: a package's
+modules are each compiled against the Mathlib modules they import, and need not all import
+beside the whole of Mathlib, where two libraries may declare one name (weil-conjectures
+a25955c and Mathlib 56a0058 both declare `CategoryTheory.TwoSquare.GuitartExact.prod`). A
+Library module that imports two modules declaring one name is refused by the compiler.
 
 A package is not reviewed by being pinned. Its theorems reach the Library only through
 Library statements that use them, which are reviewed as any other, and the declaration
@@ -120,7 +129,9 @@ The files are one directory for each package, by its name:
   cost one copy for the whole instance, and they are neither reviewed nor compiled as
   Library modules;
 - in the public repository, when Git sync is configured, `external/<name>/` in the tree of
-  every published commit, beside the Library and `taskhub/`;
+  every published commit, beside the Library and `taskhub/`; the `lakefile.toml` published
+  with it declares the package as a library with the options of its pin, so that the tree
+  builds with Lake;
 - in the library of a core bundle, `external/<name>/` again, where an
   instance initialized from the bundle finds it.
 
@@ -141,10 +152,62 @@ at the top of its Library free, in every letter case: initialization refuses sou
 use it, and the sync refuses to publish a Library that does.
 
 The new instance records an existing supported Codex executable and its observed
-version. Automatic discovery prefers this application's optional local 0.167.2
+version. Automatic discovery prefers this application's optional local 0.177.3
 installation, then a supported executable on PATH. `--codex-executable PATH`
 selects an explicit installed executable. No Codex installation, application
 version change, global default change, or older-instance migration is performed.
+
+## Taking the outputs of an earlier build
+
+The check of the initial Library compiles every module of it. Where the same sources have just
+been compiled with the same toolchain and libraries, as at the end of a migration to another
+baseline, that is hours spent to learn nothing. Name the earlier build:
+
+```bash
+taskctl init ~/my-instance --domain lean --from-library ~/migrated-library --adopt-build ~/migrated-build
+taskctl --project ~/my-instance prepare --adopt-build ~/migrated-build     # an instance left unready
+```
+
+`--adopt-build` names a Lake project that holds its sources and its `.lake/build`; it may be given
+several times, and a module is taken from the first that qualifies. The instance's user must be
+able to read it. The check then builds the initial Library as always, in the Lean service, with
+one difference: for a module the earlier build compiled from the same source, the compiler is not
+run and the earlier outputs are put in place (`lake_adopt.py`). A module is taken only if
+
+- the earlier build's own record of it, the trace Lake keeps beside a module's outputs, is of a
+  compile, says nothing of `sorry`, and every output it names is there;
+- the source the earlier build has for the module equals the source to build byte for byte;
+- every project module it imports is taken from the same build.
+
+Any other module is compiled. Lake computes each module's input hash itself and records the
+outputs under it, in the slot and in the artifact cache, so the validations that follow find the
+Library built. After the build, the record Lake wrote for each module taken is compared with the
+earlier build's record of it: the compiler, the options, the arguments, the source, the outputs
+of the project modules it imports and its own outputs, each by Lake's hash on both sides. If one
+differs, outputs were taken that this build would not have produced: the check fails, nothing of
+the build is kept, and the instance stays unready.
+
+What the earlier compile said is not repeated: a warning of a module that is taken is not seen
+again. The earlier build must be one that Lake completed; `lake build --no-build` in it says so.
+
+The initialization record names the supplied builds in `adopted_builds`.
+
+## Kernel replay of the initial Library
+
+An initial Library built from source uses `replay_initial` (on by default). Supplying
+`--adopt-build` selects `replay_adopted` (off by default). In either case, a successful build
+that skips replay records `"kernel_replay": "deferred"` and saves the frozen snapshot ID and
+environment in `.task-based/initialization-replay.json`. Later checks with replay enabled
+cover the project modules they reach. To replay the whole initial Library, run
+
+```bash
+taskctl --project ~/my-instance replay-initial
+```
+
+This requests one official check of the frozen initial Library and can run while the instance
+works. If `replay_deferred` is off, the service explains the refusal before starting a job.
+The record reports a pass only with replay evidence for every module. If the Lean service is
+off, choose **Start Lean service to edit controls** in the Lean panel.
 
 ## One cache per instance
 

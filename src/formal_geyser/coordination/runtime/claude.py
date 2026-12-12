@@ -1,5 +1,6 @@
 """Claude Code workers through the pinned Agent SDK, billed to a Claude subscription, or on an
-API key profile to its Claude Console key.
+API key profile to its Claude Console key. A decision of the Dispatcher or the Waker runs the same
+way, as a session without tools whose answer is one JSON object of a given schema.
 
 Each activation starts ``claude_bridge`` as an owned process tree. The bridge speaks the
 app-server subset that CodexHarness already drives (turns, tool calls, usage, compaction,
@@ -152,8 +153,14 @@ class ClaudeHarness(CodexHarness):
         """Start a new session, or resume the worker's own session; sessions are never forked."""
         if self.host is not None:
             raise RuntimeError("Harness activations cannot be reopened")
-        if read_only or self._output_schema is not None:
-            raise RuntimeError("A Claude session is a worker's own session; decisions run on Codex")
+        # A decision: read-only, without tools, and with the schema of its answer, which Claude
+        # Code takes when it starts (set_turn_options before open). Nothing else is read-only.
+        decision = read_only
+        if decision and (self._output_schema is None or thread_id is not None or tools):
+            raise RuntimeError("A read-only Claude session is a decision: a new conversation without tools "
+                               "that has its answer's schema")
+        if self._output_schema is not None and not decision:
+            raise RuntimeError("Only a decision's Claude session has an answer schema")
         workspace = workspace.resolve()
         workspace.mkdir(parents=True, exist_ok=True)
         environment = self.process_environment()
@@ -188,6 +195,8 @@ class ClaudeHarness(CodexHarness):
                 "cliPath": self.config.executable, "cliVersion": self.config.cli_version,
                 "maxFrameBytes": self.config.max_frame_bytes,
             }
+            if decision:
+                params["decision"], params["outputSchema"] = True, self._output_schema
             if openai is not None:
                 params["openai"] = openai
             elif self.claude_api_key is not None:

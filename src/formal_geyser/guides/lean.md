@@ -2,11 +2,16 @@
 
 Definitions and statements must agree with their Markdown and cited original
 literature, and the Markdown claims no more than the Lean states or proves; explain
-the provenance of internal or derived content. Proof Markdown
+the mathematical origin of internal or derived content. Proof Markdown
 describes the implemented Lean proof, whose route may differ from the literature.
 Published mathematics has no artifact identity: find what you need in the current
 Library by its Lean names and import it. A proof proves a statement already in the
 Library, which its task names.
+
+Lean gives a `def` only the section `variable`s that its signature or body uses, so
+a statement silently loses an instance hypothesis that its body never mentions:
+write every hypothesis of a statement as a binder in its own signature and confirm
+the elaborated signature with `#check`.
 
 Compile and check with `lean_check`: Lean runs only in the project's Lean service,
 never in your shell, with the prepared environment in `paths`. Mathlib's sources

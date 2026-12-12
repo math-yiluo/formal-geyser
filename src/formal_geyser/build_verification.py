@@ -26,10 +26,13 @@ class BuildVerifier:
     """Validate only the narrow claim that frozen source modules compile in a pinned environment.
 
     `lane` is the Lean service lane: the Integrator's final tree goes first, beside running work.
+    With `names`, the service also reads the names of the built modules (details `names`), for the
+    Integrator's check of duplicate names (duplicate_names.judge_compiled).
     """
 
-    def __init__(self, *, lane: str = "official"):
+    def __init__(self, *, lane: str = "official", names: bool = False):
         self.lane = lane
+        self.names = names
 
     async def validate(self, hub, task: dict, artifact: dict) -> ValidationReport:
         try:
@@ -83,10 +86,13 @@ class BuildVerifier:
         checked = await lean_service.check(
             Path(hub.root), environment, hub.blobs, snapshot=snapshot, modules=all_modules, lane=self.lane,
             owner="integrator" if self.lane == "integrator" else artifact.get("producer") or "validation",
-            label=("Integrated Library " if self.lane == "integrator" else "Build candidate ") + artifact["id"])
+            label=("Integrated Library " if self.lane == "integrator" else "Build candidate ") + artifact["id"],
+            kernel_replay="replay_integrations" if self.lane == "integrator" else "replay_builds", names=self.names)
         failed = service_failure(checked, details, BUILD_POLICY)
         if failed is not None:
             return failed
+        if self.names:
+            details["names"] = checked.get("names")
         await ObjectRegistry(hub).get(payload.environment_artifact, "environment", approved=True)
         details["build_succeeded"] = True
         details["checked_modules"] = all_modules

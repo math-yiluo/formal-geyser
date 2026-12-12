@@ -215,7 +215,8 @@ async def test_task_outline_lists_work_tasks_once_and_counts_reviews_on_their_ta
     assert outline["root_task_id"] == root["id"]
     assert set(by_id) == {root["id"], other["id"]}  # The review is counted, not listed.
     assert candidate["review_task_id"] not in by_id and outline["review_count"] == 1
-    assert by_id[other["id"]]["reviews"] == {"total": 1, "open": 1, "accepted": 0, "changes": 0, "ended": 0}
+    assert by_id[other["id"]]["reviews"] == {"total": 1, "open": 1, "accepted": 0, "waived": 0, "changes": 0,
+                                             "ended": 0}
     assert by_id[root["id"]]["reviews"]["total"] == 0
     assert by_id[root["id"]]["parent"] is None and by_id[other["id"]]["parent"] is None
     assert [item["worker_id"] for item in by_id[other["id"]]["executors"]] == [author["worker_id"]]

@@ -42,7 +42,8 @@ def actor(attempt):
 @pytest.fixture
 async def case(tmp_path):
     clock = [10_000]
-    hub = await new_hub(tmp_path, config=ProjectConfig(), clock=lambda: clock[0])
+    # The two-worker mode, whose one-time recruitment these tests follow.
+    hub = await new_hub(tmp_path, config=ProjectConfig(team_mode="two-worker"), clock=lambda: clock[0])
     root = await command(hub, "task.publish", {"contract": {"title": "Task 0", "objective": "Satisfy the original goal."}})
     run = await command(hub, "run.start")
     yield hub, root, run, clock
@@ -224,7 +225,7 @@ async def test_a_reviewer_is_never_the_author_and_retires_after_its_review(case)
 
 
 @pytest.mark.asyncio
-async def test_completion_separate_gate_and_root_shutdown(case):
+async def test_completion_separate_gate_and_task_0_closes_like_any_task(case):
     hub, task, run, _ = case
     author = await hub.next_assignment(run["id"])
     candidate, _ = await review_candidate(hub, author, run)
@@ -235,7 +236,8 @@ async def test_completion_separate_gate_and_root_shutdown(case):
     assert await hub.next_assignment(run["id"]) is None
     await quiet(hub, author)
     assert (await hub.task(task["id"]))["state"] == "done"
-    assert (await hub.run(run["id"]))["state"] == "stopped"
+    # Task 0 closes as any task does: the run goes on.
+    assert (await hub.run(run["id"]))["state"] == "running"
 
 
 @pytest.mark.asyncio
@@ -449,30 +451,65 @@ async def test_controlled_first_turn_contribution_creates_one_recruitment_choice
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("submitted_before_shutdown", [False, True])
-async def test_root_shutdown_preserves_unfinished_worker_and_committed_submission(case, submitted_before_shutdown):
+@pytest.mark.parametrize("submitted", [False, True])
+async def test_task_0_completion_leaves_other_unfinished_work_running(case, submitted):
+    """Task 0's completion drains its own task alone: another worker's unfinished turn goes on
+    and continues in the same run."""
     hub, root, run, _ = case
     root_worker = await hub.next_assignment(run["id"])
     unfinished = await publish(hub, "Retain independent unfinished work")
     other = await claim(hub, unfinished, run)
     path = hub.workspace(other["worker_id"]) / "saved-progress.txt"
-    path.write_text("Unfinished original work survives shutdown.", encoding="utf-8")
+    path.write_text("Unfinished original work goes on.", encoding="utf-8")
     await command(hub, "worker.bind_session", {"worker_id": other["worker_id"], "thread_id": "retained-native-thread",
                   "codex_profile": hub.config.codex.model_dump(mode="json")}, RUNNER)
     accepted, _ = await review_candidate(hub, root_worker, run)
-    if submitted_before_shutdown:
+    if submitted:
         await command(hub, "artifact.submit", file_payload(hub, other, data={"pending": "retain exact submission"}), actor(other))
     await finish_ordinary(hub, root["id"], actor(root_worker), artifact_ids=[accepted["artifact_id"]])
     await quiet(hub, root_worker)
-    outcome = await quiet(hub, other)
-    assert (await hub.run(run["id"]))["state"] == "stopped"
-    assert (await hub.task(unfinished["id"]))["state"] != "done"
-    assert path.read_text(encoding="utf-8") == "Unfinished original work survives shutdown."
-    if submitted_before_shutdown:
+    assert (await hub.task(root["id"]))["state"] == "done"
+    assert (await hub.run(run["id"]))["state"] == "running"
+    stop = await hub.db.call(lambda c: c.execute(
+        "SELECT reason FROM attempt_stop_requests WHERE attempt_id=?", (other["id"],)).fetchone())
+    assert stop is None  # Task 0's completion asked no other turn to stop.
+    if submitted:
+        outcome = await quiet(hub, other)  # Its own submission drained its turn.
         assert outcome["directive"] == "verify"
         assert (await hub.artifact(outcome["artifact_id"]))["status"] == "staged"
-    resumed_run = await command(hub, "run.start")
-    await resolve_recruitment(hub, resumed_run["id"])
-    resumed = await hub.next_assignment(resumed_run["id"])
+    else:
+        await hub.ordinary_turn_completed(other["worker_id"], other["id"])
+    assert (await hub.task(unfinished["id"]))["state"] != "done"
+    assert path.read_text(encoding="utf-8") == "Unfinished original work goes on."
+    await resolve_recruitment(hub, run["id"])
+    resumed = await hub.next_assignment(run["id"])
     assert resumed["worker_id"] == other["worker_id"] and resumed["task_id"] == unfinished["id"]
     assert (await hub.worker(other["worker_id"]))["thread_id"] == "retained-native-thread"
+
+
+@pytest.mark.asyncio
+async def test_an_original_publisher_may_retire_its_task_from_a_message_turn(case):
+    hub, root, run, _ = case
+    await hub.next_assignment(run["id"])
+    task = await publish(hub, "Finish this independent task")
+    author = await claim(hub, task, run)
+    published = await command(hub, "task.publish", {"contract": {
+        "title": "A prerequisite no longer wanted", "objective": "Produce the prerequisite."}}, actor(author))
+    candidate, _ = await review_candidate(hub, author, run)
+    await finish_ordinary(hub, task["id"], actor(author), artifact_ids=[candidate["artifact_id"]])
+    await quiet(hub, author)
+    other = await publish(hub, "A task of the operator")
+    await hub.db.call(lambda c: hub._wake_for_message(c, author["worker_id"], "publisher-message"), write=True)
+    wake = await hub.next_assignment(run["id"])
+    assert wake["worker_id"] == author["worker_id"] and wake["execution_mode"] == "message_only"
+    # A task it did not publish is not its to retire, from a message turn or any other.
+    with pytest.raises(HubError) as forbidden:
+        await command(hub, "task.retire", {"task_id": other["id"], "revision": 1, "reason": "Not wanted."}, actor(wake))
+    assert forbidden.value.code == "MESSAGE_ONLY_AUTHORITY" and "retire" in forbidden.value.message
+    # Through the gateway, as the worker calls it: the message-only surface offers the operation.
+    retired = await WorkerRunner(hub, ScriptedHarness)._tool(wake, "message-thread", "taskhub_call", {
+        "operation": "retire_task", "arguments": {
+            "task_id": published["id"], "revision": 1, "reason": "Its target was proved under another task."}},
+        "retire-from-message")
+    assert retired["state"] == "retired"
+    assert (await hub.task(other["id"]))["state"] != "retired"

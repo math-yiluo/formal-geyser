@@ -19,6 +19,9 @@ candidate, not on the task:
   Markdown and the sources say, it lies on the task's route, and it claims no more than it
   contains. That the target is not in it is no defect. A candidate that claims to prove the
   target is held to the target.
+- A proof of a statement that is in the Library is judged as a proof of that statement:
+  exact target, no premise, sources. That its host task has another target, or that another
+  task was published for the statement, is no defect.
 - The contract's results bind: its objective, its constraints and its acceptance conditions.
   A list of prerequisites, a described route or a suggested order in the objective or the
   context says how the publisher expected the work to go. A proof of the exact target that
@@ -34,6 +37,19 @@ candidate, not on the task:
 - An operator's ruling quoted in the introduction settles the point it rules on. Verify it
   in the project's `correspondence` (a message with trusted `sender_role: "operator"` and
   the request it answers), or in `paths.operator_rulings`.
+- What the candidate adds or changes in Library files (Lean files with their docstrings and
+  comments, Markdown pages, notes, wiki pages) must be true and understandable without this
+  instance (`library-files.md`). Machine validation refuses worker, reviewer
+  and task numbers, ids of records and worker author lines in those lines; a candidate
+  validated before that check may still carry them. Reject such lines, and those that tell
+  the process (rounds, revisions, staging, reviews, deferrals, the Integrator, waits), who
+  owns a file or was asked for what, an agreement between workers in place of the fact about
+  the files, what the Library holds without the declaration that shows it, or what the Library
+  is waiting for ("currently missing", "not yet proved", "will be supplied by"). That a file
+  states a result and does not prove it is a fact about the file, and stays. Give the wording without it as the suggestion. A
+  contract clause that asks a Library file for authorship, owners, task numbers or
+  publication evidence is met by TaskHub's records and the introduction: never require it in
+  the file. Wording that was in a file before the candidate is not the candidate's to fix.
 
 Use `taskhub_actions(operation="review")` for the exact verdict schema and
 `taskhub_call(operation="review", arguments=...)` to submit. Acceptance requires
@@ -56,8 +72,8 @@ All reviewed contributions have source files to review and integrate, including
 public wiki and supporting notes. There is one independent reviewer per candidate,
 and authorship excludes self-review. Review is based on the candidate, Library,
 wiki, original literature and task conditions. You may read project notes and ask
-other workers; a reply arrives as a message turn, where `resume_work` continues the
-review, and it never supplies independent approval. Public drafts and DAGs may help
+other workers a `question` with `talk_send`, pausing on its answer
+(`{"answers": ["<question id>"]}`); an answer never supplies independent approval. Public drafts and DAGs may help
 orientation but do not establish accepted results. You may maintain the shared
 planning DAGs; those edits need no extra review and grant no acceptance.
 

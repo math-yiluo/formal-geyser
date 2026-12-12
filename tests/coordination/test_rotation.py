@@ -183,6 +183,16 @@ async def test_a_conversation_idle_past_the_limit_continues_in_a_new_one(project
     assert prompt["rotation"]["handoff"] == handoff_path(task_id)
     assert prompt["rotation"]["state"] == f".private/tasks/{task_id}/state.md"
     assert prompt["instruction"].startswith("This task continues from an earlier conversation of yours")
+    # The start does not tell a conversation to read the files its handoff names, to recompile or
+    # to inspect its candidates: it starts from its two memory files and opens anything else in part.
+    assert "Start from two files: rotation.handoff, your own handoff file, and rotation.state" in prompt["instruction"]
+    # Printed by one command the two files can pass the size at which a Claude conversation
+    # receives a saved file's path in place of the text.
+    assert "Read each whole in a call of its own, not both by one command." in prompt["instruction"]
+    assert "Then take up the handoff's Next step at once." in prompt["instruction"]
+    assert "open only the part the step at hand needs, by a search or a line range" in prompt["instruction"]
+    assert "not as a first round" in prompt["instruction"]
+    assert not any(old in prompt["instruction"] for old in ("recompile the modules", "inspect the candidates"))
     state = (hub.workspace(worker_id) / prompt["rotation"]["state"]).read_text(encoding="utf-8")
     assert state.startswith("# State of task: Valuation bound") and "the conversation had been idle" in state
     [rotation] = await rotations(hub)
@@ -332,6 +342,9 @@ async def test_aggressive_mode_reminds_then_rotates_once_the_handoff_is_ready(pr
     worker_id, task_id = first["worker_id"], first["task_id"]
     notice = harness.results[0]["rotation_notice"]
     assert "past 100000 tokens" in notice and handoff_path(task_id) in notice
+    # The handoff is asked for in the form the new conversation can act on without the files.
+    assert ("make its Next step exact (the file, the declaration or line range to continue at, what to do "
+            "there, whether the file compiles now)") in notice
     thread = (await hub.worker(worker_id))["thread_id"]
     [requested] = await rotations(hub)
     assert (requested["state"], requested["repairs"], requested["context_tokens"]) == ("requested", 1, 125_000)
@@ -557,7 +570,9 @@ async def test_a_conservative_worker_is_not_reminded_and_a_parked_or_unsettled_t
 
 async def test_an_unsettled_delivery_keeps_an_idle_worker_out_of_assignment(project):
     hub, run, _ = project
-    await activate(hub, run)
+    first, _ = await activate(hub, run)
+    # Its task goes on (no first-turn decision holds it in the single-worker mode): not idle.
+    assert (await hub.next_assignment(run["id"]))["worker_id"] == first["worker_id"]
     idle = await idle_worker(hub, run, "Earlier task")
     await hub.db.call(lambda c: c.execute(
         "INSERT INTO message_delivery_holds VALUES('peer','delivery-2',?,?,NULL,NULL,'uncertain',NULL,1)",

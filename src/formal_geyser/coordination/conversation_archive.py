@@ -33,22 +33,37 @@ _ID = 36  # A conversation id: a UUID in its text form.
 
 
 def bound_conversations(c) -> set[str]:
-    """Every conversation TaskHub may still open: bound to a worker, a turn not yet ended, a parked
-    interruption, a live rotation (both its old and its new one) or a decision not yet completed."""
+    """Every conversation TaskHub may still open: bound to a worker that is not retired, a turn not
+    yet ended, a parked interruption, a live rotation of a worker that is not retired (both its old
+    and its new one) or a decision not yet completed.
+
+    A retired worker is never run again, and a question about its finished work begins a new
+    conversation from its report, so the conversation it keeps bound and a rotation it left
+    unfinished hold nothing open."""
     found: set[str] = set()
-    for sql in ("SELECT thread_id FROM workers WHERE thread_id IS NOT NULL",
-                "SELECT thread_id FROM turn_intents WHERE thread_id IS NOT NULL AND state IN "
-                "('prepared','sending','bound','uncertain')",
-                "SELECT thread_id FROM interruption_checkpoints WHERE state='parked'",
-                "SELECT thread_id FROM rotations WHERE state IN ('requested','ready','started')",
-                "SELECT new_thread_id FROM rotations WHERE new_thread_id IS NOT NULL AND state IN "
-                "('requested','ready','started')",
-                "SELECT thread_id FROM helper_intents WHERE thread_id IS NOT NULL AND state NOT IN "
-                "('completed','cancelled','failed')"):
-        try:
-            found.update(row[0] for row in c.execute(sql) if row[0])
-        except sqlite3.OperationalError:
-            continue  # A table this project's schema lacks.
+    live = "state IN ('requested','ready','started')"
+    kept = "(worker_id IS NULL OR worker_id NOT IN (SELECT id FROM workers WHERE state='retired'))"
+    # Each query with the one to fall back on when a ledger lacks a column it names.
+    for sql, plain in (
+            ("SELECT thread_id FROM workers WHERE thread_id IS NOT NULL AND state<>'retired'",
+             "SELECT thread_id FROM workers WHERE thread_id IS NOT NULL"),
+            ("SELECT thread_id FROM turn_intents WHERE thread_id IS NOT NULL AND state IN "
+             "('prepared','sending','bound','uncertain')", None),
+            ("SELECT thread_id FROM interruption_checkpoints WHERE state='parked'", None),
+            (f"SELECT thread_id FROM rotations WHERE {live} AND {kept}",
+             f"SELECT thread_id FROM rotations WHERE {live}"),
+            (f"SELECT new_thread_id FROM rotations WHERE new_thread_id IS NOT NULL AND {live} AND {kept}",
+             f"SELECT new_thread_id FROM rotations WHERE new_thread_id IS NOT NULL AND {live}"),
+            ("SELECT thread_id FROM helper_intents WHERE thread_id IS NOT NULL AND state NOT IN "
+             "('completed','cancelled','failed')", None)):
+        for query in (sql, plain):
+            if query is None:
+                break
+            try:
+                found.update(row[0] for row in c.execute(query) if row[0])
+                break
+            except sqlite3.OperationalError:
+                continue  # A table or a column an older or smaller project lacks.
     return found
 
 

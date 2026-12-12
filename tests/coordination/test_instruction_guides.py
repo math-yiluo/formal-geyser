@@ -65,19 +65,24 @@ def confirm_prompt(store, prepared):
     })
 
 
+# The on-demand guides on one subject each. "Library files" and "Without the operator" are guides
+# of their own, so that a worker opens one subject and not the whole operations guide.
+SUBJECTS = ("shared-dags.md", "library-files.md", "without-the-operator.md")
+
+
 def digests(guidance):
     return [*guidance["files"].values(), *guidance["optional_files"].values()]
 
 
 @pytest.mark.parametrize("plugin,review,required,optional", [
-    (GeneralPlugin(), False, {"worker.md"}, {"shared-dags.md", "worker-operations.md"}),
+    (GeneralPlugin(), False, {"worker.md"}, {*SUBJECTS, "worker-operations.md"}),
     (GeneralPlugin(), True, {"worker.md", "review.md"},
-     {"shared-dags.md", "worker-operations.md", "review-operations.md"}),
+     {*SUBJECTS, "worker-operations.md", "review-operations.md"}),
     (LeanPlugin(), False, {"worker.md", "lean.md"},
-     {"shared-dags.md", "worker-operations.md", "lean-operations.md"}),
+     {*SUBJECTS, "worker-operations.md", "lean-operations.md"}),
     # A reviewer has its own Lean note, not the authoring guide.
     (LeanPlugin(), True, {"worker.md", "review.md", "lean-review.md"},
-     {"shared-dags.md", "worker-operations.md", "review-operations.md",
+     {*SUBJECTS, "worker-operations.md", "review-operations.md",
       "lean-operations.md", "lean-review-operations.md"}),
 ])
 def test_packaged_guides_are_exact_native_and_scoped_files(tmp_path, plugin, review, required, optional):
@@ -122,8 +127,10 @@ def test_packaged_guides_are_exact_native_and_scoped_files(tmp_path, plugin, rev
     assert set(reading["on_demand"]) == {f"{GUIDE_DIRECTORY}/{name}" for name in optional}
     assert set(reading) == {"on_demand", "instruction"}
     assert not any(sha in json.dumps(reading) for sha in versions.values())
-    # A reviewer also has the rule on what a candidate owes.
-    assert sum(len(source[name]) for name in required) < (8500 if review else 4500)
+    # A reviewer also has the rule on what a candidate owes. Every role that writes or reviews
+    # Library files also has the rule on what they may say. The two Lean guides also say that a
+    # definition takes only the section variables it uses.
+    assert sum(len(source[name]) for name in required) < (9800 if review else 5400)
     for name, text in source.items():
         for target in re.findall(r"\]\(([^)]+\.md)\)", text):
             assert target in source, f"{name} links to an unavailable guide: {target}"
@@ -138,6 +145,8 @@ def test_core_and_domain_sources_are_reloaded_and_only_changed_copies_are_writte
     graph.write_text("# Shared DAGs\nCheck before saving.\n", encoding="utf-8", newline="")
     (sources / "worker-operations.md").write_text(
         "# Worker operations\nRead only when needed.\n", encoding="utf-8", newline="")
+    for subject in ("library-files.md", "without-the-operator.md"):
+        (sources / subject).write_text("# One subject\nRead when it comes up.\n", encoding="utf-8", newline="")
     domain = tmp_path / "domain.md"
     domain.write_text("# Original domain\nSynthetic α guidance.\n", encoding="utf-8", newline="")
     monkeypatch.setattr(module, "__file__", str(sources.parent / "instructions.py"))
@@ -153,8 +162,8 @@ def test_core_and_domain_sources_are_reloaded_and_only_changed_copies_are_writte
     monkeypatch.setattr(ScopedFiles, "write", write)
     workspace = tmp_path / "workspace"
     first = prepare_guidance(workspace, plugin, review=False, context_epoch=1)
-    assert set(writes) == {f"{GUIDE_DIRECTORY}/worker.md", f"{GUIDE_DIRECTORY}/domain.md",
-                           f"{GUIDE_DIRECTORY}/shared-dags.md", f"{GUIDE_DIRECTORY}/worker-operations.md"}
+    assert set(writes) == {f"{GUIDE_DIRECTORY}/{name}" for name in (
+        "worker.md", "domain.md", "worker-operations.md", *SUBJECTS)}
     writes.clear()
     assert prepare_guidance(workspace, plugin, review=False, context_epoch=1) == first
     assert not writes
@@ -200,7 +209,8 @@ def test_guides_preserve_user_files_and_stay_out_of_submission_snapshot(tmp_path
 @pytest.mark.parametrize("name", [
     "../escape.md", "sub/guide.md", r"sub\guide.md", "/absolute.md", "C:/outside.md",
     "alternate:stream.md", "guide.txt", "guide.md\x00", "guide.md\n", "UPPER.md",
-    "worker.md", "review.md", "worker-operations.md", "shared-dags.md",
+    "worker.md", "review.md", "worker-operations.md", "shared-dags.md", "library-files.md",
+    "without-the-operator.md",
     "con.md", "nul.md", "com1.md", "lpt9.md", 5,
 ])
 def test_domain_guides_reject_unsafe_or_reserved_names_before_writing(tmp_path, name):
@@ -496,11 +506,13 @@ def test_worker_turn_and_resume_contracts_distinguish_runtime_state_from_task_re
     operations = " ".join(guides["worker-operations.md"].split())
     shared = " ".join(WORKER_INSTRUCTIONS.split())
     # Every role's shared instructions: collect results before a turn ends, and wait by pausing,
-    # with a predicate for an event that has one and without one for a peer's reply.
+    # with a predicate naming what ends the wait (a pause without one is refused).
     assert "you MUST wait for and collect the terminal result" in shared
     assert "every command, tool call, and background operation you started" in shared
     assert "A normal turn end starts the next turn at once, so never wait by ending turns" in shared
-    assert "without one for a peer's reply" in shared and "The Integrator defers instead of pausing" in shared
+    assert "with a predicate naming what ends the wait" in shared and "without one" not in shared
+    assert "a worker's to your question, the operator's to your request" in shared
+    assert "The Integrator defers instead of pausing" in shared
     assert '"external_response_id": "<request id>"' in operations
     assert '"validations": ["<candidate id>"]' in operations
     assert "Running processes do not survive a turn" in primer
@@ -511,10 +523,12 @@ def test_worker_turn_and_resume_contracts_distinguish_runtime_state_from_task_re
     assert "of a large result's `parts`, read those you need" in primer
     assert "Essential guidance" in primer and "Reference notes only as needed" in primer
     assert 'Only trusted `sender_role: "operator"` identifies human authority' in primer
-    assert "Every turn reconstructs the runtime" in operations
-    assert "Never leave compilation running for the next turn" in operations
-    assert "forced interruption or user pause" in operations
-    assert "Turns and Lean checks have no time limit" in operations
+    # The turn-end and recovery rules are standing (the shared instructions and the worker
+    # guide, above); the operations reference, read on demand, does not repeat them.
+    assert "The runtime closes all execution at each turn end" in shared
+    assert "never invent a terminal result" in primer
+    assert "## Runtime recovery" not in guides["worker-operations.md"]
+    assert "Turns and Lean checks have no time limit" not in operations
     assert "The network is open to any site" in operations and "PyMuPDF (`fitz`)" in operations
     assert "with `render` also saves the pages as images" in operations
     # Backend-specific wording stays out of the shared guides.
@@ -600,6 +614,91 @@ def test_new_note_guidance_requires_source_files_and_universal_publication(tmp_p
     review = " ".join(guide_texts(GeneralPlugin(), review=True)["review-operations.md"].split())
     assert "reviewed contributions have source files to review and integrate" in review
     assert "shared planning DAGs" in review and "need no extra review" in review
+
+
+def test_every_role_that_writes_or_judges_library_files_is_told_what_they_may_say(tmp_path):
+    """A Library file names no worker, task or id of the instance and carries no author line: the
+    guides of every role that writes or judges such files say so."""
+    from formal_geyser.coordination.runtime.operation_reference import prepare_operation_reference
+
+    def flat(text):
+        return " ".join(text.split())
+    work = {name: flat(text) for name, text in guide_texts(LeanPlugin(), review=False).items()}
+    review = {name: flat(text) for name, text in guide_texts(LeanPlugin(), review=True).items()}
+    integrator = {name: flat(text) for name, text in
+                  guide_texts(LeanPlugin(), review=False, worker_kind="integrator").items()}
+    # Every role's standing instructions scope its name to coordination.
+    assert "in coordination (messages, coauthors), never in Library files" in flat(WORKER_INSTRUCTIONS)
+    # Writers have the rule in a required guide, with an example and where the rest goes; reviewers
+    # have the same worker guide.
+    primer = work["worker.md"]
+    assert primer == review["worker.md"]
+    assert "outlive this instance" in primer and 'never "Worker 36\'s module `X` proves"' in primer
+    assert "no authors (no author lines)" in primer and "state what the Library holds only as you checked it" in primer
+    assert "such things go in introductions, messages, handoffs and drafts" in primer
+    # The whole rule is a guide of its own, which the worker guide says to read before writing a
+    # Library file; reviewers have the same one.
+    assert "Read `.private/instructions/library-files.md` before you write a Library file" in primer
+    rule = work["library-files.md"]
+    assert rule == review["library-files.md"] and rule.startswith("# Library files")
+    for phrase in ("So `Author: Worker 1747.` goes.",
+                   '"The module `Foo` proves the converse; `Bar` proves the forward direction."',
+                   "Credit to people and to published sources", "the planning DAGs",
+                   '"Modified in <name of the Library>, 14 November 2026: extract ..."',
+                   "Library by its name, as the notices already in the Library write it",
+                   "Progress records and ledgers of tasks, owners and evidence belong there, never in `notes/`",
+                   "lines that were already in a file you edit are not judged",
+                   "say what the file itself does not contain"):
+        assert phrase in rule, phrase
+    assert "is met by TaskHub's records and the introduction, never in the file" in work[
+        "without-the-operator.md"]
+    operations = work["worker-operations.md"]
+    assert "## Library files" not in operations and "## Without the operator" not in operations
+    for phrase in ("`library-files.md` (what a Library file may say; read it before you write one)",
+                   "never for Library files that record the work",
+                   "the pairs become Library files, so remove that from the copies",
+                   "Authorship is TaskHub's record of the candidate, never a line or credit in its files",
+                   "never in Library files (`library-files.md`)"):
+        assert phrase in operations, phrase
+    # What asked for the habit is gone.
+    for phrase in ("Preserve original identifiers in source files", "retaining the original authorship",
+                   "Use worker names with peers and in coauthor lists"):
+        assert phrase not in operations
+    assert "the mathematical origin of internal or derived content" in work["lean.md"]
+    # A definition takes only the section variables it uses: writer and reviewer are told.
+    assert "a statement silently loses an instance hypothesis that its body never" in work[
+        "lean.md"]
+    assert "not which task or worker produced it" in work["lean-operations.md"]
+    assert "they name modules, declarations, results and sources, and nothing of this instance" in work[
+        "lean-operations.md"]
+    # Reviewers reject it and never require it; the Integrator corrects what validation lists.
+    assert "Reject a candidate whose added or changed lines in Library files speak of this instance" in review[
+        "review.md"]
+    # The writer's rule and the reviewer's ground agree on what a file may say is missing.
+    assert "say what the file itself does not contain" in rule
+    assert "is a fact about the file, and stays" in review["review-operations.md"]
+    assert "never require it in the file" in review["review-operations.md"]
+    assert "for worker and task numbers, ids and author lines" in review["lean-review.md"]
+    assert "an instance hypothesis written in a `variable` line may be absent" in review[
+        "lean-review.md"]
+    assert "nothing they could only read with this instance's records" in review["lean-review-operations.md"]
+    assert "Do not write into them what you did to them" in integrator["integrator.md"]
+    assert "keep the mathematics and drop the reference" in integrator["integrator.md"]
+    assert "(`details.instance_wording`)" in integrator["integrator-operations.md"]
+    # The submission and operation references, the starter README and the operations' descriptions.
+    paths = prepare_reference(tmp_path)
+    submission = flat((tmp_path / paths["submission_guide"]).read_text(encoding="utf-8"))
+    assert "the Lean file and its Markdown carry no author line and no credit to a worker" in submission
+    assert "A public note and its README entry are Library files" in submission
+    notes = flat((tmp_path / prepare_operation_reference(tmp_path)["operation_guide"]).read_text(encoding="utf-8"))
+    assert "they name no worker, task or request and keep no record of a task's progress" in notes
+    starter = flat((Path(formal_geyser.__file__).parent / "coordination" / "knowledge-readme.md").read_text(
+        encoding="utf-8"))
+    assert "never workers, tasks or the process" in starter
+    described = {tool["name"]: tool["description"] for tool in operation_tools()}
+    assert "its files name no worker or task" in described["taskhub_stage"]
+    assert "they name no worker, task or request and keep no progress record" in described["taskhub_wiki_submit"]
+    assert "files copied from it into the Library may not" in described["taskhub_draft_update"]
 
 
 REMOVED_FORMAT_NAMES = ("source_artifact", "source_version", "binding_artifact", "statement-binding",

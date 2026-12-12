@@ -83,7 +83,7 @@ def fake_server(tmp_path: Path, **changes):
     script = tmp_path / "catalog_peer.py"
     script.write_text(FAKE_SERVER, encoding="utf-8")
     plan = {
-        "initialize": {"userAgent": "Codex Desktop/0.167.2 (synthetic peer)"},
+        "initialize": {"userAgent": "Codex Desktop/0.177.3 (synthetic peer)"},
         "account": {"account": {"type": "synthetic-auth"}, "requiresOpenaiAuth": True},
         "pages": [{"data": [model_record()], "nextCursor": None}],
         **changes,
@@ -95,7 +95,7 @@ def fake_server(tmp_path: Path, **changes):
 
 
 def config(**changes):
-    return CodexConfig(version="0.167.2", stop_grace_seconds=0.2, **changes)
+    return CodexConfig(version="0.177.3", stop_grace_seconds=0.2, **changes)
 
 
 def requests(log):
@@ -211,8 +211,20 @@ async def test_uses_harness_launch_command_and_profile_environment(tmp_path, mon
     assert environment["CODEX_HOME"] == environment["CODEX_SQLITE_HOME"] == settings.home
 
 
+async def test_with_an_account_the_session_signs_in_from_its_directory(tmp_path, transports):
+    environment_path = tmp_path / "environment.json"
+    command, _ = fake_server(tmp_path, environment_file=str(environment_path))
+    home, profile = tmp_path / "home", tmp_path / "home" / "profiles" / "second"
+    profile.mkdir(parents=True)
+    await discover_models(config(home=str(home)), tmp_path, command=command,
+                          account={"name": "second", "home": str(profile)})
+    environment = json.loads(environment_path.read_text(encoding="utf-8"))
+    assert environment["CODEX_HOME"] == str(profile.resolve())
+    assert environment["CODEX_SQLITE_HOME"] == str(home.resolve())
+
+
 @pytest.mark.parametrize("initialized", [
-    None, {}, {"userAgent": False}, {"userAgent": "Codex/0.167.21"},
+    None, {}, {"userAgent": False}, {"userAgent": "Codex/0.177.31"},
     {"userAgent": "Codex/0.144.6"}, {"userAgent": "synthetic-account-secret"},
 ])
 async def test_rejects_unaudited_or_missing_version_before_catalog_calls(tmp_path, transports, initialized):

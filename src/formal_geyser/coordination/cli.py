@@ -60,6 +60,8 @@ backend_app = typer.Typer(no_args_is_help=True,
                           help="Choose Codex or Claude for the workers created next, and the decision model.")
 repository_app = typer.Typer(no_args_is_help=True, help="Manage the review publication repository.")
 sync_app = typer.Typer(no_args_is_help=True, help="Publish reviewed source and shared TaskHub state through optional Git sync.")
+store_app = typer.Typer(no_args_is_help=True, help=(
+    "The content store's tree manifests: stored whole, or packed as differences (tree_blobs)."))
 app.add_typer(tasks_app, name="tasks")
 app.add_typer(workers_app, name="workers")
 app.add_typer(continuations_app, name="continuations")
@@ -73,6 +75,11 @@ app.add_typer(run_app, name="run")
 app.add_typer(backend_app, name="backend")
 app.add_typer(repository_app, name="repository")
 app.add_typer(sync_app, name="sync")
+app.add_typer(store_app, name="store")
+library_edit_app = typer.Typer(no_args_is_help=True, help=(
+    "Operator edits of the Library from outside the task pipeline: a change set against a base commit, "
+    "checked against the head and published through the Integrator's door (docs/library-edits.md)."))
+library_app.add_typer(library_edit_app, name="edit")
 
 
 @dataclass
@@ -217,6 +224,11 @@ def _command(
     return asyncio.run(_local(settings, execute))
 
 
+ADOPT_BUILD_HELP = ("A Lake project already built from the same sources with the same toolchain and libraries: "
+                    "the modules of the initial Library that it compiled from the same source are taken from "
+                    "its .lake/build. Kernel replay is deferred by default. May be given several times.")
+
+
 @app.command()
 def init(
     ctx: typer.Context,
@@ -240,19 +252,31 @@ def init(
         "--lean-lock", help="A lean-environment.lock.json naming the Lean/Mathlib baseline and any pinned packages "
                             "of a new Lean instance; by default the one in --from-library, else the default baseline.")
     ] = None,
+    adopt_build: Annotated[list[Path] | None, typer.Option(
+        "--adopt-build", help=ADOPT_BUILD_HELP)
+    ] = None,
+    seed_replay: Annotated[bool | None, typer.Option(
+        "--seed-replay/--no-seed-replay", help="Replay the initial Library through the kernel. "
+        "Defaults to on for a source build and off with --adopt-build.")
+    ] = None,
 ):
     """Create an instance; Lean instances also prepare their pinned shared dependencies."""
     def create():
         root = (directory or ctx.obj.root).resolve()
         load_plugin(domain)
-        if (from_library is not None or lean_lock is not None) and domain != "lean":
-            raise ValueError("--from-library and --lean-lock require --domain lean")
+        if (from_library is not None or lean_lock is not None or adopt_build) and domain != "lean":
+            raise ValueError("--from-library, --lean-lock and --adopt-build require --domain lean")
+        if seed_replay is not None and domain != "lean":
+            raise ValueError("--seed-replay and --no-seed-replay require --domain lean")
+        adopt: list[Path] = []
         if domain == "lean":
             # Before anything is created: an unusable lock leaves no half-made instance behind.
             from formal_geyser.bootstrap import seed_lock
+            from formal_geyser.lake_adopt import check_projects
 
             seed_lock(from_library.expanduser().resolve() if from_library is not None else None,
                       lean_lock.expanduser().resolve() if lean_lock is not None else None)
+            adopt = check_projects(adopt_build or [])
         codex_config = CodexConfig(home=str(codex_home) if codex_home is not None else None)
         if domain == "lean":
             from formal_geyser.bootstrap_codex import select_bootstrap_codex
@@ -261,16 +285,22 @@ def init(
             codex_config = codex_config.model_copy(update={"executable": executable, "version": version})
         elif codex_executable is not None:
             raise ValueError("--codex-executable on init requires --domain lean")
-        target = initialize(root, ProjectConfig(name=name, domain=domain,
+        config = ProjectConfig(name=name, domain=domain,
             repository=RepositoryConfig(enabled=domain == "lean" or repository or github_sync is not None),
             sync=GitSyncConfig(enabled=github_sync is not None, remote=github_sync),
-            codex=codex_config))
+            codex=codex_config)
+        if seed_replay is not None:
+            if adopt:
+                config.lean_service.replay_adopted = seed_replay
+            else:
+                config.lean_service.replay_initial = seed_replay
+        target = initialize(root, config)
         result: dict[str, Any] = {"project": str(target), "domain": domain}
         if domain == "lean":
             from formal_geyser.bootstrap import prepare_project
 
             async def prepare(hub):
-                return await prepare_project(hub, from_library=from_library, lean_lock=lean_lock,
+                return await prepare_project(hub, from_library=from_library, lean_lock=lean_lock, adopt=adopt,
                     progress=lambda message: typer.echo(message, err=True))
             try:
                 result["initialization"] = asyncio.run(_local(Settings(root), prepare))
@@ -285,6 +315,72 @@ def init(
         return result
 
     _emit(_perform(create))
+
+
+def _content_store(ctx: typer.Context):
+    """The project's content store, opened on its directory: these commands take no project lock
+    and may run beside the service."""
+    from .storage import BlobStore
+
+    root = ctx.obj.root / ".task-based" / "objects" / "sha256"
+    if not root.is_dir():
+        raise ValueError(f"No content store at {root}")
+    return BlobStore(root)
+
+
+def _store_progress(counts: dict[str, int]) -> None:
+    typer.echo(json.dumps(counts, ensure_ascii=False), err=True)
+
+
+@store_app.command("status")
+def store_status(ctx: typer.Context):
+    """Whether the store packs the manifests it writes, and what it holds in each form. Reads
+    only; it stats every blob of the store."""
+    _emit(_perform(lambda: _content_store(ctx).packing_status()))
+
+
+@store_app.command("packing")
+def store_packing(
+    ctx: typer.Context,
+    state: Annotated[str, typer.Argument(help="on or off.")],
+):
+    """Turn the packing of newly written manifests on or off. Turn it on only when every process
+    that reads the store runs code that reads packed manifests: the service, its bookkeeping
+    processes and the Lean service, all started from this code. Takes effect at once, without a
+    restart."""
+    from . import tree_blobs
+
+    def change():
+        if state not in ("on", "off"):
+            raise ValueError("State must be on or off")
+        store = _content_store(ctx)
+        tree_blobs.set_packing(store.root, state == "on")
+        return {"packing": tree_blobs.packing(store.root)}
+
+    _emit(_perform(change))
+
+
+@store_app.command("pack")
+def store_pack(
+    ctx: typer.Context,
+    limit: Annotated[int | None, typer.Option(min=1, help="Stop after this many manifests.")] = None,
+    seconds: Annotated[float | None, typer.Option(min=1, help="Stop after this many seconds.")] = None,
+):
+    """Pack the manifests that are stored whole, the oldest first; a later run goes on where this
+    one stopped. Each plain file is removed only after its packed file was read back. The same
+    condition as for `store packing on`."""
+    _emit(_perform(lambda: _content_store(ctx).pack_stored(limit=limit, seconds=seconds, report=_store_progress)))
+
+
+@store_app.command("unpack")
+def store_unpack(
+    ctx: typer.Context,
+    limit: Annotated[int | None, typer.Option(min=1, help="Stop after this many manifests.")] = None,
+    seconds: Annotated[float | None, typer.Option(min=1, help="Stop after this many seconds.")] = None,
+):
+    """Store the packed manifests whole again, for a return to code that does not read them.
+    Refused while packing is on. Needs the manifests' full bytes of free space (`store status`)."""
+    _emit(_perform(lambda: _content_store(ctx).unpack_stored(limit=limit, seconds=seconds, report=_store_progress)))
 
 
 @app.command("export-core")
@@ -370,6 +466,9 @@ def prepare_instance(
     lean_lock: Annotated[Path | None, typer.Option(
         "--lean-lock", help="The Lean environment lock, only before the initial Library is frozen.")
     ] = None,
+    adopt_build: Annotated[list[Path] | None, typer.Option(
+        "--adopt-build", help=ADOPT_BUILD_HELP)
+    ] = None,
 ):
     """Finish or verify pinned Lean initialization while the local service is stopped."""
     def prepare():
@@ -379,9 +478,23 @@ def prepare_instance(
 
         async def run(hub):
             return await prepare_project(hub, from_library=from_library, lean_lock=lean_lock,
-                progress=lambda message: typer.echo(message, err=True))
+                adopt=adopt_build or [], progress=lambda message: typer.echo(message, err=True))
         return asyncio.run(_local(ctx.obj, run))
     _emit(_perform(prepare))
+
+
+@app.command("replay-initial")
+def replay_initial_library(ctx: typer.Context):
+    """Replay the initial Library of an instance whose initial check deferred kernel replay.
+
+    One official check in the instance's Lean service; it may run while the instance works."""
+    def replay():
+        if ctx.obj.url:
+            raise ValueError("Replay from the machine of the instance; --url is not supported")
+        from formal_geyser.bootstrap import replay_initial
+
+        return asyncio.run(replay_initial(ctx.obj.root.resolve()))
+    _emit(_perform(replay))
 
 
 def _save_config(root: Path, config: ProjectConfig) -> None:
@@ -442,6 +555,20 @@ def sync_status(ctx: typer.Context):
 
         return asyncio.run(_local(settings, lambda hub: GitSyncService(hub).status()))
     _emit(_perform(inspect))
+
+
+@sync_app.command("adopt")
+def sync_adopt(ctx: typer.Context, commit: str):
+    """Before the first synchronization of a stopped project, continue the remote branch's history
+    from its present head COMMIT (its full id); the next synchronization publishes onto it."""
+    def adopt():
+        settings: Settings = ctx.obj
+        if settings.url:
+            raise ValueError("Stop the service and adopt the remote head without --url")
+        from .git_sync import GitSyncService
+
+        return asyncio.run(_local(settings, lambda hub: GitSyncService(hub).adopt(commit)))
+    _emit(_perform(adopt))
 
 
 @sync_app.command("once")
@@ -788,6 +915,104 @@ def wiki_show(ctx: typer.Context):
     _emit(_perform(view))
 
 
+# Library edits that have not settled: their check or their publication runs.
+EDIT_UNSETTLED = frozenset({"checking", "publishing"})
+EDIT_POLL_SECONDS = 2.0
+EDIT_WAIT_HELP = ("Through --url: poll up to this many seconds until the edit's check or publication "
+                  "settles. Without --url this command does the work itself and returns when it is done.")
+
+
+def _library_edit(ctx: typer.Context, name: str, payload: dict[str, Any], *, key: str | None = None,
+                  wait: int = 0):
+    """A library.edit command. Through --url the service does the edit's work and `wait` polls
+    until it settles. Without it this process owns the project and does the work itself; a
+    publication does not wait at the door then, since no Integrator runs to finish a batch bound
+    to the head."""
+    settings: Settings = ctx.obj
+    if settings.url:
+        result = _command(ctx, name, payload, key=key)
+        deadline = time.monotonic() + wait
+        while result.get("state") in EDIT_UNSETTLED and time.monotonic() < deadline:
+            time.sleep(EDIT_POLL_SECONDS)
+            result = _request(settings, "GET", "/v1/library/edits", params={"edit_id": result["id"]})
+        return result
+    command = Command(name=name, key=key or str(uuid4()), payload=payload)
+
+    async def execute(hub):
+        result = await hub.execute(command, Actor(role=Role.OPERATOR))
+        if result.get("state") in EDIT_UNSETTLED:
+            result = await hub.drive_library_edit(result["id"], wait_for_door=False)
+        return result
+
+    return asyncio.run(_local(settings, execute))
+
+
+@library_edit_app.command("stage")
+def library_edit_stage(
+    ctx: typer.Context,
+    base: Annotated[str, typer.Option(help="The full commit ID of the Library the edit was made against.")],
+    summary: Annotated[str, typer.Option(help="Why the edit is made; its publication records it.")],
+    source: Annotated[Path | None, typer.Option(
+        help="A directory whose files are written at the same Library paths (.git, .lake, drafts/ and graphs/ "
+             "at its top and the like are skipped).")] = None,
+    delete: Annotated[list[str] | None, typer.Option(help="A Library path to delete; may be given several times.")] = None,
+    deletions_file: Annotated[Path | None, typer.Option(help="A file naming one Library path to delete a line.")] = None,
+    key: Annotated[str | None, typer.Option(help="Idempotency key.")] = None,
+    wait: Annotated[int, typer.Option(min=0, help=EDIT_WAIT_HELP)] = 0,
+):
+    """Stage an edit: its source is read once and its check starts at once."""
+    payload: dict[str, Any] = {"base_commit": base, "summary": summary}
+    if source is not None:
+        payload["source_dir"] = str(source.resolve())
+    if delete:
+        payload["deletions"] = delete
+    if deletions_file is not None:
+        payload["deletions_file"] = str(deletions_file.resolve())
+    _emit(_perform(lambda: _library_edit(ctx, "library.edit.stage", payload, key=key, wait=wait)))
+
+
+@library_edit_app.command("check")
+def library_edit_check(ctx: typer.Context, edit_id: str,
+                       key: Annotated[str | None, typer.Option(help="Idempotency key.")] = None,
+                       wait: Annotated[int, typer.Option(min=0, help=EDIT_WAIT_HELP)] = 0):
+    """Check a checked or refused edit again against the head of now."""
+    _emit(_perform(lambda: _library_edit(ctx, "library.edit.check", {"edit_id": edit_id}, key=key, wait=wait)))
+
+
+@library_edit_app.command("publish")
+def library_edit_publish(
+    ctx: typer.Context, edit_id: str,
+    hold_minutes: Annotated[int | None, typer.Option(
+        min=1, max=2880, help="How long the edit may hold the door before it records its intent (360 unless given).")
+    ] = None,
+    key: Annotated[str | None, typer.Option(help="Idempotency key.")] = None,
+    wait: Annotated[int, typer.Option(min=0, help=EDIT_WAIT_HELP)] = 0,
+):
+    """Publish a checked edit at the next batch boundary: it holds the door until it is published
+    or lets go."""
+    payload: dict[str, Any] = {"edit_id": edit_id}
+    if hold_minutes is not None:
+        payload["hold_minutes"] = hold_minutes
+    _emit(_perform(lambda: _library_edit(ctx, "library.edit.publish", payload, key=key, wait=wait)))
+
+
+@library_edit_app.command("cancel")
+def library_edit_cancel(ctx: typer.Context, edit_id: str,
+                        reason: Annotated[str | None, typer.Option(help="Why; recorded with the edit.")] = None,
+                        key: Annotated[str | None, typer.Option(help="Idempotency key.")] = None):
+    """End an edit; one holding the door lets go, unless it is already moving the head."""
+    payload: dict[str, Any] = {"edit_id": edit_id}
+    if reason is not None:
+        payload["reason"] = reason
+    _emit(_perform(lambda: _command(ctx, "library.edit.cancel", payload, key=key)))
+
+
+@library_edit_app.command("status")
+def library_edit_status(ctx: typer.Context, edit_id: Annotated[str | None, typer.Argument()] = None):
+    """One edit, or the door, the latest edits and their publications."""
+    _emit(_perform(lambda: _query(ctx, "library_edit_status", "/v1/library/edits", edit_id=edit_id)))
+
+
 @talk_app.command("list")
 def talk_list(
     ctx: typer.Context, worker_id: Annotated[str, typer.Option(help="Conversation participant.")],
@@ -1016,24 +1241,68 @@ def backend_usage_recording(
     _emit(_perform(lambda: _command(ctx, "runtime.set_usage_recording", {"mode": None if mode == "project" else mode})))
 
 
+@backend_app.command("team-mode")
+def backend_team_mode(
+    ctx: typer.Context,
+    mode: Annotated[str, typer.Argument(help="single-worker (a task keeps its one worker), two-worker (a task "
+                                             "may recruit one collaborator after its first turn), or project "
+                                             "for project.toml's")],
+):
+    """Choose how many workers an ordinary task may have. Single-worker closes the recruitment
+    decisions and collaborator places still open; tasks that already have two executors keep them."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_team_mode", {"mode": None if mode == "project" else mode})))
+
+
+@backend_app.command("review-scope")
+def backend_review_scope(
+    ctx: typer.Context,
+    scope: Annotated[str, typer.Argument(help="all (every staged candidate gets a reviewer), definitions (only "
+                                              "one that adds, changes or removes a definition or a statement), "
+                                              "none (no candidate), or project for project.toml's")],
+):
+    """Choose which staged candidates get an independent reviewer, for those staged from now on.
+    A candidate without one still needs its machine validation and the Integrator's batch."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_review_scope", {"scope": None if scope == "project" else scope})))
+
+
 @backend_app.command("waker-model")
 def backend_waker_model(
     ctx: typer.Context,
-    model: Annotated[str, typer.Argument(help="Codex model for wake decisions")],
-    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh, max or ultra")],
+    model: Annotated[str, typer.Argument(help="Model for wake decisions on the backend named")],
+    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh or max; on Codex also ultra")],
+    backend: Annotated[str, typer.Option(help="codex or claude: the account this choice is for")] = "codex",
 ):
-    """Use this model for the wake decisions started from now on."""
-    _emit(_perform(lambda: _command(ctx, "runtime.set_waker_model", {"model": model, "effort": effort})))
+    """Use this model for the wake decisions started on that backend from now on. Which backend
+    they run on is the Waker's own choice (role-backend)."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_waker_model", {"model": model, "effort": effort,
+                                                                     "backend": backend})))
 
 
 @backend_app.command("decision-model")
 def backend_decision_model(
     ctx: typer.Context,
-    model: Annotated[str, typer.Argument(help="Codex model for assignment and recruitment decisions")],
-    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh, max or ultra")],
+    model: Annotated[str, typer.Argument(help="Model for assignment and recruitment decisions on the backend named")],
+    effort: Annotated[str, typer.Option(help="low, medium, high, xhigh or max; on Codex also ultra")],
+    backend: Annotated[str, typer.Option(help="codex or claude: the account this choice is for")] = "codex",
 ):
-    """Use this cheap model for the assignment and recruitment decisions started from now on."""
-    _emit(_perform(lambda: _command(ctx, "runtime.set_decision_model", {"model": model, "effort": effort})))
+    """Use this cheap model for the assignment and recruitment decisions started on that backend
+    from now on. Which backend they run on is the Dispatcher's own choice (role-backend)."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_decision_model", {"model": model, "effort": effort,
+                                                                        "backend": backend})))
+
+
+@backend_app.command("role-backend")
+def backend_role_backend(
+    ctx: typer.Context,
+    role: Annotated[str, typer.Argument(help="review, integrator, dispatcher or waker")],
+    backend: Annotated[str, typer.Argument(help="codex or claude, or none for no choice (Codex)")],
+):
+    """Choose the backend a role runs on, once it has a model and effort there: new reviewers start
+    on it and reviewers that exist stay where they are, the Dispatcher's and the Waker's next
+    decisions run on it, and the Integrator moves between turns, or when its next batch begins
+    if a turn of it runs."""
+    _emit(_perform(lambda: _command(ctx, "runtime.set_role_backend", {
+        "role": role, "backend": None if backend == "none" else backend})))
 
 
 @backend_app.command("claude-key")

@@ -5,6 +5,10 @@ same for every worker in the same role: they lead each conversation, where they 
 shared cached prefix, and compaction never removes them. On-demand guides stay ordinary
 workspace files read when their subject comes up. File hashes identify the supplied
 version, not proof that a model read it; there is no reading ledger.
+
+A passage between `<!-- two-worker -->` and `<!-- /two-worker -->` belongs to the two-worker mode
+(team_mode.py): it is given without the markers in that mode and left out in the single-worker
+mode. A marker on a line of its own goes with its line break.
 """
 from __future__ import annotations
 
@@ -14,12 +18,21 @@ from pathlib import Path
 from typing import Any
 
 from ..content import DEVICE_NAMES, PRIVATE_DIRECTORY
+from ..models import TWO_WORKER
 from .entries import MESSAGE_MODES
 from .files import ScopedFiles
 
 GUIDE_DIRECTORY = f"{PRIVATE_DIRECTORY}/instructions"
 READING_RULE = ("The required guides are part of your standing instructions. Read an on-demand "
                 "guide in reading.on_demand when its subject comes up.")
+TWO_WORKER_PASSAGE = re.compile(r"(?:^<!-- two-worker -->\n|<!-- two-worker -->)(.*?)"
+                                r"(?:^<!-- /two-worker -->\n|<!-- /two-worker -->)", re.DOTALL | re.MULTILINE)
+
+
+def for_team_mode(text: str, team_mode: str) -> str:
+    """A guide's text for the project's team mode: the two-worker passages without their markers,
+    or left out."""
+    return TWO_WORKER_PASSAGE.sub(lambda match: match.group(1) if team_mode == TWO_WORKER else "", text)
 
 
 def guide_mode(*, review: bool, worker_kind: str, execution_mode: str) -> str:
@@ -29,23 +42,34 @@ def guide_mode(*, review: bool, worker_kind: str, execution_mode: str) -> str:
     return "integration" if worker_kind == "integrator" else "review" if review else "work"
 
 
+# Guides on one subject each, read when it comes up, beside the operation references.
+SUBJECT_GUIDES = frozenset({"shared-dags.md", "library-files.md", "without-the-operator.md"})
+
+
 def is_on_demand(name: str) -> bool:
-    """Operation references and the DAG guide are read when needed; the others are required."""
-    return name.endswith("-operations.md") or name == "shared-dags.md"
+    """Operation references and the guides on one subject are read when needed; the others are
+    required."""
+    return name.endswith("-operations.md") or name in SUBJECT_GUIDES
 
 
-def guide_texts(plugin: Any, *, review: bool, worker_kind: str = "ordinary", execution_mode: str = "work") -> dict[str, str]:
-    """Load source Markdown on demand so edits take effect without a restart."""
+def guide_texts(plugin: Any, *, review: bool, worker_kind: str = "ordinary", execution_mode: str = "work",
+                team_mode: str = TWO_WORKER) -> dict[str, str]:
+    """Load source Markdown on demand so edits take effect without a restart; the core guides'
+    passages of the two-worker mode only in that mode (for_team_mode)."""
     directory = Path(__file__).with_name("guides")
+
+    def read(name: str) -> str:
+        return for_team_mode((directory / name).read_text(encoding="utf-8"), team_mode)
     if worker_kind == "integrator":
         integration_names = (("integrator-answer.md", "integrator-operations.md") if execution_mode == "message_only" else ("integrator.md", "integrator-operations.md"))
-        return {name: (directory / name).read_text(encoding="utf-8") for name in integration_names}
+        return {name: read(name) for name in integration_names}
     if review and execution_mode == "message_only":
-        return {"review-answer.md": (directory / "review-answer.md").read_text(encoding="utf-8")}
-    names: tuple[str, ...] = ("worker.md", "shared-dags.md", "worker-operations.md")
+        return {"review-answer.md": read("review-answer.md")}
+    names: tuple[str, ...] = ("worker.md", "shared-dags.md", "worker-operations.md", "library-files.md",
+                              "without-the-operator.md")
     if review:
         names += ("review.md", "review-operations.md")
-    result = {name: (directory / name).read_text(encoding="utf-8") for name in names}
+    result = {name: read(name) for name in names}
     domain: Any = getattr(plugin, "worker_guides", lambda **_: {})(review=review)
     if not isinstance(domain, dict):
         raise ValueError("Domain worker guides must map Markdown filenames to text")
@@ -60,7 +84,8 @@ def guide_texts(plugin: Any, *, review: bool, worker_kind: str = "ordinary", exe
 
 def prepare_guidance(workspace: Path, plugin: Any, *, review: bool,
                      context_epoch: int, compacted: bool = False,
-                     execution_mode: str = "work", worker_kind: str = "ordinary") -> dict[str, Any]:
+                     execution_mode: str = "work", worker_kind: str = "ordinary",
+                     team_mode: str = TWO_WORKER) -> dict[str, Any]:
     """Refresh runtime-owned copies reachable by native and scoped file tools.
 
     Only this reserved private directory is replaced; user AGENTS.md files,
@@ -71,7 +96,8 @@ def prepare_guidance(workspace: Path, plugin: Any, *, review: bool,
     files = ScopedFiles(workspace)
     versions: dict[str, str] = {}
     optional_versions: dict[str, str] = {}
-    for name, text in guide_texts(plugin, review=review, worker_kind=worker_kind, execution_mode=execution_mode).items():
+    for name, text in guide_texts(plugin, review=review, worker_kind=worker_kind, execution_mode=execution_mode,
+                                  team_mode=team_mode).items():
         relative = f"{GUIDE_DIRECTORY}/{name}"
         target = files.path(relative, must_exist=False)
         body = text.encode("utf-8")
@@ -91,9 +117,10 @@ def prepare_guidance(workspace: Path, plugin: Any, *, review: bool,
 
 
 def standing_guides(plugin: Any, *, review: bool, worker_kind: str = "ordinary",
-                    execution_mode: str = "work") -> str:
+                    execution_mode: str = "work", team_mode: str = TWO_WORKER) -> str:
     """The required guides' text, for the standing instructions."""
-    texts = guide_texts(plugin, review=review, worker_kind=worker_kind, execution_mode=execution_mode)
+    texts = guide_texts(plugin, review=review, worker_kind=worker_kind, execution_mode=execution_mode,
+                        team_mode=team_mode)
     return "\n\n".join(text.strip() for name, text in texts.items() if not is_on_demand(name))
 
 

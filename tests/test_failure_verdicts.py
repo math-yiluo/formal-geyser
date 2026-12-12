@@ -110,3 +110,28 @@ def test_a_long_message_is_parsed_in_time_linear_in_the_output():
     assert parsed["messages"][0]["data"] == "\n".join(["unsolved goals", *later])
     assert parsed["messages"][1]["data"] == "unused variable\n  note"
     assert (parsed["errors"], parsed["warnings"], len(parsed["other_output"])) == (1, 1, len(later) + 3)
+
+
+def test_a_build_that_was_ended_after_an_error_says_so_in_its_reason():
+    from formal_geyser.tooling import ended_early, service_failure
+
+    assert ended_early({"ok": False}) is None
+    diagnostics = {"messages": [{"severity": "error", "fileName": "Lib/A.lean", "pos": {"line": 1, "column": 0},
+                                 "data": "unknown identifier"}], "other_output": [], "errors": 1, "warnings": 0}
+    compilation = {"ok": False, "process": {"returncode": 1}, "diagnostics": diagnostics,
+                   "ended_early": {"after_seconds": 300.0, "failed": 7, "refused": 31,
+                                   "failed_modules": ["Lib.A", "Lib.B", "Lib.C", "Lib.D", "Lib.E", "Lib.F", "Lib.G"]}}
+    details: dict = {}
+    report = service_failure({"doctor": {"ok": True}, "compilation": compilation}, details, "lean.build@1")
+    assert report is not None and report.verdict == "rejected"
+    reason = report.details["reason"]
+    assert reason.startswith("The build was ended 5 minutes after its first module failed to compile")
+    assert "7 modules failed (Lib.A, Lib.B, Lib.C, Lib.D, Lib.E and 2 more)" in reason
+    assert "(31 that were ready" in reason and "the next build of this tree goes on from there" in reason
+    assert len(reason) < 2048  # A compacted report keeps it whole (reports.compact).
+    # A build that ran to its end says nothing of it.
+    plain = service_failure({"doctor": {"ok": True}, "compilation": {**compilation, "ended_early": None}}, {},
+                            "lean.build@1")
+    assert plain is not None and "reason" not in plain.details
+    short = ended_early({"ended_early": {"after_seconds": 30.0, "failed": 1, "failed_modules": ["Lib.A"], "refused": 0}})
+    assert short is not None and "ended 30 seconds after" in short and "1 module failed (Lib.A)" in short

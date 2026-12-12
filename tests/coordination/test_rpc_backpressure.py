@@ -296,7 +296,7 @@ for line in sys.stdin:
     message=json.loads(line)
     method=message.get('method')
     if method=='initialize':
-        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.167.2'}})
+        emit({'id':message['id'],'result':{'userAgent':'Codex Desktop/0.177.3'}})
     elif method=='thread/resume':
         for i in range(800):
             event('native/history',{'sequence':i})

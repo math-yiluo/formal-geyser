@@ -1,12 +1,13 @@
 # Lean review guide
 
-Machine validation accepted these exact bytes before your review began: the Lake
-build of the whole workspace over its Library base, the kernel replay of every
-module, the source scan (no `sorry`, `admit`, `#eval`, `run_cmd`, `initialize`,
-`extern`, `implemented_by` or `debug.skipKernelTC`), the allowed-assumption check
-(no `native_decide` or new axioms), statements being `Prop`-valued definitions, and
-for a proof that the theorem's type is its named statement, whose files and imports
-are unchanged. Do not rebuild to verify any of this again.
+Machine validation accepted these exact bytes before your review began. It built the workspace
+over its Library base with Lake, scanned for `sorry`, `admit`, `#eval`, `run_cmd`, `initialize`, `extern`,
+`implemented_by` and `debug.skipKernelTC`, and checked the lines the candidate writes
+for worker and task numbers, ids and author lines. It checked allowed assumptions
+(no `native_decide` or new axioms), `Prop`-valued statement definitions, and for a
+proof that the theorem's type is its named statement, whose files and imports are
+unchanged. When enabled, kernel replay evidence appears in `kernel_replay`.
+Do not rebuild to verify these checks.
 
 What no machine checks is meaning, and that is your review. Actually read the cited
 ORIGINAL literature at its edition and page, section, definition, or theorem;
@@ -18,7 +19,10 @@ summaries and compiler success cannot establish fidelity.
   provenance rationale.
 - Check the elaborated meaning, not only the text: instances, implicit arguments,
   coercions and universes, and whether a statement is vacuous or trivially
-  provable. A small `lean_check` probe settles such a question: copy the
+  provable. A `def` takes only the section `variable`s that its signature or body
+  uses, so an instance hypothesis written in a `variable` line may be absent from
+  a statement: compare the binders that `#check` prints with the hypotheses of the
+  Markdown and the source. A small `lean_check` probe settles such a question: copy the
   candidate's Lean files to their module paths in `.private/drafts/<name>/`, add a
   module with an `example` or `#check` against its declarations, and check that
   module (`.private/instructions/lean-operations.md`).

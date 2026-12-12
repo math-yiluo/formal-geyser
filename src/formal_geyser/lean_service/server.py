@@ -26,6 +26,7 @@ from pydantic import ValidationError
 from .. import cgroups
 from ..coordination.config import load_config
 from ..coordination.local_operator import issue_token, operator_request
+from ..coordination.models import ReplaySetting
 from ..coordination.runtime.process import raise_open_files_limit
 from ..coordination.storage import atomic_json
 from .client import state_directory
@@ -79,7 +80,12 @@ def create_app(service: LeanService, *, on_ready=None) -> FastAPI:
         return {"ok": True, "instance": service.instance, "pid": os.getpid()}
 
     @app.post("/v1/jobs", dependencies=[Depends(operator)])
-    async def submit(body: dict = Body(...)):
+    async def submit(body: dict = Body(...), replay_setting: ReplaySetting | None = None,
+                     validation_attempt: str | None = None, recovering: bool = False, previous_job: str | None = None):
+        if replay_setting is not None:
+            body["replay_setting"] = replay_setting
+        if validation_attempt is not None:
+            body.update(validation_attempt=validation_attempt, recovering=recovering, previous_job=previous_job)
         return await service.submit(body)
 
     @app.get("/v1/jobs/{job_id}", dependencies=[Depends(operator)])

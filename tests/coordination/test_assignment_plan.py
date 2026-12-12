@@ -157,7 +157,7 @@ async def test_the_operators_choice_applies_where_the_plan_leaves_the_backend_op
     try:
         await command(hub, "runtime.select_backend", {"backend": "claude"})
         assert (await command(hub, "worker.register"))["backend"] == "claude"
-        # The operator's choice is for workers: reviewers and the Integrator stay on Codex.
+        # That choice is for workers: reviewers and the Integrator stay on their role's backend.
         assert (await command(hub, "worker.register", {"kind": "review"}))["backend"] == "codex"
         await command(hub, "runtime.select_backend", {"backend": "codex"})
         assert (await command(hub, "worker.register"))["backend"] == "codex"
@@ -167,15 +167,18 @@ async def test_the_operators_choice_applies_where_the_plan_leaves_the_backend_op
 
 
 async def test_reviewers_and_the_integrator_run_on_codex_when_workers_run_on_claude(tmp_path):
+    # Workers on Claude and no backend named for the other roles: a reviewer made on Claude would
+    # have no model chosen there. Each of these roles has its own backend, Codex until the operator
+    # chooses (test_role_backends).
     hub = await planned(tmp_path, new_worker_backend="claude")
     try:
         assert (await command(hub, "worker.register"))["backend"] == "claude"
         for kind in ("review", "integrator", "dispatcher", "waker"):
             assert (await command(hub, "worker.register", {"kind": kind}))["backend"] == "codex", kind
-        # Nor can a caller name Claude for them.
+        # Nor can a caller name Claude for them while their role is on Codex.
         with pytest.raises(HubError) as refused:
             await command(hub, "worker.register", {"kind": "review", "backend": "claude"})
-        assert refused.value.code == "INVALID_INPUT" and "run on Codex" in refused.value.message
+        assert refused.value.code == "INVALID_INPUT" and "role's backend" in refused.value.message
     finally:
         await hub.close()
 

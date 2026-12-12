@@ -195,13 +195,11 @@ async def test_deferral_rebuilds_without_isolated_candidate_bytes(batch_case):
         {"candidate_id": aid, "reason": "Missing exact source clarification."},
         worker_actor(assignment),
     )
+    assert all((Path(original["workspace"]) / p).is_file() for p in apaths)
     rebuilt = await prepare(hub, assignment)
-    assert rebuilt["workspace"] != original["workspace"]
-    # The deferral let the first checkout go: the rebuild's preparation recorded and removed it.
-    assert not Path(original["workspace"]).exists()
-    retention = [e["payload"] for e in await hub.events(limit=1000) if e["kind"] == "integration.workspace_retention"]
-    assert [(w["workspace"], w["state"]) for w in retention[-1]["workspaces"]] == [
-        (original["workspace"], "reclaimed_unfrozen")]
+    # The batch kept its checkout: the rebuild's preparation took the deferred files out of it.
+    assert rebuilt["workspace"] == original["workspace"]
+    assert json.loads(rebuilt["prepared_json"])["checkout"]["rewritten"] == sorted(apaths)
     assert all(not (Path(rebuilt["workspace"]) / p).exists() for p in apaths)
     await validate(hub, assignment)
     await submit(hub, assignment)
@@ -331,6 +329,69 @@ async def test_runtime_gateway_runs_dedicated_integrator_and_publishes_after_dra
     )
     assert result["directive"] == "batch_finished"
     assert len((await hub.repository_status())["publications"]) == 1
+
+
+async def test_a_withdrawal_during_the_validation_still_gives_what_the_validation_found(batch_case, monkeypatch):
+    """A contribution is withdrawn while its round is validated. The round is refused and nothing
+    of it is recorded, but batch_validate answers with the validation's report beside the refusal:
+    what a build found in the other contributions' files holds for the tree prepared next."""
+    import formal_geyser.batch_validation as batch_validation
+
+    hub, run, now = batch_case
+    await ready(hub, run, "Contribution withdrawn while its round is validated")
+    now[0] += BATCH_DELAY_MS
+    real = batch_validation.validate_batch
+    seen = {}
+
+    async def failed_build_and_a_withdrawal(plugin, hub_, items, snapshot_sha, **options):
+        reports = await real(plugin, hub_, items, snapshot_sha, **options)
+        (candidate,) = reports
+        await command(hub, "artifact.withdraw",
+                      {"artifact_id": candidate, "reason": "A corrected version follows."})
+        return {candidate: {**reports[candidate], "verdict": "rejected", "details": {
+            **reports[candidate]["details"], "reason": "Fixture.lean:18:66: error: the build failed here",
+            "diagnostics": ["x" * 80] * 200}}}
+
+    monkeypatch.setattr(batch_validation, "validate_batch", failed_build_and_a_withdrawal)
+
+    class IntegratorHarness(ScriptedHarness):
+        async def run_turn(self, prompt, **callbacks):
+            async def call(operation, arguments=None):
+                result = await callbacks["on_tool"](
+                    "taskhub_call", {"operation": operation, "arguments": arguments or {}}, uuid4().hex)
+                if getattr(result, "after_send", None):
+                    await result.after_send()
+                return result
+
+            assert "error" not in await call("batch_prepare")
+            seen["refused"] = await call("batch_validate")
+            seen["batch"] = await hub.db.call(lambda c: hub._batch(c))
+            # The Integrator goes on as after any refusal of this kind: the item leaves the batch.
+            (item,) = seen["batch"]["items"]
+            deferred = await call("batch_defer", {"candidate_id": item["candidate_id"],
+                                                  "reason": "The contributor withdrew it during validation."})
+            assert "error" not in deferred, deferred
+            assert "error" not in await call("batch_finish_empty")
+            return await super().run_turn(prompt, **callbacks)
+
+    await WorkerRunner(hub, lambda: IntegratorHarness([ScriptedTurn([])])).run_once(run["id"])
+    refused = seen["refused"]
+    assert refused["error"]["code"] == "BATCH_INPUT_CHANGED"
+    assert "under `validation`" in refused["error"]["message"]
+    assert refused["validation_recorded"] is False
+    assert refused["round_id"] == seen["batch"]["round_id"]
+    (found,) = refused["validation"]
+    assert found["contributions"] == 1 and len(found["policies"]) == 1
+    assert found["report"]["verdict"] == "rejected"
+    assert found["report"]["details"]["reason"] == "Fixture.lean:18:66: error: the build failed here"
+    # Large details are kept as a recorded round keeps them: in a report file, not in the answer.
+    assert "diagnostics" not in found["report"]["details"]
+    assert hub.reports.read(found["report"]["details"]["report_file"]["sha256"])["diagnostics"][0] == "x" * 80
+    # Nothing of the round was recorded: it stays frozen, without a validation.
+    assert seen["batch"]["state"] == "frozen"
+    assert seen["batch"]["round"]["state"] == "frozen"
+    assert seen["batch"]["round"]["validation_json"] is None
+    assert not (await hub.repository_status())["publications"]
 
 
 async def test_a_batch_begins_in_a_new_conversation_and_continues_in_it(batch_case):

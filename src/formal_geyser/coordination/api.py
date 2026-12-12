@@ -175,12 +175,11 @@ def create_app(
     make_runner = runner_factory or _default_runner_factory
 
     async def latest_publication() -> str | None:
-        """The commit of the Library's latest recorded publication; None before the first."""
-        def read(c):
-            row = c.execute("SELECT commit_sha FROM repository_publications "
-                            "ORDER BY created_at DESC,rowid DESC LIMIT 1").fetchone()
-            return row[0] if row else None
-        return await app.state.hub.db.read(read)
+        """The commit of the Library's latest recorded publication, a batch's or an operator
+        edit's; None before the first."""
+        from .library_edit import latest_recorded_publication
+
+        return await app.state.hub.db.read(latest_recorded_publication)
 
     async def count_library() -> None:
         """Count within a minute of each publication and every hour (library_metrics.keep_counted)."""
@@ -368,13 +367,13 @@ def create_app(
         # Independent SQL-only reads run together on the read connections; none of them
         # waits behind the coordination thread or reads mutable native files.
         (tasks, workers, runs, requests, queue, holds, messages, claude_profile, codex_profile,
-         retired) = await asyncio.gather(
+         retired, team) = await asyncio.gather(
             active.task_overview() if compact else _all_tasks(active), active.list_workers(retired=not compact),
             active.list_runs(), active.list_human_requests(), active.integration_queue(),
             active.delivery_holds(), latest_messages() if latest_messages else no_messages(),
             profile_summary() if profile_summary else no_profile(),
             codex_summary() if codex_summary else no_profile(),
-            active.retired_worker_count() if compact else no_count())
+            active.retired_worker_count() if compact else no_count(), active.team_mode())
         if compact:
             # The dashboard never shows runtime profiles, which would make every poll much larger.
             # It shows the model and effort the current conversation began with.
@@ -386,6 +385,8 @@ def create_app(
                    **({"retired_count": retired} if compact else {}),
                    "requests": requests,
                    "integration_queue": queue,
+                   # Whether a task may recruit a collaborator (team_mode.py), for the task center.
+                   "team_mode": team["mode"],
                    "lean_resources": await domain_resources(active),
                    "delivery_holds": holds,
                    "delivery_recovery_error": driver.delivery_recovery_error or driver.history_notice(),
@@ -449,7 +450,11 @@ def create_app(
         if loader is None:
             from .runtime.model_catalog import discover_models
             loader = discover_models
-        return await loader(app.state.hub.config.codex, root)
+        # Each account is offered its own models: with profiles, the list is the selected one's.
+        account = await app.state.hub.codex_selected_account()
+        if account is None:
+            return await loader(app.state.hub.config.codex, root)
+        return await loader(app.state.hub.config.codex, root, account=account)
 
     @app.get("/v1/setup", dependencies=[Depends(operator)])
     async def project_setup():
@@ -563,6 +568,10 @@ def create_app(
     @app.get("/v1/library", dependencies=[Depends(operator)])
     async def library():
         return await app.state.hub.library_status()
+
+    @app.get("/v1/library/edits", dependencies=[Depends(operator)])
+    async def library_edits(edit_id: str | None = None):
+        return await app.state.hub.library_edit_status(edit_id)
 
     @app.get("/v1/notes", dependencies=[Depends(operator)])
     async def notes(kind: str | None = None):

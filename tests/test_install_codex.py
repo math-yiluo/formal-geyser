@@ -57,7 +57,7 @@ NATIVE = archive({"package/vendor/x86_64-unknown-linux-musl/bin/codex": (b"\x7fE
 def test_the_pinned_release_is_installed_where_resolution_finds_it(installer, monkeypatch, tmp_path):
     serve(installer, monkeypatch, {"codex": LAUNCHER, "codex-linux-x64": NATIVE})
     native = installer.install(tmp_path)
-    openai = tmp_path / ".tools" / "codex-0.167.2" / "node_modules" / "@openai"
+    openai = tmp_path / ".tools" / "codex-0.177.3" / "node_modules" / "@openai"
     assert native.read_bytes() == b"\x7fELF synthetic" and os.access(native, os.X_OK)
     assert (openai / "codex" / "bin" / "codex.js").is_file()
     assert native in [path for path in native_candidates(openai) if path.is_file()]
@@ -69,7 +69,7 @@ def test_an_archive_that_differs_from_its_pin_installs_nothing(installer, monkey
           pinned={"codex": LAUNCHER, "codex-linux-x64": NATIVE + b"changed"})
     with pytest.raises(SystemExit, match="pinned sha512"):
         installer.install(tmp_path)
-    assert not (tmp_path / ".tools" / "codex-0.167.2" / "node_modules" / "@openai" / "codex").exists()
+    assert not (tmp_path / ".tools" / "codex-0.177.3" / "node_modules" / "@openai" / "codex").exists()
 
 
 def test_an_archive_cannot_write_outside_its_package(installer, monkeypatch, tmp_path):

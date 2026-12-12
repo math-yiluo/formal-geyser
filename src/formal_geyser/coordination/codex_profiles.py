@@ -221,6 +221,19 @@ class CodexProfiles(AccountProfiles):
         without configured profiles."""
         return await self.session_profile(CODEX)
 
+    async def codex_selected_account(self) -> dict[str, str] | None:
+        """The selected Codex profile as it stands, its name and directory: none is chosen, checked
+        or prepared. A read of the models Codex offers signs in from it, since each account is
+        offered its own. None without configured profiles, and while the profile has no directory."""
+        config = self._profile_config(CODEX)
+        if not profile_names(config):
+            return None
+        name = await self.db.read(lambda c: self._selected_profile(c, CODEX))
+        if name is None:
+            return None
+        home = profile_home(config, name)
+        return {"name": name, "home": str(home)} if home.is_dir() else None
+
     async def codex_limit_reached(self, profile: str, detail: str, *, subject_id=None, worker_id=None) -> None:
         """Record that a profile reached a usage limit; if it is the selected one, move on."""
         await self.profile_limit_reached(CODEX, profile, detail, worker_id=worker_id)

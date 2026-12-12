@@ -17,11 +17,14 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, Callable, Iterable
+from urllib.parse import urlencode
 from uuid import uuid4
 
 from .. import cgroups
 from ..coordination.errors import ValidationContinues
 from ..coordination.local_operator import bearer
+from ..coordination.models import LeanServiceConfig, ReplaySetting
+from ..coordination.storage import digest
 from ..registry import ApprovalRequired, EnvironmentUnavailable, RegistryError
 
 START_SECONDS = 90.0
@@ -32,6 +35,7 @@ UNANSWERED_SECONDS = 300.0
 WAIT: ContextVar[float | None] = ContextVar("lean_service_wait", default=None)
 # Official checks a review or a publication waits for run before other official checks.
 BLOCKING: ContextVar[bool] = ContextVar("lean_service_blocking", default=True)
+VALIDATION_ATTEMPT: ContextVar[dict | None] = ContextVar("lean_validation_attempt", default=None)
 ERRORS: dict[str, type[Exception]] = {
     "ApprovalRequired": ApprovalRequired, "EnvironmentUnavailable": EnvironmentUnavailable,
     "RegistryError": RegistryError, "ValidationError": RegistryError, "ValueError": ValueError,
@@ -94,6 +98,17 @@ def priority(*, blocking: bool):
         yield
     finally:
         BLOCKING.reset(token)
+
+
+@contextmanager
+def validation_attempt(kind: str, identity: str, generation: int = 0, *, recovering: bool = False,
+                       previous_job: str | None = None):
+    token = VALIDATION_ATTEMPT.set({"validation_attempt": digest([kind, identity, generation]),
+                                    "recovering": recovering, "previous_job": previous_job})
+    try:
+        yield
+    finally:
+        VALIDATION_ATTEMPT.reset(token)
 
 
 def state_directory(root: Path) -> Path:
@@ -219,7 +234,14 @@ class HttpClient:
         raise ServiceUnavailable("The Lean service did not start; see .task-based/lean-service/service.log")
 
     async def submit(self, spec: dict) -> dict:
-        return await self._request("POST", "/v1/jobs", spec, timeout=120.0)
+        path = "/v1/jobs"
+        # Older services ignore these query parameters and accept the original job body.
+        spec = spec.copy()
+        options = {key: spec.pop(key) for key in ("replay_setting", "validation_attempt", "recovering", "previous_job")
+                   if key in spec}
+        if options:
+            path += "?" + urlencode({key: value for key, value in options.items() if value is not None})
+        return await self._request("POST", path, spec, timeout=120.0)
 
     async def wait(self, job_id: str, timeout: float) -> dict:
         return await self._request("POST", f"/v1/jobs/{job_id}/wait", {"timeout": timeout}, timeout=timeout + 60.0)
@@ -345,6 +367,8 @@ async def run(client, spec: dict, *, wait: float | None = None) -> dict:
                 resubmitted += 1
                 if resubmitted > 3:
                     raise ServiceUnavailable("The Lean service keeps losing this check") from None
+                if "validation_attempt" in spec:
+                    spec = {**spec, "recovering": True, "previous_job": job["id"]}
                 job = await client.submit(spec)
             except Exception as error:
                 if official and _timed_out(error):
@@ -367,13 +391,30 @@ async def run(client, spec: dict, *, wait: float | None = None) -> dict:
 
 async def check(root: Path, environment, blobs, *, modules: Iterable[str], lane: str, owner: str, label: str,
                 snapshot: str | None = None, directory: Path | None = None, overlay: Path | None = None,
-                kernel_replay: bool = True, inspections: Iterable[dict] = ()) -> dict:
-    """One check in the project's Lean service: {doctor, compilation, inspections, ...}."""
+                kernel_replay: bool | ReplaySetting = True, inspections: Iterable[dict] = (), names: bool = False,
+                adopt: Iterable[Path] = ()) -> dict:
+    """One check in the project's Lean service: {doctor, compilation, inspections, ...}; with
+    `names`, also the names of the built modules and their clashes (`names`, executor.module_names).
+    `adopt`: earlier builds whose compiled outputs the check's build takes for the modules they
+    compiled from the same source (lake_adopt.py)."""
     blocking = lane == "official" and BLOCKING.get()
+    replay_default = (LeanServiceConfig.model_fields[kernel_replay].default
+                      if isinstance(kernel_replay, str) else kernel_replay)
+    request = {"environment": environment.model_dump(mode="json"), "blobs": str(Path(blobs.root).resolve()),
+               "snapshot": snapshot, "directory": None if directory is None else str(Path(directory).resolve()),
+               "overlay": None if overlay is None else str(Path(overlay).resolve()),
+               "modules": list(modules), "kernel_replay": replay_default,
+               "inspections": [dict(item) for item in inspections]}
+    if names:
+        request["names"] = True  # Left out otherwise, as a service of an earlier version expects.
+    taken = [str(Path(item).resolve()) for item in adopt]
+    if taken:
+        request["adopt"] = taken  # Left out otherwise, for the same reason.
     spec = {"kind": "check", "lane": lane, "owner": owner, "label": label[:500], "blocking": blocking,
-            "request": {"environment": environment.model_dump(mode="json"), "blobs": str(Path(blobs.root).resolve()),
-                        "snapshot": snapshot, "directory": None if directory is None else str(Path(directory).resolve()),
-                        "overlay": None if overlay is None else str(Path(overlay).resolve()),
-                        "modules": list(modules), "kernel_replay": kernel_replay,
-                        "inspections": [dict(item) for item in inspections]}}
+            "request": request}
+    if isinstance(kernel_replay, str):
+        spec["replay_setting"] = kernel_replay
+    attempt = VALIDATION_ATTEMPT.get()
+    if attempt is not None and lane in {"official", "integrator"}:
+        spec.update(attempt)
     return await run(connect(root), spec, wait=WAIT.get() if lane != "interactive" else None)

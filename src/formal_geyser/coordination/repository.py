@@ -24,6 +24,7 @@ from typing import Any, Iterator
 import portalocker
 
 from ..bootstrap_pins import EXTERNAL_DIRECTORY
+from . import tree_blobs
 from .content import unsafe_characters, unsafe_component
 from .draft_paths import is_draft_path
 from .graph_paths import is_graph_path
@@ -79,6 +80,16 @@ class UnresolvedConflicts(RepositoryError):
 
 class RepositoryBusy(TimeoutError):
     """Another operation kept the repository locked for the whole wait; a retry may succeed."""
+
+
+class EditConflict(RepositoryError):
+    """An operator edit changes paths that the head has changed otherwise since the edit's base."""
+
+    def __init__(self, paths: list[str]):
+        listed = ", ".join(paths[:20]) + (f" and {len(paths) - 20} more" if len(paths) > 20 else "")
+        super().__init__(f"{len(paths)} path{'s' if len(paths) != 1 else ''} of the edit changed otherwise at "
+                         f"the head since its base: {listed}")
+        self.paths = paths
 
 
 def _safe_path(path: Path) -> Path:
@@ -490,6 +501,29 @@ class RepositoryStore:
             index.unlink(missing_ok=True)
             Path(name + ".lock").unlink(missing_ok=True)
 
+    def _changed_tree(self, commit: str, changes: dict[str, str | None]) -> str:
+        """The tree of a commit of the bare repository with each path of `changes` set to that
+        blob, or removed where it names none: Git reads the commit's tree, no file of it."""
+        descriptor, name = tempfile.mkstemp(dir=self.control, prefix="index-")
+        os.close(descriptor)
+        os.unlink(name)
+        index = Path(name)
+        try:
+            self._git(["read-tree", self._oid(commit)], git_dir=self.path, index=index)
+            records = []
+            for path, sha in sorted(changes.items()):
+                records.append(f"0 {_ZERO}\t{path}\0".encode("utf-8"))
+                if sha is not None:
+                    records.append(f"100644 {self._oid(sha)}\t{path}\0".encode("utf-8"))
+            if records:
+                self._git(["update-index", "-z", "--index-info"], git_dir=self.path,
+                          index=index, body=b"".join(records))
+            return self._oid(self._git(["write-tree"], git_dir=self.path,
+                                       index=index).decode("ascii").strip())
+        finally:
+            index.unlink(missing_ok=True)
+            Path(name + ".lock").unlink(missing_ok=True)
+
     def _commit(self, directory: Path, tree: str, parent: str | None, message: str) -> str:
         args = ["commit-tree", self._oid(tree)]
         if parent is not None:
@@ -813,7 +847,10 @@ class RepositoryStore:
             "conflicts": self._index(workspace)[1]}
 
     def prepare(self, blobs: BlobStore, candidate_snapshot: str, base_commit: str,
-                workspace: Path, paths: list[str]) -> dict[str, Any]:
+                workspace: Path, paths: list[str], retarget: bool = False) -> dict[str, Any]:
+        """Check out the Library's head with the candidate tree merged into it, or finish a
+        checkout this call began earlier for the same tree. With `retarget`, a prepared checkout
+        of another candidate tree on the same head is moved to this one in place (_retarget)."""
         workspace, metadata = self._session_path(workspace)
         with self._session_locked(metadata):
             self._owned()
@@ -822,12 +859,14 @@ class RepositoryStore:
             if metadata.exists():
                 old = self._read_json(metadata)
                 if (old.get("repository") != str(self.path) or old.get("workspace") != str(workspace)
-                        or old.get("base_commit") != base_commit
-                        or old.get("candidate_snapshot") != candidate_snapshot
-                        or old.get("paths") != paths
                         or old.get("phase") not in {"allocating", "checkout", "merging", "prepared"}):
                     raise RepositoryError("An integration workspace cannot be reused for another candidate")
-                return self._complete_prepare(workspace, metadata, old)
+                if (old.get("base_commit") == base_commit and old.get("candidate_snapshot") == candidate_snapshot
+                        and old.get("paths") == paths):
+                    return self._complete_prepare(workspace, metadata, old)
+                if not retarget or old["phase"] != "prepared":
+                    raise RepositoryError("An integration workspace cannot be reused for another candidate")
+                return self._retarget(blobs, workspace, candidate_snapshot, base_commit, paths)
             if workspace.exists():
                 raise RepositoryError("Refusing to overwrite an existing unowned review workspace")
             source = self._manifest(blobs, candidate_snapshot)
@@ -861,6 +900,86 @@ class RepositoryStore:
                        "candidate_snapshot": candidate_snapshot, "paths": paths}
             self._write_json(metadata, session)
             return self._complete_prepare(workspace, metadata, session)
+
+    def _retarget(self, blobs: BlobStore, workspace: Path, candidate_snapshot: str, base_commit: str,
+                  paths: list[str]) -> dict[str, Any]:
+        """Move a prepared checkout to another candidate tree on the same head, in place.
+
+        A batch that defers a contribution keeps its checkout. Only the files in which the new
+        candidate tree differs from the one the checkout was prepared with are written (or
+        removed) and staged; every other file stays as it is, whoever edited it since. A fresh
+        checkout writes every file of the Library again and loses what the Integrator repaired in
+        the old one.
+
+        A rewritten file that had been edited in the checkout loses that edit, as it would in a
+        fresh one: its bytes go to the blob store first, and `discarded_edits` names them. The
+        tracked files that still differ from the new candidate tree, the edits that stay, are
+        `kept_edits`. The result is `prepare`'s with these lists under `checkout`.
+
+        The checkout is refused, and the caller prepares a fresh one, when the Library's head is
+        no longer the commit both trees were made on, or when the checkout is not the prepared
+        session its record describes. A move that stops part-way is taken up by the next call:
+        a file already as the new tree has it is not written again, nor counted as edited.
+        """
+        workspace, metadata, session = self._session(workspace)
+        if not (session["base_commit"] == session["target_head"] == base_commit == self._head()):
+            raise RepositoryError("The Library's head is not the commit this checkout was prepared on")
+        if self._index(workspace)[1]:
+            raise RepositoryError("The checkout has unmerged paths")
+        old = self._manifest(blobs, session["candidate_snapshot"])
+        new = self._manifest(blobs, candidate_snapshot)
+        # Each tree is the head's but for its own paths, so the two differ within those alone.
+        moved = self._file_names([name for name in sorted(set(session["paths"]) | set(paths))
+                                  if old.get(name) != new.get(name)])
+        discarded: list[dict[str, Any]] = []
+        staged: dict[str, bytes | None] = {}
+        for name in moved:
+            path = _safe_path(workspace / name)
+            if path.is_symlink() or (path.exists() and not path.is_file()):
+                raise RepositoryError(f"Tracked path is not a regular file: {name}")
+            body = path.read_bytes() if path.exists() else None
+            have = None if body is None else hashlib.sha256(body).hexdigest()
+            want = new.get(name)
+            if have != want:
+                if have != old.get(name):
+                    discarded.append({"path": name, "sha256": None if body is None else blobs.put(body)})
+                if want is None:
+                    path.unlink()
+                    for parent in path.parents:
+                        if parent == workspace or any(parent.iterdir()):
+                            break
+                        parent.rmdir()
+                    body = None
+                else:
+                    body = blobs.get(want)
+                    _safe_path(path.parent).mkdir(parents=True, exist_ok=True)
+                    atomic_write(path, body, prefix=".repository-")
+            staged[name] = body
+        if staged:
+            self._stage(workspace, staged)
+        # Only the candidate's new objects enter the shared repository under its lock.
+        with self._locked():
+            tree = self._changed_tree(session["candidate_commit"], {
+                name: None if body is None else self._hash_bytes(body, self.path)
+                for name, body in staged.items()})
+            candidate = self._commit(self.path, tree, base_commit,
+                                     f"TaskHub candidate {candidate_snapshot}\n{canonical(paths)}\n")
+        # The record of an earlier freeze describes the tree this checkout no longer holds.
+        session = {key: value for key, value in session.items() if key != "final"}
+        session.update(candidate_commit=candidate, candidate_snapshot=candidate_snapshot, paths=paths,
+                       discarded_edits=[*session.get("discarded_edits", []), *discarded])
+        atomic_write(workspace / ".git" / "MERGE_HEAD", (candidate + "\n").encode("ascii"), prefix=".repository-")
+        self._write_json(metadata, session)
+        self._session(workspace)
+        # Plumbing compares by the index's file times: bring them up to date first.
+        self._git(["update-index", "-q", "--refresh"], git_dir=workspace / ".git", workspace=workspace,
+                  allowed=(0, 1))
+        raw = self._git(["diff-index", "--name-only", "--no-renames", "-z", candidate],
+                        git_dir=workspace / ".git", workspace=workspace)
+        kept = sorted(part.decode("utf-8") for part in raw.split(b"\0") if part)
+        return {**{name: session[name] for name in ("base_commit", "target_head", "candidate_commit", "workspace")},
+                "conflicts": self._index(workspace)[1],
+                "checkout": {"kept": True, "rewritten": moved, "discarded_edits": discarded, "kept_edits": kept}}
 
     def _working_bytes(self, workspace: Path, paths: list[str]) -> dict[str, bytes | None]:
         result: dict[str, bytes | None] = {}
@@ -1051,6 +1170,153 @@ class RepositoryStore:
             function(path)
         shutil.rmtree(workspace, onexc=remove_readonly)
         return record
+
+    def _listing(self, commit: str) -> dict[str, tuple[str, str, int]]:
+        """The files of a commit by path, each with its mode, blob ID and size: one tree listing,
+        no file read. What a snapshot of the whole tree (_entries) reads in full is
+        not needed to compare an edit with it."""
+        raw = self._git(["ls-tree", "-r", "-l", "-z", "--full-tree", self._oid(commit)], git_dir=self.path)
+        result: dict[str, tuple[str, str, int]] = {}
+        for record in raw.split(b"\0"):
+            if not record:
+                continue
+            try:
+                fields, name = record.split(b"\t", 1)
+                mode, kind, sha, size = fields.decode("ascii").split()
+                path = self._name(name.decode("utf-8"))
+            except (ValueError, UnicodeError) as error:
+                raise RepositoryError("Invalid Git tree entry") from error
+            if mode not in {"100644", "100755"} or kind != "blob" or not size.isdigit():
+                raise RepositoryError("Symlinks, submodules, and special Git files are forbidden")
+            result[path] = (mode, self._oid(sha), int(size))
+        return result
+
+    def _write_blobs(self, blobs: BlobStore, hashes: list[str], chunk: int = 1000) -> dict[str, tuple[str, int]]:
+        """Each stored file named by its SHA-256 as a blob of the bare repository: its blob ID and
+        size. Every file is read and verified first and its blob ID computed from those bytes;
+        Git then writes the stored files, a thousand to a process, and must name the same IDs. One
+        file at a time is held in memory. A blob the store may keep packed (tree_blobs) has no
+        file of its own that is sure to stay: Git gets its verified bytes instead."""
+        result: dict[str, tuple[str, int]] = {}
+        pending = sorted(set(hashes))
+        root = os.path.abspath(blobs.root)
+        for start in range(0, len(pending), chunk):
+            part = pending[start:start + chunk]
+            expected = []
+            listed: list[tuple[str, str]] = []
+            for sha in part:
+                body = blobs.read(sha)
+                if len(body) > self.max_bytes:
+                    raise RepositoryError("Repository file exceeds the snapshot size limit")
+                digest = hashlib.sha1(f"blob {len(body)}\0".encode("ascii"))
+                digest.update(body)
+                expected.append((digest.hexdigest(), len(body)))
+                if tree_blobs.packable(body):
+                    with self._locked():
+                        written = self._git(["hash-object", "-w", "--no-filters", "--stdin"],
+                                            git_dir=self.path, body=body).decode("ascii").split()
+                    if written != [expected[-1][0]]:
+                        raise RepositoryError("A stored file was not written into the Library repository as it is")
+                else:
+                    listed.append((os.path.join(root, sha[:2], sha), expected[-1][0]))
+            if listed:
+                listing = "".join(path + "\n" for path, _ in listed).encode("utf-8")
+                with self._locked():
+                    written = self._git(["hash-object", "-w", "--no-filters", "--stdin-paths"],
+                                        git_dir=self.path, body=listing).decode("ascii").split()
+                if written != [oid for _, oid in listed]:
+                    raise RepositoryError("A stored file changed while it was written into the Library repository")
+            result.update(zip(part, expected))
+        return result
+
+    def freeze_edit(self, blobs: BlobStore, base_commit: str, writes: dict[str, str], deletes: list[str],
+                    message: str) -> dict[str, Any]:
+        """Apply an operator's change set, made against `base_commit`, to the current head: one
+        immutable commit whose parent is the head, its frozen receipt for publish(), and its
+        snapshot. `writes` maps paths to the SHA-256 of their new content in the blob store.
+
+        Each path follows the three-way rule of a batch's source tree (_batch_source_tree): left
+        alone where the head already holds the edit's version or the edit keeps the base's;
+        changed where the head still holds the base's; otherwise a conflict. Any conflict raises
+        EditConflict with every such path, and nothing is frozen: no conflict markers. The base
+        must be an ancestor of the head, a deleted path must be in the base, and the edit must
+        change the head.
+
+        The comparison reads tree listings, not files; only the edit's own files are read, and
+        the snapshot of the head, which worker checkouts read anyway, gives the new snapshot."""
+        base_commit = self._oid(base_commit)
+        changed = _paths([*writes, *deletes], max_files=self.max_files)  # Also: written and deleted at once.
+        self._checked = _CheckedNames()  # The base's and the head's listings mostly name the same files.
+        try:
+            with self._locked():
+                self._owned()
+                target = self._head()
+            if not self._git(["rev-parse", "--verify", "--quiet", base_commit + "^{commit}"],
+                             git_dir=self.path, allowed=(0, 1)).strip():
+                raise RepositoryError(f"The edit's base {base_commit} is not a commit of the Library repository")
+            try:
+                self._git(["merge-base", "--is-ancestor", base_commit, target], git_dir=self.path)
+            except RepositoryError as error:
+                raise RepositoryError(f"The edit's base {base_commit} is not an ancestor of the head {target}") from error
+            base_files = self._listing(base_commit)
+            head_files = base_files if target == base_commit else self._listing(target)
+        finally:
+            self._checked = None
+        absent = [path for path in deletes if path not in base_files]
+        if absent:
+            raise RepositoryError(f"The edit deletes {len(absent)} path(s) its base does not hold: "
+                                  + ", ".join(sorted(absent)[:20]))
+        written = self._write_blobs(blobs, list(writes.values()))
+        final = dict(head_files)
+        applied: list[str] = []
+        unchanged: list[str] = []
+        conflicts: list[str] = []
+        for path in changed:
+            before, current = base_files.get(path), head_files.get(path)
+            old, now = (before[1] if before else None), (current[1] if current else None)
+            new = written[writes[path]][0] if path in writes else None
+            if now == new or new == old:
+                unchanged.append(path)
+            elif now == old:
+                if new is None:
+                    final.pop(path)
+                else:
+                    final[path] = ("100644", new, written[writes[path]][1])
+                applied.append(path)
+            else:
+                conflicts.append(path)
+        if conflicts:
+            raise EditConflict(conflicts)
+        if not applied:
+            raise RepositoryError("The edit changes nothing at the head: each of its paths already holds the "
+                                  "edit's version or keeps its base's")
+        total = sum(size for _, _, size in final.values())
+        if total > self.max_bytes:
+            raise RepositoryError("Repository snapshot exceeds the configured byte limit")
+        head_snapshot = self.snapshot(target, blobs)
+        files = {item["path"]: item["sha256"] for item in blobs.get_json(head_snapshot)["files"]}
+        if files.keys() != head_files.keys():
+            raise RepositoryError("The head's snapshot does not name the files of its tree")
+        for path in applied:
+            if path in writes:
+                files[path] = writes[path]
+            else:
+                files.pop(path)
+        with self._locked():
+            self._owned()
+            tree = self._tree({path: (mode, oid) for path, (mode, oid, _) in final.items()}, self.path)
+            commit = self._commit(self.path, tree, target, message)
+        snapshot = blobs.put_json({"files": [{"path": path, "sha256": sha} for path, sha in sorted(files.items())]})
+        # Once published, this commit is the head every worker checkout reads first.
+        _SNAPSHOTS[(str(self.path), str(blobs.root), commit)] = snapshot
+        receipt = {"commit": commit, "snapshot": snapshot, "target_head": target, "tree": tree,
+                   "changed_paths": applied, "kind": "library-edit"}
+        with self._locked():  # Publication reads this record under the repository lock.
+            self._write_json(self.control / "publications" / f"{commit}.json", receipt)
+        return {**receipt, "head_snapshot": head_snapshot, "unchanged_paths": unchanged,
+                "written": sum(1 for path in applied if path in writes),
+                "deleted": sum(1 for path in applied if path not in writes),
+                "files": len(final), "bytes": total}
 
     def _frozen_publication(self, commit: str, expected_head: str) -> dict[str, Any]:
         frozen = self._read_json(self.control / "publications" / f"{commit}.json")

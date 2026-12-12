@@ -5,7 +5,7 @@ from pathlib import Path
 from uuid import uuid4
 
 from formal_geyser.coordination.models import Actor, Command, Role
-from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker
+from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker, two_workers
 from tests.coordination.publication_helpers import new_hub
 
 OPERATOR = Actor(role=Role.OPERATOR)
@@ -30,6 +30,7 @@ def corrupt(task):
 
 
 async def two_pending_recruitments(hub):
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     """Two first turns end while the run is paused, so neither helper exists yet."""
     run = await command(hub, "run.start")
     tasks = []

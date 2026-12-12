@@ -509,6 +509,18 @@ class GatewayReceipts:
                           "WHERE validation_artifact_id=?", (reason, artifact_id))
                 return {**row, "validation_state": "blocked", "validation_reason": reason}
             state = "pending" if row["validation_report_json"] is not None else "running"
+            if row["validation_state"] == "queued":
+                row["was_queued"] = True
+                # An older service may have admitted the job before operation bindings existed.
+                # A previous generation's queued event belongs to that generation alone.
+                previous = c.execute(
+                    "SELECT json_extract(payload_json,'$.id') FROM events WHERE object_id=? "
+                    "AND kind='validation.queued' AND json_type(payload_json,'$.id')='text' "
+                    "AND sequence > COALESCE((SELECT MAX(sequence) FROM events WHERE object_id=? "
+                    "AND kind='validation.retry_queued'),0) ORDER BY sequence DESC LIMIT 1",
+                    (artifact_id, artifact_id)).fetchone()
+                if previous:
+                    row["previous_job"] = previous[0]
             c.execute("UPDATE native_call_receipts SET validation_state=?,validation_reason=NULL "
                       "WHERE validation_artifact_id=?", (state, artifact_id))
             return {**row, "validation_state": state, "validation_run_id": run_id}

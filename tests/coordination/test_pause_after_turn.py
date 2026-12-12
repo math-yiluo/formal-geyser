@@ -28,7 +28,8 @@ DECISION = json.dumps({"worker": None})  # An assignment decision: no idle worke
 
 @pytest.fixture
 async def case(tmp_path):
-    hub = await new_hub(tmp_path, config=ProjectConfig(), clock=lambda: 10_000)
+    # The two-worker mode: what follows a first turn includes its collaboration decision.
+    hub = await new_hub(tmp_path, config=ProjectConfig(team_mode="two-worker"), clock=lambda: 10_000)
     root = await command(hub, "task.publish", {"contract": {"title": "Task 0", "objective": "Satisfy the original goal."}})
     run = await command(hub, "run.start")
     yield hub, root, run

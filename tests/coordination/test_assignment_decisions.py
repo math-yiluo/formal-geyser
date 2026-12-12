@@ -14,6 +14,7 @@ from formal_geyser.coordination.runtime import (
     WorkerRunner,
 )
 from formal_geyser.coordination.runtime import claude as claude_runtime
+from tests.coordination.lifecycle_helpers import two_workers
 from tests.coordination.publication_helpers import new_hub
 
 from .wait_helpers import legacy_wait
@@ -225,6 +226,7 @@ async def test_the_operator_chooses_the_decision_model(hub):
 
 
 async def test_recruitment_is_one_yes_or_no_of_the_decision_model_in_its_own_conversation(hub):
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     run = await command(hub, "run.start")
     task = await publish(hub, "Large task")
     attempt = await hub.next_assignment(run["id"])
@@ -242,6 +244,7 @@ async def test_recruitment_is_one_yes_or_no_of_the_decision_model_in_its_own_con
 
 
 async def test_decisions_use_the_codex_account_whatever_the_worker_backend(hub, monkeypatch):
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     monkeypatch.setattr(claude_runtime, "claude_unavailable", lambda config: None)
     await command(hub, "runtime.select_backend", {"backend": "claude"})
     run = await command(hub, "run.start")
@@ -313,6 +316,7 @@ async def test_one_task_that_cannot_be_assigned_does_not_hold_up_the_others(hub,
 
 
 async def test_a_long_invitation_still_lets_a_new_worker_join(hub):
+    await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     run = await command(hub, "run.start")
     task = await publish(hub, "Large task")
     attempt = await hub.next_assignment(run["id"])

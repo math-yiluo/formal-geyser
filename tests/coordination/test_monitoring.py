@@ -812,6 +812,14 @@ def test_parked_ticket_blockers_are_operator_visible(project, change, reason):
     assert "interruption_blocked" in opened(records)
 
 
+def test_a_parked_tickets_snapshot_may_be_stored_as_a_packed_manifest(project):
+    snapshot, _ = add_parked_interruption(project)
+    stored = project / ".task-based" / "objects" / "sha256" / "dd" / snapshot
+    stored.rename(stored.with_name(snapshot + ".tree"))
+    ticket = read_database(project, "run")["interruptions"]["tickets"][0]
+    assert ticket["readiness"] == "candidate"
+
+
 def test_accounting_warning_does_not_block_a_parked_continuation(project):
     add_parked_interruption(project)
     with sqlite3.connect(project / ".task-based" / "state.sqlite3") as connection:

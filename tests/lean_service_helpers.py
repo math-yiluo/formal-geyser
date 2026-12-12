@@ -3,6 +3,7 @@ from __future__ import annotations
 
 from uuid import uuid4
 
+from formal_geyser.coordination.models import LeanServiceConfig
 from formal_geyser.lean_service.executor import JobSpec, run_check
 
 
@@ -33,10 +34,21 @@ class DirectLeanService:
         from tests.conftest import FakeRunner
 
         self.runner = runner or FakeRunner()
+        self.config = LeanServiceConfig()
         self.specs: list[JobSpec] = []
+        self.replay_choices: dict[str, bool] = {}
 
     async def submit(self, spec):
-        parsed = JobSpec.model_validate(spec)
+        spec = spec.copy()
+        attempt = spec.pop("validation_attempt", None)
+        recovering = spec.pop("recovering", False)
+        spec.pop("previous_job", None)
+        parsed = JobSpec.submitted(spec, self.config)
+        if attempt is not None:
+            # As the service has it: an attempt whose check ran keeps that check's choice; one
+            # recovered without a check takes its setting as it is, or replay if it names none.
+            parsed.request.kernel_replay = self.replay_choices.setdefault(
+                attempt, True if recovering and "replay_setting" not in spec else parsed.request.kernel_replay)
         self.specs.append(parsed)
         result = await run_check(parsed.request, runner=self.runner, threads=1)
         return {"id": uuid4().hex, "lane": parsed.lane, "owner": parsed.owner, "label": parsed.label,

@@ -2,9 +2,15 @@
 
 from __future__ import annotations
 
+import logging
+from contextlib import nullcontext
+
+from ..errors import HubError
 from ..models import Actor, Role
-from ..storage import collected_thread_call
+from ..storage import canonical, collected_thread_call
 from .tools import _function
+
+logger = logging.getLogger(__name__)
 
 
 def integrator_operations():
@@ -18,7 +24,7 @@ def integrator_operations():
         ),
         _function(
             "taskhub_batch_prepare",
-            "Prepare one combined workspace from the included accepted contributions. A fresh preparation after deferral excludes its files and retains earlier workspaces.",
+            "Prepare one combined workspace from the included accepted contributions. After a deferral, prepare again before validating: the same workspace is kept, the deferred contribution's files are taken out of it (checkout.rewritten), your edits to other files stay (checkout.kept_edits) and an edit of yours to a rewritten file is undone (checkout.discarded_edits). When the workspace cannot be kept, a fresh one without your edits is prepared.",
             {},
             [],
         ),
@@ -30,19 +36,19 @@ def integrator_operations():
         ),
         _function(
             "taskhub_batch_validate",
-            "Freeze and validate the combined tree. Public Markdown-only changes use document checks without Lean; other changes use normal domain validation. Returns exact per-contribution reports.",
-            {},
+            "Freeze and validate the combined tree. Public Markdown-only changes use document checks without Lean; other changes use normal domain validation, which also refuses a name two modules would declare and, before Lean, an edit of a Library module that too many modules import. Returns exact per-contribution reports.",
+            {"rebuild": {"type": "array", "items": text, "maxItems": 100, "description": "Only after a round was refused for it: the paths of the edited Library modules, as that refusal listed them, whose edit you keep although everything behind them is compiled again."}},
             [],
         ),
         _function(
             "taskhub_batch_publish",
-            "Submit the exact validated batch round for publication after process quiescence. The original independent reviews remain the semantic acceptance; you remain responsible for a semantically consistent integrated Library.",
+            "Submit the exact validated batch round for publication after process quiescence. The original independent reviews remain the semantic acceptance (a contribution shown as review_waived has none); you remain responsible for a semantically consistent integrated Library.",
             {"round_id": text},
             ["round_id"],
         ),
         _function(
             "taskhub_batch_defer",
-            "Isolate a problematic contribution with a reason; rebuild and revalidate the remaining batch before publication. This is not mathematical rejection or withdrawal. Say when it can return by itself: retry_after_fault for a sound contribution whose batch a fault of the service or the machine stopped, retry_after for the accepted contributions it needs in the Library first.",
+            "Isolate a problematic contribution with a reason; prepare again and revalidate the remaining batch before publication. This is not mathematical rejection or withdrawal. Say when it can return by itself: retry_after_fault for a sound contribution whose batch a fault of the service or the machine stopped, retry_after for the accepted contributions it needs in the Library first.",
             {"candidate_id": text, "reason": text,
              "retry_after_fault": {"type": "boolean", "description": "The contribution is sound; a fault of the service or the machine stopped its batch. It is queued again once a batch of mathematics has been published, or after six hours."},
              "retry_after": {"type": "array", "items": text, "maxItems": 50, "description": "Candidate IDs of accepted contributions this one needs in the Library first. It is queued again once all of them are published."}},
@@ -64,10 +70,56 @@ def integrator_operations():
 
 
 def _contribution_summary(artifact: dict, report: dict) -> str:
-    """One line per contribution: its kind, its review verdict and the start of the rationale."""
+    """One line per contribution: its kind, its review verdict (or that its review was waived) and
+    the start of the rationale."""
     rationale = " ".join(str(report.get("rationale") or "").split())
-    line = f"{artifact['kind']} {artifact['id']}: review {report.get('verdict', 'approve')}"
+    verdict = "waived" if report.get("review_phase") == "waived" else report.get("verdict", "approve")
+    line = f"{artifact['kind']} {artifact['id']}: review {verdict}"
     return line + (f"; {rationale[:200]}" + ("…" if len(rationale) > 200 else "") if rationale else "")
+
+
+UNRECORDED_VALIDATION = (
+    " The validation of the frozen tree had ended when this was found. Nothing records it and it "
+    "grants nothing, but its report is given here under `validation`: what it finds in files that "
+    "the next preparation keeps still holds. Repair that before the next batch_validate, besides "
+    "excluding the changed contribution and preparing again.")
+
+
+async def _unrecorded_validation(runner, error, batch, reports):
+    """The answer of batch_validate when a contribution of the batch was changed or withdrawn
+    while its round was validated: the refusal, and with it what the validation found.
+
+    The round cannot be recorded, so its reports are not stored; yet a build's findings in the
+    files of the other contributions hold for the tree prepared next. Told of the
+    withdrawals alone, the Integrator would take the build for not run and bring the same
+    failing files to a later round.
+
+    One validation of the final tree gives every contribution the same report but for its
+    policy: equal reports are given once, with the number of contributions they are for. Their
+    details are kept as those of a recorded round are (a `reason`, and the whole in a report
+    file), so the answer stays as small as a recorded failure's."""
+    distinct: dict[str, dict] = {}
+    for candidate_id in sorted(reports):
+        report = reports[candidate_id]
+        body = {key: value for key, value in report.items() if key != "policy"}
+        entry = distinct.setdefault(canonical(body), {"report": body, "contributions": 0, "policies": []})
+        entry["contributions"] += 1
+        if report.get("policy") not in entry["policies"]:
+            entry["policies"].append(report.get("policy"))
+    found = []
+    for entry in distinct.values():
+        compact = await collected_thread_call(runner.hub.reports.report, entry["report"])
+        found.append({"contributions": entry["contributions"], "policies": entry["policies"], "report": compact})
+    logger.info("Batch %s, round %s: its validation ended (%s) and is not recorded, a contribution changed "
+                "or was withdrawn meanwhile", batch["id"], batch["round_id"],
+                ", ".join(sorted({str(item["report"].get("verdict")) for item in found})))
+    return {
+        "error": {"code": error.code, "message": error.message + UNRECORDED_VALIDATION},
+        "batch_id": batch["id"],
+        "round_id": batch["round_id"],
+        "validation_recorded": False,
+        "validation": found,
+    }
 
 
 async def dispatch_integrator(runner, attempt, name, args, key, native_call=None):
@@ -110,14 +162,21 @@ async def dispatch_integrator(runner, attempt, name, args, key, native_call=None
         if items and all(item["artifact"]["kind"] == "note.wiki" for item in items):
             base = await collected_thread_call(runner.hub._repository().snapshot,
                                                batch["round"]["target_head"], runner.hub.blobs)
-        reports = await validate_batch(runner.plugin, runner.hub, items, frozen["snapshot"],
-                                       base_snapshot=base)
-        result = await command(
-            "integrator.validation",
-            {"batch_id": batch["id"], "round_id": batch["round_id"], "reports": reports},
-            actor=bound,
-            suffix=":validation",
-        )
+        bind = getattr(runner.plugin, "validation_attempt", None)
+        with bind("integrator-round", batch["round_id"]) if bind else nullcontext():
+            reports = await validate_batch(runner.plugin, runner.hub, items, frozen["snapshot"],
+                                           base_snapshot=base, rebuild=args.get("rebuild"))
+        try:
+            result = await command(
+                "integrator.validation",
+                {"batch_id": batch["id"], "round_id": batch["round_id"], "reports": reports},
+                actor=bound,
+                suffix=":validation",
+            )
+        except HubError as error:
+            if error.code != "BATCH_INPUT_CHANGED":
+                raise
+            return await _unrecorded_validation(runner, error, batch, reports)
         return result
     operation = {
         "taskhub_batch_status": "integrator.status",
@@ -144,7 +203,8 @@ async def dispatch_integrator(runner, attempt, name, args, key, native_call=None
                 "summary": _contribution_summary(artifact, report),
                 "candidate": _candidate_entry(artifact, material),
                 "introduction": _author_introduction(material, entry["review"], artifact),
-                "independent_review": material.json(report),
+                # A waived contribution had no reviewer: what it has instead is named for what it is.
+                "review_waived" if entry["acceptance"].get("waived") else "independent_review": material.json(report),
                 "acceptance_conditions": host_entry(entry["host"], entry["conditions"], material),
             }
             if report.get("integration_notes"):

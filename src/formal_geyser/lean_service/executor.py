@@ -1,7 +1,7 @@
 """One Lean check, as the Lean service runs it.
 
 A check verifies the registered environment, builds the requested modules in a persistent
-build slot, replays the built declarations through the kernel when the check is official,
+build slot, replays the built declarations through the kernel when requested,
 and inspects the requested declarations while the slot is still held. The source is either
 a frozen snapshot from the project's blob store (official checks) or an agent's working
 directory, read in place (development checks); compiled outputs stay in the slot, never in
@@ -16,13 +16,14 @@ import os
 import re
 import stat
 import time
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Annotated, Any, Literal
 
 from pydantic import Field, ValidationError, model_validator
 
 from .. import offload
-from ..coordination.models import StrictModel
+from ..coordination.models import REPLAY_SETTINGS, LeanServiceConfig, StrictModel
 from ..coordination.snapshot_limits import MAX_SNAPSHOT_FILES
 from ..coordination.storage import SKIPPED_DIRECTORIES, BlobStore, digest
 from ..lake_build import RECIPE_VERSION, REPLAY_VERSION, timed
@@ -38,6 +39,7 @@ from ..schemas import EnvironmentRecord, LeanModule, LeanName
 from ..tooling import LeanTooling, failed_check_verdict, replay_helper
 
 EXECUTOR_VERSION = 1
+NAMES_VERSION = 1  # Bump when what a check that reads names reports changes.
 
 
 class Inspection(StrictModel):
@@ -55,6 +57,12 @@ class CheckRequest(StrictModel):
     modules: Annotated[list[LeanModule], Field(min_length=1, max_length=MAX_SNAPSHOT_FILES)]
     kernel_replay: bool = True
     inspections: Annotated[list[Inspection], Field(max_length=20)] = []
+    # After the build, read the names of every built module and of the dependencies, and the
+    # names two of them declare (lean_tools/ModuleNames.lean, name_index): the Integrator's check.
+    names: bool = False
+    # Earlier builds whose compiled outputs are taken for the modules they compiled from the same
+    # source, in place of compiling them (lake_adopt.py): the check of an initial Library.
+    adopt: Annotated[list[str], Field(max_length=8)] = []
 
     @model_validator(mode="after")
     def one_source(self):
@@ -64,6 +72,11 @@ class CheckRequest(StrictModel):
             raise ValueError("A working directory must be an absolute path")
         if self.overlay is not None and self.directory is None:
             raise ValueError("A draft is checked over a working directory")
+        if self.names and self.snapshot is None:
+            raise ValueError("Names are read only from a check of a frozen snapshot")
+        if self.adopt and (self.snapshot is None or any(not Path(value).is_absolute() for value in self.adopt)):
+            raise ValueError("Compiled outputs are taken only into a check of a frozen snapshot, "
+                             "from builds named by absolute paths")
         return self
 
 
@@ -76,6 +89,20 @@ class JobSpec(StrictModel):
     blocking: bool = False
     request: CheckRequest
 
+    @classmethod
+    def submitted(cls, body: dict[str, Any], config: LeanServiceConfig) -> JobSpec:
+        """Resolve the operator's choice before deduplication. The stored spec keeps the boolean."""
+        submission = body.copy()
+        setting = submission.pop("replay_setting", None)
+        spec = cls.model_validate(submission)
+        if setting is not None:
+            if setting not in REPLAY_SETTINGS:
+                raise ValueError("Unknown kernel replay setting")
+            spec.request.kernel_replay = getattr(config, setting)
+            if setting == "replay_deferred" and not spec.request.kernel_replay:
+                raise ValueError("Deferred initial Library replay is disabled in Lean service controls")
+        return spec
+
 
 def content_key(spec: JobSpec) -> str | None:
     """Official checks of the same frozen input under the same environment are one job."""
@@ -83,11 +110,28 @@ def content_key(spec: JobSpec) -> str | None:
     if request.snapshot is None:
         return None
     helpers = Path(str(replay_helper())).parent
-    return digest({"executor": EXECUTOR_VERSION, "recipe": RECIPE_VERSION, "replay": REPLAY_VERSION,
-                   "environment": request.environment, "snapshot": request.snapshot,
-                   "modules": request.modules, "kernel_replay": request.kernel_replay,
-                   "inspections": [item.model_dump(mode="json") for item in request.inspections],
-                   "helpers": {name: file_sha256(helpers / name) for name in ("KernelReplay.lean", "Inspect.lean")}})
+    content = {"executor": EXECUTOR_VERSION, "recipe": RECIPE_VERSION, "replay": REPLAY_VERSION,
+               "environment": request.environment, "snapshot": request.snapshot,
+               "modules": request.modules, "kernel_replay": request.kernel_replay,
+               "inspections": [item.model_dump(mode="json") for item in request.inspections],
+               "helpers": {name: file_sha256(helpers / name) for name in ("KernelReplay.lean", "Inspect.lean")}}
+    if request.names:
+        # Only a check that reads names names it, so every other check keeps its identity.
+        content.update(names=NAMES_VERSION, names_helper=file_sha256(helpers / "ModuleNames.lean"))
+    if request.adopt:
+        content.update(adopt=request.adopt)  # As for names: every other check keeps its identity.
+    return digest(content)
+
+
+def check_replay_evidence(compilation: dict, requested: bool) -> bool:
+    """Bind a delivered report to the job's choice, including results from older services."""
+    compilation["kernel_replay_requested"] = requested
+    replay = compilation.get("kernel_replay")
+    if requested and compilation.get("ok") and not (isinstance(replay, dict) and replay.get("ok") is True):
+        compilation.update(ok=False, unreadable_output=True, missing_replay_evidence=True,
+                           reason="The requested kernel replay has no passing evidence")
+        return False
+    return True
 
 
 def _lean_paths(paths) -> list[str]:
@@ -280,25 +324,42 @@ def prepared_sources(blobs: str, snapshot: str | None, directory: str | None, ov
     with timed(timings, "sources"):
         if snapshot is not None:
             sources = snapshot_sources(BlobStore(Path(blobs)), snapshot, max_files=max_files, max_bytes=max_bytes)
-        elif closure:
-            sources, outside = closure_sources(Path(str(directory)), Path(overlay) if overlay is not None else None,
-                                               modules, max_files=max_files, max_bytes=max_bytes)
         else:
-            sources = working_sources(Path(str(directory)), max_files=max_files, max_bytes=max_bytes)
-            if overlay is not None:
-                sources.update(working_sources(Path(overlay), max_files=max_files, max_bytes=max_bytes))
-                if len(sources) > max_files or sum(len(body) for body in sources.values()) > max_bytes:
-                    raise RegistryError("The Lean sources exceed the snapshot limits")
+            sources, outside = _working_inputs(directory, overlay, modules, closure, max_files, max_bytes)
     for module in modules:
         if module_path(module) not in sources:
             raise RegistryError(f"Missing source module: {module}")
     found: dict[str, Any] = {}
     with timed(timings, "digest"):
-        found["sources_sha256"] = digest({path: hashlib.sha256(body).hexdigest() for path, body in sources.items()})
+        found["sources_sha256"] = _source_digest(sources)
         found["library_imports"] = sorted(library_imports(sources) if outside is None else outside)
     with timed(timings, "heartbeats"):
         found["unlimited"] = unlimited_heartbeats(sources, modules)
     return sources, found, timings
+
+
+def _working_inputs(directory, overlay, modules, closure, max_files, max_bytes):
+    root = Path(directory)
+    if closure:
+        return closure_sources(root, Path(overlay) if overlay is not None else None, modules,
+                               max_files=max_files, max_bytes=max_bytes)
+    sources = working_sources(root, max_files=max_files, max_bytes=max_bytes)
+    if overlay is not None:
+        sources.update(working_sources(Path(overlay), max_files=max_files, max_bytes=max_bytes))
+        if len(sources) > max_files or sum(len(body) for body in sources.values()) > max_bytes:
+            raise RegistryError("The Lean sources exceed the snapshot limits")
+    return sources, None
+
+
+def _source_digest(sources: dict[str, bytes]) -> str:
+    return digest({path: hashlib.sha256(body).hexdigest() for path, body in sources.items()})
+
+
+def development_digest(request: CheckRequest, closure: bool) -> str:
+    limits = EnvironmentRecord.model_validate(request.environment).limits
+    sources, _ = _working_inputs(request.directory, request.overlay, request.modules, closure,
+                                 limits.snapshot_file_limit, limits.snapshot_byte_limit)
+    return _source_digest(sources)
 
 
 def project_closure(sources: dict[str, bytes], modules: list[str]) -> set[str]:
@@ -386,6 +447,12 @@ def _refused(request: CheckRequest, sources: dict[str, bytes], messages: list[di
     return report
 
 
+def repeated_timeout_reason(job_id: str, retry_at: float) -> str:
+    until = datetime.fromtimestamp(retry_at, UTC).strftime("%Y-%m-%d %H:%M:%S UTC")
+    return (f"Development check {job_id} already reached its time limit with these exact inputs. "
+            f"Edit the check or its inputs to run now, or retry unchanged after {until}.")
+
+
 def stopped_reason(lane: str, seconds: float) -> str:
     """Why a check that reached its lane's time limit was stopped."""
     if lane == "interactive":
@@ -459,6 +526,7 @@ def memory_limited(request: CheckRequest, lane: str, limit_gib: float, observed:
     # The process error makes a reader that does not know `memory_limited` take it as unavailable
     # too.
     compilation = {"ok": False, "proof_accepted": False, "validation_method": "lean-service", "reason": reason,
+                   "kernel_replay_requested": request.kernel_replay,
                    "process": {"memory_limited": True, "memory": observed, "error": stopped,
                                **({"ended_by_system": True} if by_system else {})},
                    "diagnostics": {"messages": [], "other_output": [], "errors": 0, "warnings": 0},
@@ -521,12 +589,34 @@ def definitive(result: dict) -> bool:
     compilation = result.get("compilation") or {}
     if not compilation.get("ok"):
         return failed_check_verdict(compilation) == "rejected"
+    names = result.get("names")
+    if names is not None and not names.get("ok"):
+        return False  # The names helper did not complete: no finding, so the check runs again.
     return all(item.get("ok") or failed_check_verdict(item) == "rejected" for item in result.get("inspections", []))
+
+
+async def module_names(tooling: LeanTooling, request: CheckRequest, build_directory: Path, tree: str) -> dict:
+    """The names of the built modules and of the dependencies, kept in the name index of the
+    environment (name_index.record_names), and the clashes among them; `ok` false, and no finding,
+    when the helper did not complete."""
+    from .. import name_index
+
+    environment = request.environment
+    root = name_index.names_root(request.blobs, environment)
+    toolchain = tooling.executable().parent.parent / "lib" / "lean"
+    dependencies = await offload.call(name_index.dependency_modules, request.blobs, environment, str(toolchain))
+    listing = not await asyncio.to_thread(name_index.dependency_path(root).is_file)
+    return await tooling.module_names(
+        build_directory, list(request.modules), dependencies, await tooling.checked_library_paths(),
+        list_dependencies=listing,
+        record=lambda output, asked: offload.call(name_index.record_names, output, asked, str(root), tree,
+                                                  request.snapshot))
 
 
 async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch: Path | None = None,
                     sessions=None, owner: str | None = None, time_limit: float | None = None,
-                    time_limit_reason: str | None = None, build_slots: int | None = None) -> dict:
+                    time_limit_reason: str | None = None, build_slots: int | None = None,
+                    previous_timeout=None) -> dict:
     """The check's result; a rejection of the input is a result too. A development check of one
     module goes to the owner's resident session when `sessions` can serve it, and any other
     development check builds in that session's directory; both read only the modules and the
@@ -534,7 +624,8 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
     Lean's heartbeat limit off are refused unrun. `time_limit` is the seconds of the check's own
     time, its suspended time not counted: whichever of its Lean processes, or its session check,
     is running when it runs out is stopped, and the check ends unavailable with
-    `time_limit_reason`. Its build waits for one of `build_slots` build slots (None: no limit).
+    `time_limit_reason`. Its build waits for one of `build_slots` build slots (None: no limit),
+    and says so to a runner that asks for it (lake_build._compilation_slot).
     Cancelled because one of its processes held too much memory (the
     runner's `memory_stop`), it ends unavailable with what it had found by then. Its `timings` give
     the seconds of each step; the compilation's own steps are in `compilation.timings`."""
@@ -577,6 +668,16 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
 
         # A development check reads only its modules and the project modules they import.
         sources, unlimited = await prepare(served or private)
+        if previous_timeout is not None:
+            earlier = previous_timeout(result["sources_sha256"])
+            if earlier is not None:
+                job_id, retry_at = earlier
+                reason = repeated_timeout_reason(job_id, retry_at)
+                compilation = _refused(request, sources, [], reason=reason)
+                compilation["process"] = {"error": reason}
+                result.update(compilation=compilation, inspections=[], definitive=False,
+                              previous_timeout=job_id, retry_at=retry_at)
+                return result
         if unlimited:
             result["compilation"] = _refused(request, sources, unlimited, reason=UNLIMITED_HEARTBEATS)
             result["inspections"] = []
@@ -602,6 +703,7 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
                 reason = time_limit_reason or stopped_reason("interactive", time_limit)
                 result["compilation"] = _refused(request, sources, found.get("messages", []), timed_out=True,
                                                  reason=f"{reason} {where}".rstrip())
+                result["lane_timeout"] = True
                 result["inspections"] = []
                 result["definitive"] = definitive(result)
                 return result
@@ -620,10 +722,12 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
         compiling = time.monotonic()
         async with (sessions.build(tooling, request, sources, owner=owner, threads=threads) if private
                     else tooling.compilation(sources, request.modules, kernel_replay=request.kernel_replay,
-                                             threads=threads)) as compilation:
+                                             threads=threads,
+                                             adopt=[Path(item) for item in request.adopt])) as compilation:
             timings["compilation"] = round(time.monotonic() - compiling, 3)
             result["compilation"] = compilation
             result["inspections"] = []
+            check_replay_evidence(compilation, request.kernel_replay)
             if compilation["ok"]:
                 with timed(timings, "inspections"):
                     for item in request.inspections:
@@ -631,11 +735,20 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
                                                            item.declaration, statement=item.statement)
                         result["inspections"].append({"module": item.module, "declaration": item.declaration,
                                                       **inspection})
+            if compilation["ok"] and request.names and not private:
+                # The built modules are read while the slot is still held: after it, another
+                # build may replace them.
+                with timed(timings, "names"):
+                    result["names"] = await module_names(tooling, request, Path(compilation["build_directory"]),
+                                                         result["sources_sha256"])
             releasing = time.monotonic()
         # Releasing the slot also waits for the cache maintenance that ran beside the build.
         timings["release"] = round(time.monotonic() - releasing, 3)
         if time_limit is not None and remaining() <= 1.0 and timed_out(result):
             result["compilation"]["reason"] = time_limit_reason or stopped_reason("", time_limit)
+            # A shorter per-process limit could also have stopped a helper before cleanup.
+            if limits.timeout_seconds is None or time_limit <= limits.timeout_seconds:
+                result["lane_timeout"] = True
         # The registered environment is unchanged after the build too.
         with timed(timings, "library_check"):
             await asyncio.to_thread(tooling.executable)
@@ -653,5 +766,8 @@ async def run_check(request: CheckRequest, *, runner, threads: int = 1, scratch:
             current.uncancel()  # The service cancelled the run for this ending only.
         lane, limit_gib, observed = stopped
         return memory_limited(request, lane, limit_gib, observed, result=result)
+    finally:
+        if "compilation" in result:
+            result["compilation"]["kernel_replay_requested"] = request.kernel_replay
     result["definitive"] = definitive(result)
     return result

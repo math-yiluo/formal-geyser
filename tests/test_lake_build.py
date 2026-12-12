@@ -1,6 +1,7 @@
 """Persistent Lake cache tests; real tests use tiny language fixtures, never a workload."""
 
 import asyncio
+import json
 import os
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from formal_geyser.lake_build import (
     _workspace,
     build_output_limit,
     lake_targets,
+    library_names,
 )
 from formal_geyser.paths import module_path
 from formal_geyser.process import ProcessResult, ProcessRunner
@@ -164,6 +166,129 @@ async def test_a_build_under_the_slot_limit_waits_for_a_slot_held_elsewhere(tmp_
     assert taken == ["0"]
 
 
+class Told:
+    """A runner that asks to be told of a build's wait for a slot, as the Lean service's does."""
+
+    def __init__(self):
+        self.said, self.threads = [], asyncio.Event()
+
+    def slot_waiting(self):
+        self.said.append("waiting")
+
+    async def slot_taken(self):
+        self.said.append("taken")
+        await self.threads.wait()
+        self.said.append("threads")
+
+
+async def test_a_build_that_waits_for_a_slot_tells_the_runner_that_asks_and_no_other(tmp_path, monkeypatch):
+    from formal_geyser import lake_build
+
+    monkeypatch.setattr(lake_build, "SLOT_POLL_SECONDS", 0.01)
+    namespace, taken = "t" * 20, []
+
+    async def build(name, runner, release, timings=None):
+        async with lake_build._compilation_slot(tmp_path, namespace, 1, runner, timings) as slot:
+            taken.append((name, slot.name))
+            await release.wait()
+
+    # A build that finds a slot free says nothing.
+    first, release = Told(), asyncio.Event()
+    one = asyncio.create_task(build("first", first, release))
+    await until(lambda: taken)
+    assert first.said == []
+    # One that finds it held says that it waits, once. A runner that does not ask, as any runner
+    # outside the Lean service, is told nothing and waits its turn as before.
+    second, timings, ended = Told(), {}, asyncio.Event()
+    two = asyncio.create_task(build("second", second, ended, timings))
+    await asyncio.sleep(0.05)
+    three = asyncio.create_task(build("third", ProcessRunner(), ended))
+    await asyncio.sleep(0.05)
+    assert second.said == ["waiting"] and taken == [("first", "0")]
+    # With the slot it waits until its job has its threads again, holding the slot meanwhile;
+    # only then is the slot the build's.
+    release.set()
+    await one
+    await until(lambda: second.said == ["waiting", "taken"])
+    await asyncio.sleep(0.05)
+    assert taken == [("first", "0")]
+    second.threads.set()
+    await until(lambda: len(taken) == 2)
+    assert taken[-1] == ("second", "0") and second.said == ["waiting", "taken", "threads"]
+    assert timings["slot_threads"] >= 0.04
+    ended.set()
+    await asyncio.gather(two, three)
+    assert taken[-1] == ("third", "0")
+    # A slot that another process holds: it says so once, however often it looks again.
+    fourth = Told()
+    fourth.threads.set()
+    with _workspace(tmp_path / "workspaces" / namespace):
+        four = asyncio.create_task(build("fourth", fourth, ended))
+        await asyncio.sleep(0.1)
+        assert fourth.said == ["waiting"]
+    await four
+    assert fourth.said == ["waiting", "taken", "threads"] and taken[-1] == ("fourth", "0")
+    # Cancelled while it waits for its threads, it gives the slot back.
+    holds, fifth = asyncio.Event(), Told()
+    holder = asyncio.create_task(build("holder", None, holds))
+    await until(lambda: taken[-1] == ("holder", "0"))
+    five = asyncio.create_task(build("fifth", fifth, ended))
+    await asyncio.sleep(0.05)
+    holds.set()
+    await holder
+    await until(lambda: fifth.said == ["waiting", "taken"])
+    five.cancel()
+    await asyncio.gather(five, return_exceptions=True)
+    async with lake_build._compilation_slot(tmp_path, namespace, 1, Told()) as slot:
+        assert slot.name == "0" and taken[-1] == ("holder", "0")
+    # Without a limit on builds nobody waits, and nothing is said.
+    quiet = Told()
+    async with (lake_build._compilation_slot(tmp_path, namespace, None, quiet) as one_slot,
+                lake_build._compilation_slot(tmp_path, namespace, None, quiet) as other_slot):
+        assert one_slot != other_slot and quiet.said == []
+
+
+async def test_outside_the_lean_service_a_build_past_the_slot_limit_waits_as_before(proof_case, tmp_path, monkeypatch):
+    from formal_geyser import lake_build
+
+    hub, _, _ = proof_case
+    asked, gate = [], lake_build._slot_gate
+    monkeypatch.setattr(lake_build, "_slot_gate", lambda root, limit: asked.append(root) or gate(root, limit))
+    env = EnvironmentRecord.model_validate(hub.artifacts["environment-1"]["data"])
+    directory = tmp_path / "source"
+    source(directory, "Example.lean", "def exampleValue : Nat := 1\n")
+
+    class Held(FakeRunner):
+        """Its first build waits in Lake until it is let go."""
+
+        def __init__(self):
+            super().__init__()
+            self.entered, self.release, self.builds = asyncio.Event(), asyncio.Event(), 0
+
+        async def run(self, argv, **kwargs):
+            if "build" in argv:
+                self.builds += 1
+                if not self.entered.is_set():
+                    self.entered.set()
+                    await self.release.wait()
+            return await super().run(argv, **kwargs)
+
+    runner = Held()
+    assert not hasattr(runner, "slot_waiting") and not hasattr(ProcessRunner(), "slot_waiting")
+    tooling = LeanTooling(env, hub.blobs, runner, build_slots=1)
+    first = asyncio.create_task(tooling.compile(directory, ["Example"], kernel_replay=False))
+    await asyncio.wait_for(runner.entered.wait(), 30)
+    second = asyncio.create_task(tooling.compile(directory, ["Example"], kernel_replay=False))
+    await until(lambda: len(asked) == 2, 60)  # It has reached the slots.
+    await asyncio.sleep(0.3)
+    assert runner.builds == 1  # The second waits for the slot.
+    runner.release.set()
+    reports = await asyncio.gather(first, second)
+    assert all(report["ok"] for report in reports) and reports[0]["workspace"] == reports[1]["workspace"]
+    assert reports[1]["timings"]["slot"] >= 0.25 > reports[0]["timings"]["slot"]
+    assert all("slot_threads" not in report["timings"] for report in reports)
+
+
 async def test_changed_lake_cannot_silently_change_the_environment(proof_case, tmp_path):
     hub, _, _ = proof_case
     env = EnvironmentRecord.model_validate(hub.artifacts["environment-1"]["data"])
@@ -188,6 +313,35 @@ async def test_successful_exit_without_outputs_is_not_acceptance(proof_case, tmp
 
     report = await LeanTooling(env, hub.blobs, Empty()).compile(directory, ["Example"])
     assert not report["ok"] and failed_check_verdict(report) == "unavailable"
+
+
+async def test_a_build_the_service_ended_after_an_error_says_so_in_its_report(proof_case, tmp_path):
+    hub, _, _ = proof_case
+    env = EnvironmentRecord.model_validate(hub.artifacts["environment-1"]["data"])
+    directory = tmp_path / "source"
+    source(directory, "Example.lean", "def exampleValue : Nat := missing\n")
+    ended = {"after_seconds": 300.0, "failed": 1, "failed_modules": ["Example"], "refused": 4}
+
+    class Ended:
+        """As the Lean service's runner after a build it ended (JobRunner.build_ended_early)."""
+        returncode, asked = 1, 0
+
+        async def run(self, argv, **kwargs):
+            output = "error: Example.lean:1:27: unknown identifier 'missing'\n" if self.returncode else ""
+            return ProcessResult(tuple(argv), self.returncode, output, "", 0.01)
+
+        def build_ended_early(self):
+            self.asked += 1
+            return ended
+
+    runner = Ended()
+    report = await LeanTooling(env, hub.blobs, runner).compile(directory, ["Example"])
+    assert not report["ok"] and report["ended_early"] == ended and runner.asked == 1
+    assert failed_check_verdict(report) == "rejected"
+    # Only a failed build carries it: nothing ends a build that met no error.
+    runner.returncode = 0
+    report = await LeanTooling(env, hub.blobs, runner).compile(directory, ["Example"])
+    assert "ended_early" not in report
 
 
 async def test_parallel_builds_use_separate_slots(proof_case, tmp_path):
@@ -253,6 +407,32 @@ async def test_real_lake_incremental_build_and_deleted_import(real_tooling, tmp_
     (root / "Base.lean").unlink()
     deleted = await real_tooling.compile(root, ["Use", "Other"])
     assert not deleted["ok"], deleted
+
+
+async def test_real_outputs_of_an_earlier_build_are_taken_and_are_up_to_date_for_the_compiler(real_tooling, tmp_path):
+    root = tmp_path / "input"
+    source(root, "Base.lean", "def sampleValue : Nat := 1\n")
+    source(root, "Use.lean", "import Base\ndef useValue : Nat := sampleValue\n")
+    first = await real_tooling.compile(root, ["Base", "Use"])
+    assert first["ok"], first["process"]["stdout"] + first["process"]["stderr"]
+    earlier = Path(first["workspace"])
+    # Another instance, with its own slots and artifact cache, and one module the earlier build lacks.
+    source(root, "Fresh.lean", "import Base\ndef freshValue : Nat := sampleValue + 2\n")
+    other = LeanTooling(real_tooling.environment, BlobStore(tmp_path / "other/blobs"), ProcessRunner())
+    modules = ["Base", "Use", "Fresh"]
+    taken = await other.compile(root, modules, adopt=[earlier])
+    assert taken["ok"], taken["process"]["stdout"] + taken["process"]["stderr"]
+    assert taken["adoption"]["approved"] == 2 and taken["adoption"]["differing"] == 0, taken["adoption"]
+    assert taken["adoption"]["refused"] == {"the earlier build has no record of it": 1}
+    assert taken["kernel_replay"]["ok"]  # Outputs taken are replayed as any others.
+    slot = Path(taken["build_directory"])
+    for name in ("Base", "Use"):
+        assert (slot / f"{name}.olean").read_bytes() == (earlier / f".lake/build/lib/lean/{name}.olean").read_bytes()
+    assert not list(Path(taken["workspace"]).rglob("*.setup.json"))
+    assert not (tmp_path / "other/lake/adopt").exists() or not list((tmp_path / "other/lake/adopt").rglob("*.json"))
+    # Lake recorded them under its own hashes: the registered compiler has nothing to compile.
+    again = await other.compile(root, modules)
+    assert again["ok"] and set(again["reused_modules"]) == set(modules), again
 
 
 async def test_real_exact_target_inspection_without_audit(real_tooling, tmp_path):
@@ -366,6 +546,51 @@ def test_synchronize_projects_sources_and_refuses_a_link_anywhere_below(tmp_path
     os.symlink(tmp_path, slot / "source" / "Sub" / "Escape", target_is_directory=True)
     with pytest.raises(ValueError, match="Linked"):
         _synchronize(slot, {"A.lean": b"a"}, "key", [])
+
+
+def test_the_lakefile_names_a_top_level_name_once_unless_a_source_imports_under_it_from_outside(tmp_path):
+    sources = {"Top.lean": b"import Top.A\n", "Top/A.lean": b"import Mathlib.Data.Nat.Basic\n",
+               "Top/Sub/B.lean": b"/- A comment. -/\nimport Top.A\n", "Other/C.lean": b"import Top.Sub.B\n"}
+    assert library_names(sources) == (["Other", "Top"], ["Other.*", "Top.*"])
+    slot = tmp_path / "slot"
+    slot.mkdir()
+    _synchronize(slot, sources, "key", [])
+    assert '\nroots = ["Other", "Top"]\nglobs = ["Other.*", "Top.*"]\n' in (slot / "lakefile.toml").read_text()
+    # A source imports a module under `Other` that the sources do not hold, as a library's module
+    # or a misspelt one: Lake must not take it for the project's, so `Other` keeps a root a module.
+    sources["Other/D.lean"] = b"import Other.Missing\nimport Top\n"
+    assert library_names(sources) == (["Top", "Other.C", "Other.D"], ["Top.*", "Other.C", "Other.D"])
+    # A header that cannot be read may import anything: every module is named, as before.
+    sources["Top/Sub/B.lean"] = b"\xff"
+    modules = ["Other.C", "Other.D", "Top", "Top.A", "Top.Sub.B"]
+    assert library_names(sources) == (modules, modules)
+    _synchronize(slot, sources, "key", [])
+    written = (slot / "lakefile.toml").read_text()
+    assert f'\nroots = {json.dumps(modules)}\n' in written and "globs" not in written
+
+
+async def test_real_lake_builds_nested_modules_named_by_prefix_and_fails_on_a_missing_one_as_before(real_tooling, tmp_path):
+    root = tmp_path / "input"
+    source(root, "Pkg/Base.lean", "def sampleValue : Nat := 1\n")
+    source(root, "Pkg/Sub/Use.lean", "import Pkg.Base\ndef useValue : Nat := sampleValue\n")
+    source(root, "Lone.lean", "import Pkg.Sub.Use\ndef loneValue : Nat := useValue\n")
+    modules = ["Pkg.Base", "Pkg.Sub.Use", "Lone"]
+    first = await real_tooling.compile(root, modules)
+    assert first["ok"], first["process"]["stdout"] + first["process"]["stderr"]
+    assert 'globs = ["Lone.*", "Pkg.*"]' in (Path(first["workspace"]) / "lakefile.toml").read_text()
+    again = await real_tooling.compile(root, modules)
+    assert again["ok"] and set(again["reused_modules"]) == set(modules), again
+    # An import of a module under `Pkg` that is nowhere: `Pkg` is named a module at a time, and the
+    # build fails as it did when every name was.
+    source(root, "Pkg/Sub/Use.lean", "import Pkg.Base\nimport Pkg.Gone\ndef useValue : Nat := sampleValue\n")
+    missing = await real_tooling.compile(root, modules)
+    assert not missing["ok"], missing
+    assert ('globs = ["Lone.*", "Pkg.Base", "Pkg.Sub.Use"]'
+            in (Path(missing["workspace"]) / "lakefile.toml").read_text())
+    source(root, "Pkg/Sub/Use.lean", "import Pkg.Base\ndef useValue : Nat := sampleValue + 1\n")
+    repaired = await real_tooling.compile(root, modules)
+    assert repaired["ok"] and "Pkg.Base" in repaired["reused_modules"], repaired
+    assert {"Pkg.Sub.Use", "Lone"} <= set(repaired["built_modules"])
 
 
 def test_output_times_cover_compiled_files_only(tmp_path):

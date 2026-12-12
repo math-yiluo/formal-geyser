@@ -25,7 +25,15 @@ from formal_geyser.process import ProcessRunner  # noqa: E402
 from formal_geyser.registry import file_sha256  # noqa: E402
 from tests.conftest import FakeRunner  # noqa: E402
 from tests.test_lean_permits import COMPILER  # noqa: E402
-from tests.test_lean_service import spec, started, until, workspace  # noqa: E402
+from tests.test_lean_service import (  # noqa: E402
+    development,
+    inspected,
+    slot_of,
+    spec,
+    started,
+    until,
+    workspace,
+)
 
 
 class Compiling(FakeRunner):
@@ -253,6 +261,52 @@ async def test_with_spare_threads_a_development_check_runs_while_the_integrator_
         await service.close()
 
 
+async def test_with_permits_a_job_that_waits_for_a_slot_leaves_its_thread_to_a_build_that_runs(compiling, tmp_path):
+    hub, artifact, make = compiling
+    runner = make(Candidate=["V0"], Other=["O0", "O1"])
+    runner.end("V0")  # A validation's one compile ends as it starts.
+    gib = service_module.GIB
+    service = LeanService(hub.root, LeanServiceConfig(compile_permits=True, compile_threads=1, build_slots=1),
+                          runner=runner, measure=lambda: (64 * gib, 128 * gib), threads=2)
+    await service.start()
+    slot = await slot_of(service, hub, artifact)
+    try:
+        slot.take()
+        waiting = await service.submit(inspected(hub, artifact, owner="w2"))
+        job = service.jobs[waiting["id"]]
+        await until(lambda: job.sched.lent, 30)
+        # A development check builds two modules in its worker's own directory. Both compile at
+        # once on the machine's two threads: as a running job with its one thread, the
+        # validation that waits for the slot left the build one.
+        check = await service.submit(development(hub, tmp_path, owner="w3"))
+        build = service.jobs[check["id"]]
+        await until(lambda: runner.running() == ["O0", "O1"] and build.sched.assigned == 2, 30)
+        status = service.status()
+        entry = next(item for item in status["jobs"] if item["id"] == job.id)
+        assert (entry["state"], entry["waits_for"], entry["threads"], entry["held"]) == ("slot", "slot", 0, 0)
+        assert status["threads_in_use"] == 2 and job.sched.assigned == 0
+        assert service.permits.demand()[job.id].used == 0
+        # With the slot it asks for its thread again, and waits while the build's compiles hold both.
+        slot.free()
+        await until(lambda: job.sched.regains is not None)
+        await asyncio.sleep(1.5)  # A decision and more.
+        assert (job.sched.lent, job.sched.assigned, build.sched.assigned) == (1, 0, 2)
+        # The thread a compile gives back is the validation's: it builds, replays and inspects.
+        runner.end("O0")
+        done = (await service.wait(job.id, 60))["result"]
+        assert done["compilation"]["ok"] and done["compilation"]["kernel_replay"]["ok"] and done["inspections"][0]["ok"]
+        assert done["compilation"]["timings"]["slot_threads"] >= 1.0 and runner.running() == ["O1"]
+        runner.end("O1")
+        assert (await service.wait(check["id"], 60))["result"]["inspections"][0]["ok"]
+        # What each held at its most is kept as before.
+        assert (service.store.get(check["id"])["threads"], service.store.get(job.id)["threads"]) == (2, 1)
+        assert service.store.get(job.id)["requeues"] == 0 and service.store.get(job.id)["suspensions"] == 0
+    finally:
+        slot.free()
+        runner.end_all()
+        await service.close()
+
+
 async def test_what_the_permits_saw_sizes_a_job_and_its_runs(proof_case):
     hub, _, artifact = proof_case
     service = await started(hub)
@@ -292,6 +346,13 @@ async def test_what_the_permits_saw_sizes_a_job_and_its_runs(proof_case):
         sched.state = "running"
         service._account(job, 1)
         assert sched.elastic == (17 * gib // 2, 9 * gib) and sched.growth() == (0, 0)
+        # While it waits for a build slot it holds no thread either, whatever the decision gave it.
+        sched.lent = 1
+        service._account(job, 1)
+        assert sched.assigned == 0 and sched.growth() == (0, 0)
+        sched.lent = 0
+        service._account(job, 1)
+        assert sched.assigned == 1
         # A check in a resident session runs without permits: it stays sized as a whole.
         sched.session = True
         service._account(job, 1)

@@ -34,6 +34,9 @@ _QUIET_EVENTS = frozenset({
     "execution.process_owned", "execution.quiescence_verified", "turn.execution_closed",
     "worker.accounting_held", "worker.automatically_recovered", "worker.admission_retry", "helper.accounting_warning",
     "helper.execution_closed", "helper.retry_ready",
+    # The runtime's record of a tool result its worker already has: one for every development
+    # check, which a sync then listed again, a line each ("record private").
+    "record.private",
 })
 
 
@@ -47,6 +50,10 @@ def _notification_summary(kind: str, payload: dict) -> tuple[str, list[str]]:
     Hashes, registry paths and other bookkeeping stay out; the reference and fetch
     locate the full record.
     """
+    if kind == "review.submitted" and payload.get("waived") is True:
+        # The record that stands where a review would for a candidate published without a
+        # reviewer (review_scope): nobody approved it.
+        kind, payload = "review.waived", {**payload, "verdict": None, "outcome": "published without a reviewer"}
     facts = []
     for key in _SUMMARY_FACTS:
         value = payload.get(key)

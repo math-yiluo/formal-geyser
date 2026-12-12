@@ -4,12 +4,16 @@ another fails, and the report covers every pending module."""
 from __future__ import annotations
 
 import asyncio
+import json
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
 from formal_geyser import lake_build
 from formal_geyser.lake_build import REPLAY_GROUP_MODULES, _replay_groups
+from formal_geyser.lean_service.scheduler import Job, Policy
+from formal_geyser.lean_service.service import JobRunner
 
 
 class Tooling:
@@ -70,6 +74,150 @@ async def test_a_failing_group_fails_the_replay_but_the_others_keep_their_marker
     assert not report["ok"] and report["problem_module"] == bad
     assert report["replayed_modules"] == pending and [group["ok"] for group in report["groups"]] == [True, False, True]
     assert bad not in {module for part in recorded for module in part} and len(recorded) == 2
+
+
+async def test_integrator_workers_keep_claiming_small_groups_while_the_first_is_still_busy():
+    pending = modules(122)
+    first_finished_last, drained = asyncio.Event(), asyncio.Event()
+    processed = set()
+    claimants = set()
+
+    class Uneven(Tooling):
+        async def kernel_replay(self, build_directory, group, libraries):
+            claimants.add(asyncio.current_task())
+            self.calls.append(list(group))
+            self.running += 1
+            self.most = max(self.running, self.most)
+            try:
+                if group[0] == pending[0]:
+                    await first_finished_last.wait()
+                else:
+                    await asyncio.sleep(0)
+            finally:
+                self.running -= 1
+            return {"ok": True, "constants": len(group), "replayed_modules": list(group)}
+
+    tooling = Uneven()
+
+    async def record(group):
+        assert processed.isdisjoint(group)
+        processed.update(group)
+        if len(processed) == len(pending) - len(tooling.calls[0]):
+            drained.set()
+
+    task = asyncio.create_task(_replay_groups(tooling, Path("build"), pending, [], 16, record,
+                                              integrator_pool=16))
+    try:
+        await asyncio.wait_for(drained.wait(), 5)
+        assert processed == set(pending) - set(tooling.calls[0])
+        assert len(tooling.calls) == 31 and len(claimants) == tooling.most == 16
+        assert all(1 <= len(group) <= 4 for group in tooling.calls)
+    finally:
+        first_finished_last.set()
+        report = await task
+    assert [name for group in tooling.calls for name in group] == pending
+    assert report["ok"] and report["replayed_modules"] == pending and report["constants"] == 122
+    assert [item["modules"] for item in report["groups"]] == list(map(len, tooling.calls))
+
+
+async def test_integrator_splits_a_held_group_and_reports_failures_in_import_order():
+    pending = modules(16)
+    later_done = asyncio.Event()
+    passed = []
+
+    class Split(Tooling):
+        async def kernel_replay(self, directory, group, libraries):
+            if group == pending[:4]:
+                await later_done.wait()
+                return {"ok": False, "held_name": "Shared.name"}
+            if pending[8] in group:
+                later_done.set()
+            return await super().kernel_replay(directory, group, libraries)
+
+    async def record(group):
+        passed.extend(group)
+
+    tooling = Split(fail={pending[2], pending[8]})
+    report = await asyncio.wait_for(_replay_groups(tooling, Path("build"), pending, [], 2, record,
+                                                   integrator_pool=2), 5)
+    assert not report["ok"] and report["problem_module"] == pending[2]
+    assert report["replayed_modules"] == pending
+    assert report["split_groups"] == [{"modules": 4, "held_name": "Shared.name"}]
+    assert [(r["modules"], r["ok"]) for r in report["groups"]] == [
+        (2, True), (2, False), (4, True), (4, False), (4, True)]
+    assert sorted(passed) == pending[:2] + pending[4:8] + pending[12:]
+
+
+def test_pool_reclaims_only_free_threads_from_the_integrators_original_allocation():
+    sched = Job(id="batch", lane="integrator", owner="i", state="running", shape="replay",
+                threads=8, assigned=1, elastic=(100, 100))
+    other = Job(id="other", lane="interactive", owner="w", state="running", assigned=3)
+    job = SimpleNamespace(sched=sched)
+    service = SimpleNamespace(threads=8, permits=None, policy=Policy(), wake=lambda: None, lingering={},
+                              jobs={"batch": job, "other": SimpleNamespace(sched=other)})
+    runner = JobRunner(service, job)
+    with runner.replay_pool(122, 8) as width:
+        assert width == sched.assigned == 5
+    assert sched.shape == "single" and sched.assigned == 1 and sched.elastic is None
+    # The threads of a cgroup that could not be removed are not free, as for every other start.
+    sched.shape, sched.elastic = "replay", (100, 100)
+    service.lingering["gone"] = SimpleNamespace(threads=2)
+    with runner.replay_pool(122, 8) as width:
+        assert width == sched.assigned == 3
+
+
+@pytest.mark.parametrize("permits", [False, True])
+async def test_cancelled_integrator_pool_retries_only_unfinished_groups(proof_case, permits):
+    from formal_geyser.coordination.models import LeanServiceConfig
+    from tests.conftest import FakeRunner
+    from tests.test_lean_service import spec, started, until
+
+    names = modules(32)
+
+    class Blocked(FakeRunner):
+        def __init__(self):
+            super().__init__()
+            self.block = True
+            self.active = set()
+            self.first = []
+
+        async def run(self, argv, **options):
+            if self.block and len(argv) > 2 and Path(argv[2]).name == "KernelReplay.lean":
+                part = json.loads(Path(argv[-2]).read_bytes())["modules"]
+                if names[0] in part:
+                    self.first = part
+                else:
+                    self.active.add(part[0])
+                    try:
+                        await asyncio.Future()
+                    finally:
+                        self.active.remove(part[0])
+            return await super().run(argv, **options)
+
+    hub, _, _ = proof_case
+    runner = Blocked()
+    config = LeanServiceConfig(sessions=0, bookkeeping_processes=0, compile_permits=permits,
+                               integrator_threads=4, integrator_min_threads=4)
+    service = await started(hub, runner, config)
+    files = [{"path": name.replace(".", "/") + ".lean", "sha256": hub.blobs.put(b"-- A test module.\n")}
+             for name in names]
+    body = spec(hub, lane="integrator", snapshot=hub.blobs.put_json({"files": files}), modules=names, replay=True)
+    markers = Path(hub.blobs.root).parent / "lake/replays"
+    try:
+        job = await service.submit(body)
+        await until(lambda: len(runner.active) == 4 and len(list(markers.glob("*/*"))) == 4)
+        assert service.jobs[job["id"]].sched.shape == "replay"
+        assert (await service.cancel(job["id"]))["outcome"] == "cancelled"
+        assert not runner.active and runner.first == names[:4]
+        runner.block = False
+        retry = await service.submit(body)
+        done = await service.wait(retry["id"], 30)
+        replay = done["result"]["compilation"]["kernel_replay"]
+        assert replay["ok"] and replay["pool_size"] == 4
+        assert replay["previously_replayed_modules"] == names[:4] and replay["replayed_modules"] == names[4:]
+        assert [r["modules"] for r in replay["groups"]] == [4] * 7
+    finally:
+        await service.close()
 
 
 async def test_an_error_in_one_group_stops_the_others_and_is_raised_as_it_was():

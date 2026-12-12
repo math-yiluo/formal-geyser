@@ -342,6 +342,21 @@ async def ledger(client: ClaudeSDKClient, prompt: dict[str, Any]):
     yield ResultMessage(usage=reading, model_usage={"claude-test": modeled}, result="done", uuid=str(uuid4()))
 
 
+async def decision(client: ClaudeSDKClient, prompt: dict[str, Any]):
+    """A decision's turn: the model writes a line, tries Bash and gives its answer through Claude
+    Code's answer tool; the result carries the answer as structured output. What the bridge's
+    hook said to each tool is kept in STATE["decision_hooks"]."""
+    yield _init()
+    STATE["decision_hooks"] = {"Bash": await client.pre_tool_use("Bash", {"command": "ls"}),
+                               "StructuredOutput": await client.pre_tool_use("StructuredOutput",
+                                                                             {"worker": "Worker 17"})}
+    yield AssistantMessage([TextBlock("Worker 17 did this before."),
+                            ToolUseBlock("toolu_answer", "StructuredOutput", {"worker": "Worker 17"})],
+                           usage=_usage(40, 5), message_id="msg_1", uuid=str(uuid4()))
+    yield UserMessage([ToolResultBlock("toolu_answer", "Structured output provided successfully", False)])
+    yield ResultMessage(usage=_usage(40, 5), result="", structured_output={"worker": "Worker 17"}, uuid=str(uuid4()))
+
+
 SCENARIOS = {"complete": complete, "drain": drain, "overage": overage, "warning": warning, "api_key": api_key,
              "ledger": ledger, "no_start": complete, "priced": priced, "credit": credit, "throttled": throttled,
-             "gateway": gateway}
+             "gateway": gateway, "decision": decision}

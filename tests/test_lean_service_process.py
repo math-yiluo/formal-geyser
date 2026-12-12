@@ -57,8 +57,14 @@ async def test_the_http_api_runs_checks_for_local_operators_only(proof_case, mon
         result = await client.run(remote, spec(hub, snapshot=artifact["snapshot"]))
         assert result["compilation"]["ok"] and result["definitive"]
         status = await remote.status()
-        assert status["counts"] == {"running": 0, "queued": 0, "suspended": 0} and status["sandbox"] == "none"
+        assert status["counts"] == {"running": 0, "queued": 0, "suspended": 0, "slot": 0}
+        assert status["sandbox"] == "none" and (status["build_slots"], status["build_slots_taken"]) == (8, 0)
         assert (await remote.telemetry(1))["lanes"]["official"]["jobs"] == 1
+        await remote.control("/v1/settings", {"replay_builds": False})
+        body = {**spec(hub, snapshot=artifact["snapshot"]), "replay_setting": "replay_builds"}
+        skipped = (await client.run(remote, body))["compilation"]
+        assert skipped["ok"] and not skipped["kernel_replay_requested"] and "kernel_replay" not in skipped
+        assert body["replay_setting"] == "replay_builds" and body["request"]["kernel_replay"]
         with pytest.raises(KeyError):
             await remote.wait("unknown", 0)
         monkeypatch.setattr(server, "operator_request", lambda request, token: False)

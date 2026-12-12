@@ -29,8 +29,8 @@ each further range needs another finding.
 Assess author `data.qualifications` against the pinned task and explain the
 disposition in the rationale; scope notes do not by themselves prevent acceptance.
 Make sure the paired Markdown states the essential scope and assumptions for future
-Library users. Your report's `qualifications` records unresolved verification,
-which blocks acceptance.
+Library users, and nothing they could only read with this instance's records. Your
+report's `qualifications` records unresolved verification, which blocks acceptance.
 
 Reject mathematical errors and mistranslations with the exact defect, evidence and
 revision suggestions. An inaccessible original source is unresolved verification,

@@ -29,7 +29,8 @@ files at `paths.drafts`, or use the read-only `drafts` resource.
 Missing definitions may prevent compilation; explain them and their intended
 interfaces in same-stem Markdown. No compiler, artifact registration, review,
 or task completion is triggered by sharing. Never treat a draft as accepted
-dependency evidence. Copy ready pairs into normal project module paths and use
+dependency evidence. Copy ready pairs into normal project module paths, without
+what they say of tasks, workers and agreements (the copies are Library files), and use
 the existing manifest submission, review, validation, and merge workflow.
 
 ## Public notes and wiki
@@ -52,10 +53,12 @@ edited README, with `wiki_submit`:
 ```
 
 `coauthors` is optional and names only existing workers of this instance by `Worker N`
-name. Attribution grants no task permissions. Supply `replaces` to correct an
+name. Attribution grants no task permissions and stays in this record. The notes
+themselves are read by later instances: they name no worker, task or request and
+keep no record of a task's progress (`.private/instructions/library-files.md`). Supply `replaces` to correct an
 exact rejected candidate. `wiki_submit` freezes this contribution and keeps the
-activation working; it does not complete the task. Independent review and
-Integrator publication remain required. Public Markdown-only integration skips
+activation working; it does not complete the task. The review the project asks
+for and Integrator publication remain required. Public Markdown-only integration skips
 Lean. Notes cannot publish Lean or its paired Markdown; use the domain submission
 guide for mathematical artifacts. Files, not inline metadata, contain the prose.
 
@@ -113,12 +116,12 @@ this operation has no file-path input.
 It opens a completion declaration and returns its ID; it does not close the task.
 Submission, successful compilation, or a pending review cannot supply accepted
 completion evidence. Every still-required contribution needs independent
-acceptance and successful publication, and all original and current requirements
+acceptance (or the project's waiver of review) and successful publication, and all original and current requirements
 must still hold. Historical acceptance of removed Library content is insufficient.
 
 ## Feedback and finalization
 
-An active collaborator receives one feedback opportunity. If it is pending,
+A task's other executor, if it has one, receives one feedback opportunity. If it is pending,
 checkpoint and wait on the exact `completion_declaration_id`; do not poll the
 model or repeatedly redeclare completion. The initiator resolves feedback and
 decides with operation `completion_finalize`. A changed task revision requires fresh

@@ -22,6 +22,12 @@ For public notes, check accuracy, cited sources, assumptions and limitations, an
 the title, link and purpose in `wiki/README.md`; Essential guidance stays short. A
 standalone note needs no Lean pair and cannot establish mathematical acceptance.
 
+Reject a candidate whose added or changed lines in Library files speak of this
+instance ("Library files" in the worker guide): name each such line and give its
+wording without that. Validation refuses most numbers, ids and author lines before
+you. A contract clause asking a file for authorship, owners or evidence is met in
+the introduction, never in the file.
+
 Also check how the candidate fits the current Library, read-only at `library.root`
 (`directories.library`); your workspace holds no copy of it until your first
 development check. Search it for declarations,

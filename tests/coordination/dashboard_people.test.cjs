@@ -8,7 +8,7 @@ const {test} = require('node:test');
 const vm = require('node:vm');
 const {arrangeMembers, agentDraft, agentSettingCommands, rotationDraft, rotationSettingCommands, rotationSources,
   profileRows, profileBadge, profileHistoryRows, durationLabel, keyRows,
-  pollsToSkip, projectStatus} = require('../../src/formal_geyser/coordination/dashboard.js');
+  pollsToSkip, projectStatus, poolDescription, roleBackendSummary} = require('../../src/formal_geyser/coordination/dashboard.js');
 
 const directory = path.resolve(__dirname, '../../src/formal_geyser/coordination');
 const source = fs.readFileSync(path.join(directory, 'dashboard.js'), 'utf8');
@@ -203,6 +203,41 @@ test('saving sends only what changed and refuses an invalid session limit', () =
   assert.equal(agentDraft({...status, sessions: {codex: {limit: 0}, claude: {limit: 12}}}).sessions.codex, '0');
 });
 
+test('the workers per task are one unless the status says two, and only a change is sent', () => {
+  const status = backendStatus();
+  // Single-worker is the default, also for a status from a service that does not report it.
+  assert.equal(agentDraft(status).teamMode, 'single-worker');
+  assert.equal(agentDraft({...status, team_mode: {mode: 'two-worker', source: 'operator'}}).teamMode, 'two-worker');
+  assert.deepEqual(agentSettingCommands(status, agentDraft(status)), []);
+  assert.deepEqual(agentSettingCommands(status, {...agentDraft(status), teamMode: 'two-worker'}),
+    [['runtime.set_team_mode', {mode: 'two-worker'}]]);
+  const two = {...status, team_mode: {mode: 'two-worker', source: 'config'}};
+  assert.deepEqual(agentSettingCommands(two, {...agentDraft(two), teamMode: 'single-worker'}),
+    [['runtime.set_team_mode', {mode: 'single-worker'}]]);
+  assert.throws(() => agentSettingCommands(status, {...agentDraft(status), teamMode: 'pair'}), /workers per task/);
+});
+
+test('every contribution is reviewed unless the status says otherwise, and only a change is sent', () => {
+  const status = backendStatus();
+  // All is the default, also for a status from a service that does not report the scope.
+  assert.equal(agentDraft(status).reviewScope, 'all');
+  assert.equal(agentDraft({...status, review_scope: {scope: 'none', source: 'operator'}}).reviewScope, 'none');
+  assert.deepEqual(agentSettingCommands(status, agentDraft(status)), []);
+  assert.deepEqual(agentSettingCommands(status, {...agentDraft(status), reviewScope: 'definitions'}),
+    [['runtime.set_review_scope', {scope: 'definitions'}]]);
+  const lenient = {...status, review_scope: {scope: 'none', source: 'config'}};
+  assert.deepEqual(agentSettingCommands(lenient, {...agentDraft(lenient), reviewScope: 'all'}),
+    [['runtime.set_review_scope', {scope: 'all'}]]);
+  assert.throws(() => agentSettingCommands(status, {...agentDraft(status), reviewScope: 'some'}), /contributions are reviewed/);
+});
+
+test('the Task pool speaks of recruiting only in the two-worker mode', () => {
+  assert.doesNotMatch(poolDescription('single-worker'), /recruit/);
+  assert.doesNotMatch(poolDescription(undefined), /recruit/);
+  assert.match(poolDescription('two-worker'), /A running task may also be recruiting\.$/);
+  assert.ok(poolDescription('two-worker').startsWith(poolDescription('single-worker')));
+});
+
 test("the Integrator's batch rule is saved, emptied to its default, and checked", () => {
   const status = {...backendStatus(), integrator_batch: {delay_minutes: 13, threshold: 5,
     source: {delay_minutes: 'config', threshold: 'config'}}};
@@ -223,13 +258,21 @@ test("the Integrator's batch rule is saved, emptied to its default, and checked"
 
 test('the Rotation tab sends only the rotation settings that changed and refuses invalid ones', () => {
   const status = backendStatus(), draft = rotationDraft(status);
-  assert.deepEqual(draft, {newWorkerRotation: '', idle: {codex: '40', claude: '40'},
+  assert.deepEqual(draft, {mode: 'aggressive', newWorkerRotation: '', idle: {codex: '40', claude: '40'},
     context: {codex: '100000', claude: '130000'}});
   assert.deepEqual(rotationSettingCommands(status, draft), []);
+  // The project mode is saved by itself, and only one of the two modes is taken.
+  assert.deepEqual(rotationSettingCommands(status, {...draft, mode: 'conservative'}), [
+    ['runtime.set_rotation_mode', {mode: 'conservative'}]]);
+  for (const mode of ['', 'project', 'always']) {
+    assert.throws(() => rotationSettingCommands(status, {...rotationDraft(status), mode}), /project mode/);
+  }
+  draft.mode = 'conservative';
   draft.newWorkerRotation = 'conservative';
   draft.idle = {codex: '0', claude: '40'};
   draft.context = {codex: '100000', claude: ' 145000 '};
   assert.deepEqual(rotationSettingCommands(status, draft), [
+    ['runtime.set_rotation_mode', {mode: 'conservative'}],
     ['runtime.set_new_worker_rotation', {mode: 'conservative'}],
     ['runtime.set_rotation_idle', {backend: 'codex', minutes: 0}],
     ['runtime.set_rotation_context', {backend: 'claude', tokens: 145000}]]);
@@ -238,9 +281,9 @@ test('the Rotation tab sends only the rotation settings that changed and refuses
     new_workers: {choice: 'aggressive', mode: 'aggressive', source: 'operator'},
     idle_by_backend: {codex: {minutes: 720, source: 'operator'}, claude: {minutes: 40, source: 'config'}},
     context_by_backend: {codex: {tokens: 90000, source: 'config'}, claude: {tokens: 160000, source: 'operator'}}}};
-  assert.deepEqual(rotationDraft(chosen), {newWorkerRotation: 'aggressive', idle: {codex: '720', claude: '40'},
+  assert.deepEqual(rotationDraft(chosen), {mode: 'aggressive', newWorkerRotation: 'aggressive', idle: {codex: '720', claude: '40'},
     context: {codex: '90000', claude: '160000'}});
-  assert.deepEqual(rotationSettingCommands(chosen, {newWorkerRotation: '', idle: {codex: '', claude: '40'},
+  assert.deepEqual(rotationSettingCommands(chosen, {mode: 'aggressive', newWorkerRotation: '', idle: {codex: '', claude: '40'},
     context: {codex: '90000', claude: ''}}), [
     ['runtime.set_new_worker_rotation', {mode: null}],
     ['runtime.set_rotation_idle', {backend: 'codex', minutes: null}],
@@ -268,7 +311,7 @@ test('the Rotation tab sends only the rotation settings that changed and refuses
     idle: {codex: 'off · your choice', claude: 'project default'}, context: {codex: 'project.toml', claude: 'your choice'}});
   assert.equal(rotationSources(chosen).newWorkers, 'your choice');
   // Before the settings are read there is nothing to show or to send.
-  assert.deepEqual(rotationDraft(null), {newWorkerRotation: '', idle: {codex: '', claude: ''}, context: {codex: '', claude: ''}});
+  assert.deepEqual(rotationDraft(null), {mode: '', newWorkerRotation: '', idle: {codex: '', claude: ''}, context: {codex: '', claude: ''}});
   assert.deepEqual(rotationSettingCommands(null, rotationDraft(null)), []);
 });
 
@@ -315,6 +358,41 @@ test('a worker switches backend at its next turn', async () => {
   // Reviewers stay on Codex: no switch is offered.
   app.el('reviewer-list').children[0].onclick(); await settle();
   assert.equal(app.el('worker-backend-button').classList.contains('hidden'), true);
+});
+
+test("a person's conversations follow the project rotation mode or get one of their own", async () => {
+  const app = harness([person(1), person(2, {rotation_mode: 'aggressive'}),
+    {...person(0), id: 'r1', kind: 'review', reviewer_number: 1, display_name: 'Reviewer 1'},
+    {...person(0), id: 'd1', kind: 'dispatcher', display_name: 'Dispatcher'}]);
+  await app.load();
+  const select = app.el('worker-rotation-select'), text = app.el('worker-rotation-text');
+  assert.equal(select.tag, 'select');
+  assert.match(markup, /<select id="worker-rotation-select"[^>]*><option value="">Project mode<\/option><option value="conservative">Conservative<\/option><option value="aggressive">Aggressive<\/option><\/select>/);
+  // A worker without a mode of its own follows the project's, which is named once it is read.
+  app.el('worker-list').children[0].onclick(); await settle(); await settle();
+  assert.equal(app.el('conversation-title').textContent, 'Worker 1');
+  assert.equal(app.el('worker-rotation').classList.contains('hidden'), false);
+  assert.equal(select.value, '');
+  assert.equal(text.textContent, 'Conversation rotation: the project mode (aggressive)');
+  select.value = 'conservative'; await select.onchange(); await settle();
+  assert.deepEqual(app.commands, [['worker.set_rotation_mode', {worker_id: 'w1', mode: 'conservative'}]]);
+  app.state.overview = {...app.state.overview, workers: [{...app.state.overview.workers[0], rotation_mode: 'conservative'},
+    ...app.state.overview.workers.slice(1)]};
+  await app.refresh(); await settle();
+  assert.equal(text.textContent, 'Conversation rotation: conservative (its own mode)');
+  assert.equal(select.value, 'conservative');
+  assert.equal(select.disabled, false);
+  // A worker with a mode of its own returns to the project's.
+  app.el('worker-list').children[1].onclick(); await settle();
+  assert.equal(app.el('conversation-title').textContent, 'Worker 2');
+  assert.equal(select.value, 'aggressive');
+  assert.equal(text.textContent, 'Conversation rotation: aggressive (its own mode)');
+  select.value = ''; await select.onchange(); await settle();
+  assert.deepEqual(app.commands.at(-1), ['worker.set_rotation_mode', {worker_id: 'w2', mode: null}]);
+  // Reviewers have conversations to rotate as well.
+  app.el('reviewer-list').children[0].onclick(); await settle();
+  assert.equal(app.el('worker-rotation').classList.contains('hidden'), false);
+  assert.equal(select.value, '');
 });
 
 test('a worker gets its own model and effort for its next conversation', async () => {
@@ -395,6 +473,69 @@ test('project settings save choices for new conversations and session limits', a
   assert.match(panel, /in the Rotation tab/);
 });
 
+test('project settings show the workers per task, with their source, and save a change', async () => {
+  const app = harness([person(1)]);
+  await app.load();
+  app.el('show-setup').onclick(); await settle(); await settle();
+  const select = app.el('agent-team-mode');
+  assert.equal(select.tag, 'select');
+  assert.equal(select.value, 'single-worker');
+  assert.equal(app.el('agent-team-mode-source').textContent, '');  // The status reports none: the default.
+  const panel = markup.slice(markup.indexOf('id="agent-settings"'), markup.indexOf('id="claude-dialog"'));
+  assert.match(panel, /<option value="single-worker">One \(single-worker\)<\/option><option value="two-worker">Up to two \(two-worker\)<\/option>/);
+  assert.match(panel, /id="agent-team-help"[^>]*>Single-worker: a task keeps the one worker that takes it/);
+  select.value = 'two-worker'; select.onchange();
+  app.state.backend = {...app.state.backend, team_mode: {mode: 'two-worker', source: 'operator', configured: 'single-worker'}};
+  await app.el('agent-settings-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, [['runtime.set_team_mode', {mode: 'two-worker'}]]);
+  assert.equal(select.value, 'two-worker');
+  assert.equal(app.el('agent-team-mode-source').textContent, 'your choice');
+  // A project whose mode is project.toml's says so.
+  app.state.backend = {...app.state.backend, team_mode: {mode: 'two-worker', source: 'config', configured: 'two-worker'}};
+  app.el('agent-settings-reload').onclick(); await settle(); await settle();
+  assert.equal(app.el('agent-team-mode-source').textContent, 'project default');
+});
+
+test('project settings show which contributions are reviewed, beside the reviewers, and save a change', async () => {
+  const app = harness([person(1)]);
+  await app.load();
+  app.el('show-setup').onclick(); await settle(); await settle();
+  const select = app.el('agent-review-scope');
+  assert.equal(select.tag, 'select');
+  assert.equal(select.value, 'all');
+  assert.equal(app.el('agent-review-scope-source').textContent, '');  // The status reports none: the default.
+  const panel = markup.slice(markup.indexOf('id="agent-settings"'), markup.indexOf('id="claude-dialog"'));
+  assert.match(panel, /<option value="all">All \(strict\)<\/option><option value="definitions">Only new or changed definitions and statements \(medium\)<\/option><option value="none">None \(lenient\)<\/option>/);
+  assert.match(panel, /id="agent-review-scope-help"[^>]*>Contributions reviewed\. Strict: every contribution gets an independent reviewer/);
+  // The row comes after the reviewers' rows and before the Integrator's.
+  const at = name => panel.indexOf(name);
+  assert.ok(at('agent-review-claude-existing-row') < at('id="agent-review-scope"'));
+  assert.ok(at('id="agent-review-scope"') < at('The Integrator runs on'));
+  select.value = 'definitions'; select.onchange();
+  app.state.backend = {...app.state.backend, review_scope: {scope: 'definitions', source: 'operator', configured: 'all'}};
+  await app.el('agent-settings-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, [['runtime.set_review_scope', {scope: 'definitions'}]]);
+  assert.equal(select.value, 'definitions');
+  assert.equal(app.el('agent-review-scope-source').textContent, 'your choice');
+  app.state.backend = {...app.state.backend, review_scope: {scope: 'none', source: 'config', configured: 'none'}};
+  app.el('agent-settings-reload').onclick(); await settle(); await settle();
+  assert.equal(select.value, 'none');
+  assert.equal(app.el('agent-review-scope-source').textContent, 'project default');
+});
+
+test('before the first run, Start saves the chosen workers per task first', async () => {
+  const app = harness([], {setup: true});
+  await app.load();
+  app.el('show-setup').onclick(); for (let i = 0; i < 6; i += 1) await settle();
+  assert.equal(app.el('agent-team-mode').value, 'single-worker');
+  app.el('agent-team-mode').value = 'two-worker'; app.el('agent-team-mode').onchange();
+  assert.deepEqual(app.commands, []);  // Nothing is sent before Start.
+  app.el('setup-goal').value = 'Prove it.'; app.el('setup-goal').oninput();
+  app.el('setup-form').onsubmit({preventDefault() {}}); for (let i = 0; i < 8; i += 1) await settle();
+  assert.deepEqual(app.commands, [['runtime.set_team_mode', {mode: 'two-worker'}]]);
+  assert.equal(app.state.starts.length, 1);
+});
+
 test('workers on Claude choose from the listed Claude models, as Codex rows do', async () => {
   const app = harness([person(1)]);
   app.state.backend = {...app.state.backend, claude_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
@@ -427,8 +568,10 @@ test('the Rotation tab shows every rotation setting with its source and saves it
   assert.equal(app.el('show-rotation').disabled, false);
   app.el('show-rotation').onclick(); await settle(); await settle();
   assert.equal(app.el('rotation-dialog').open, true);
-  // The project mode is shown, not edited; new workers follow it until the operator chooses for them.
-  assert.equal(app.el('rotation-project-mode').textContent, 'aggressive');
+  // The project mode is a choice of the tab; new workers follow it until the operator chooses for them.
+  assert.equal(app.el('rotation-project-mode').tag, 'select');
+  assert.match(markup, /<select id="rotation-project-mode"[^>]*><option value="conservative">Conservative<\/option><option value="aggressive">Aggressive<\/option><\/select>/);
+  assert.equal(app.el('rotation-project-mode').value, 'aggressive');
   assert.equal(app.el('rotation-project-mode-source').textContent, 'your choice');
   assert.equal(app.el('agent-new-worker-rotation').value, '');
   assert.equal(app.el('agent-new-worker-rotation-source').textContent, 'project mode: aggressive');
@@ -447,18 +590,21 @@ test('the Rotation tab shows every rotation setting with its source and saves it
   assert.deepEqual(app.commands, []);
   app.el('rotation-context-claude').value = '145000'; app.el('rotation-context-claude').oninput();
   assert.equal(app.el('rotation-error').textContent, '');
+  app.el('rotation-project-mode').value = 'conservative'; app.el('rotation-project-mode').onchange();
   // What the service answers after the save is what the tab then shows.
   const rotation = app.state.backend.rotation;
-  app.state.backend = {...app.state.backend, rotation: {...rotation,
+  app.state.backend = {...app.state.backend, rotation: {...rotation, mode: 'conservative',
     new_workers: {choice: 'conservative', mode: 'conservative', source: 'operator'},
     idle_by_backend: {...rotation.idle_by_backend, codex: {minutes: 720, source: 'operator'}},
     context_by_backend: {codex: {tokens: 100000, source: 'config'}, claude: {tokens: 145000, source: 'operator'}}}};
   await app.el('rotation-save').onclick(); await settle(); await settle();
   assert.deepEqual(app.commands, [
+    ['runtime.set_rotation_mode', {mode: 'conservative'}],
     ['runtime.set_new_worker_rotation', {mode: 'conservative'}],
     ['runtime.set_rotation_idle', {backend: 'codex', minutes: 720}],
     ['runtime.set_rotation_context', {backend: 'claude', tokens: 145000}]]);
-  assert.match(app.el('rotation-state').textContent, /^Saved\. .*from each conversation's next turn/);
+  assert.match(app.el('rotation-state').textContent, /^Saved\. The project mode reaches reviewers and the workers without a mode of their own.*from each conversation's next turn/);
+  assert.equal(app.el('rotation-project-mode').value, 'conservative');
   assert.deepEqual([app.el('agent-new-worker-rotation-source').textContent, app.el('agent-idle-codex-source').textContent,
     app.el('rotation-context-codex-source').textContent, app.el('rotation-context-claude-source').textContent],
   ['your choice', 'your choice', 'project.toml', 'your choice']);
@@ -470,7 +616,7 @@ test('the Rotation tab shows every rotation setting with its source and saves it
   app.el('rotation-context-codex').value = '999'; app.el('rotation-context-codex').oninput();
   app.el('rotation-reload').onclick(); await settle(); await settle();
   assert.equal(app.el('rotation-context-codex').value, '100000');
-  assert.equal(app.commands.length, 4);
+  assert.equal(app.commands.length, 5);
 });
 
 test('before the first run, setup chooses every role in Agents and sessions and Start saves them', async () => {
@@ -781,4 +927,130 @@ test('the Claude tab keeps a typed key across refreshes, sends it once, and swit
   await use.onclick(); await settle(); await settle();
   assert.deepEqual(app.state.keyPosts[1], ['/v1/runtime/claude-keys/use', {profile: 'console', id: 'a'}]);
   assert.deepEqual(app.commands, []);  // Keys never go through recorded commands.
+});
+
+test('the settings panel says which backend each role other than the workers runs on', () => {
+  assert.equal(roleBackendSummary(undefined), '');
+  assert.equal(roleBackendSummary({}), '');
+  const codex = {review: {backend: 'codex', source: null}, integrator: {backend: 'codex', source: null},
+    dispatcher: {backend: 'codex', source: null}, waker: {backend: 'codex', source: null}};
+  assert.equal(roleBackendSummary({role_backends: codex}),
+    'Running on: New reviewers: Codex · The Integrator: Codex · The Dispatcher: Codex · The Waker: Codex.');
+  const status = {
+    role_backends: {...codex, review: {backend: 'claude', source: 'operator'},
+      dispatcher: {backend: 'claude', source: 'operator'}, waker: {backend: 'claude', source: 'operator'}},
+    role_models: {review: {codex: {model: 'gpt-6.2-sol', effort: 'max'}, claude: {model: 'claude-opus-5-5', effort: 'xhigh'}},
+      integrator: {claude: {model: 'claude-fable-5-2', effort: 'xhigh'}}},
+    claude_decision_models: {dispatcher: {model: 'claude-haiku-5-5', effort: 'medium', source: 'operator'},
+      waker: {model: null, effort: null, source: null}}};
+  // A role on Claude shows its model and effort there; the Integrator's Claude choice is not
+  // shown while it runs on Codex.
+  assert.equal(roleBackendSummary(status), 'Running on: New reviewers: Claude (claude-opus-5-5, xhigh) · '
+    + 'The Integrator: Codex · The Dispatcher: Claude (claude-haiku-5-5, medium) · The Waker: Claude.');
+});
+
+// A status in which every role has a model on both backends.
+const roleStatus = () => {
+  const status = backendStatus();
+  return {...status,
+    claude_efforts: ['low', 'medium', 'high', 'xhigh', 'max'],
+    claude_models: [{id: 'claude-fable-5-2', name: 'Claude Fable 5.2'}, {id: 'claude-opus-5-5', name: 'Claude Opus 5.5'},
+      {id: 'claude-haiku-5-5', name: 'Claude Haiku 5.5'}],
+    role_models: {...status.role_models,
+      review: {...status.role_models.review, claude: {model: 'claude-opus-5-5', effort: 'xhigh', source: 'operator'}},
+      integrator: {...status.role_models.integrator, claude: {model: null, effort: null, source: null}}},
+    role_backends: {review: {backend: 'codex', source: null}, integrator: {backend: 'codex', source: null},
+      dispatcher: {backend: 'claude', source: 'operator'}, waker: {backend: 'codex', source: null}},
+    claude_decision_models: {dispatcher: {model: 'claude-haiku-5-5', effort: 'medium', source: 'operator'},
+      waker: {model: null, effort: null, source: null}}};
+};
+
+test("a role's backend is saved after its models, and only where it has a model and effort", () => {
+  const status = roleStatus(), draft = agentDraft(status);
+  assert.deepEqual(draft.roleBackends, {review: 'codex', integrator: 'codex', dispatcher: 'claude', waker: 'codex'});
+  assert.deepEqual(draft.dispatcherClaude, {model: 'claude-haiku-5-5', effort: 'medium'});
+  assert.deepEqual(draft.wakerClaude, {model: '', effort: ''});
+  assert.deepEqual(agentSettingCommands(status, draft), []);
+  // A status from before roles had backends: every role on Codex, nothing to send.
+  assert.deepEqual(agentDraft(backendStatus()).roleBackends,
+    {review: 'codex', integrator: 'codex', dispatcher: 'codex', waker: 'codex'});
+  assert.deepEqual(agentSettingCommands(backendStatus(), agentDraft(backendStatus())), []);
+
+  // Reviewers already have a model on Claude: the backend alone is sent.
+  draft.roleBackends.review = 'claude';
+  assert.deepEqual(agentSettingCommands(status, draft), [['runtime.set_role_backend', {role: 'review', backend: 'claude'}]]);
+
+  // The Integrator and the Waker have none there yet: the page says so and sends nothing.
+  draft.roleBackends.integrator = 'claude';
+  assert.throws(() => agentSettingCommands(status, draft),
+    /Choose the Integrator's model and effort on Claude before the Integrator runs there/);
+  draft.models.integrator_claude.model = 'claude-fable-5-2';
+  assert.throws(() => agentSettingCommands(status, draft), /the Integrator's model and effort on Claude/);
+  draft.models.integrator_claude.effort = 'xhigh';
+  draft.roleBackends.waker = 'claude';
+  assert.throws(() => agentSettingCommands(status, draft),
+    /Choose the Waker's model and effort on Claude before the Waker runs there/);
+  draft.wakerClaude.model = 'claude-haiku-5-5';
+  assert.throws(() => agentSettingCommands(status, draft), /Choose both the Waker's model and its effort on Claude/);
+  draft.wakerClaude.effort = 'medium';
+  // The Dispatcher goes back to Codex, where it has a model.
+  draft.roleBackends.dispatcher = 'codex';
+  draft.dispatcherClaude.effort = 'low';
+  assert.deepEqual(agentSettingCommands(status, draft), [
+    ['runtime.set_role_model', {role: 'integrator', backend: 'claude', model: 'claude-fable-5-2', effort: 'xhigh',
+      apply_to_existing: false}],
+    ['runtime.set_decision_model', {backend: 'claude', model: 'claude-haiku-5-5', effort: 'low'}],
+    ['runtime.set_waker_model', {backend: 'claude', model: 'claude-haiku-5-5', effort: 'medium'}],
+    ['runtime.set_role_backend', {role: 'review', backend: 'claude'}],
+    ['runtime.set_role_backend', {role: 'integrator', backend: 'claude'}],
+    ['runtime.set_role_backend', {role: 'dispatcher', backend: 'codex'}],
+    ['runtime.set_role_backend', {role: 'waker', backend: 'claude'}]]);
+
+  // A role cannot go to Codex without a model there either.
+  const bare = {...status, waker_model: {model: null, effort: null, source: null},
+    role_backends: {...status.role_backends, waker: {backend: 'claude', source: 'operator'}},
+    claude_decision_models: {...status.claude_decision_models, waker: {model: 'claude-haiku-5-5', effort: 'medium'}}};
+  const back = agentDraft(bare);
+  back.roleBackends.waker = 'codex';
+  assert.throws(() => agentSettingCommands(bare, back), /Choose the Waker's model and effort on Codex before the Waker runs there/);
+});
+
+test('project settings choose the backend of reviewers, the Integrator, the Dispatcher and the Waker', async () => {
+  const app = harness([person(1)]);
+  app.state.backend = roleStatus();
+  await app.load();
+  app.el('show-setup').onclick(); await settle(); await settle();
+  // Each role's row shows where it runs and whether that was chosen.
+  assert.equal(app.el('agent-review-backend').value, 'codex');
+  assert.equal(app.el('agent-review-backend-source').textContent, 'not chosen: Codex');
+  assert.equal(app.el('agent-dispatcher-backend').value, 'claude');
+  assert.equal(app.el('agent-dispatcher-backend-source').textContent, 'your choice');
+  // The rows on Claude list Claude's models, with what is saved selected.
+  const reviewModel = app.el('agent-review-claude-model');
+  assert.deepEqual(reviewModel.children.map(option => option.value), ['claude-fable-5-2', 'claude-opus-5-5', 'claude-haiku-5-5']);
+  assert.equal(reviewModel.value, 'claude-opus-5-5');
+  assert.equal(app.el('agent-review-claude-effort').value, 'xhigh');
+  assert.equal(app.el('agent-dispatcher-claude-model').value, 'claude-haiku-5-5');
+  assert.equal(app.el('agent-dispatcher-claude-effort').value, 'medium');
+  assert.equal(app.el('agent-waker-claude-model').value, '');
+
+  // The Integrator moves to Claude with a model chosen in the same save; reviewers move too.
+  const integrator = app.el('agent-integrator-backend');
+  integrator.value = 'claude'; integrator.onchange();
+  assert.equal(app.el('agent-integrator-backend-source').textContent, 'now Codex; changes when you save');
+  await app.el('agent-settings-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, []);
+  assert.match(app.el('agent-settings-error').textContent, /the Integrator's model and effort on Claude/);
+  const model = app.el('agent-integrator-claude-model'), effort = app.el('agent-integrator-claude-effort');
+  model.value = 'claude-fable-5-2'; model.onchange();
+  effort.value = 'xhigh'; effort.onchange();
+  const review = app.el('agent-review-backend');
+  review.value = 'claude'; review.onchange();
+  await app.el('agent-settings-save').onclick(); await settle(); await settle();
+  assert.deepEqual(app.commands, [
+    ['runtime.set_role_model', {role: 'integrator', backend: 'claude', model: 'claude-fable-5-2', effort: 'xhigh',
+      apply_to_existing: false}],
+    ['runtime.set_role_backend', {role: 'review', backend: 'claude'}],
+    ['runtime.set_role_backend', {role: 'integrator', backend: 'claude'}]]);
+  assert.equal(app.el('agent-settings-error').textContent, '');
 });

@@ -3,12 +3,16 @@ from __future__ import annotations
 
 from formal_geyser.lean_service.scheduler import (
     GIB,
+    Action,
     Demand,
     Job,
     Machine,
     Policy,
     allowances,
     idle_allowances,
+    kept_memory,
+    kept_threads,
+    pinned_waiting,
     plan,
     rank,
     spare_memory,
@@ -751,7 +755,7 @@ def test_threads_no_queued_job_took_go_to_the_validations_that_still_wait():
     assert idle_allowances(jobs, demand, allowed, 32, NOW, Policy(per_owner=9)) == allowed  # Unless configured.
 
 
-def test_a_pinned_job_is_first_in_its_class_and_no_further():
+def test_a_pinned_job_goes_before_every_job_that_is_not_pinned_but_the_integrators():
     batch = job("batch", lane="integrator", owner="integrator", threads=2)
     older = job("older", submitted_at=NOW - 500, blocking=True)
     newer = job("newer", submitted_at=NOW - 5)
@@ -760,15 +764,144 @@ def test_a_pinned_job_is_first_in_its_class_and_no_further():
     jobs = [older, newer, again, check, batch]
     order = lambda: [item.id for item in sorted(jobs, key=lambda item: rank(item, NOW))]  # noqa: E731
     assert order() == ["batch", "check", "older", "newer", "again"]
-    # Pinned, a validation goes before the others of its class, the one pinned first before the
-    # one pinned later; not before the Integrator's job or a development check.
+    # Pinned, a validation goes before every job that is not, the development checks too, the one
+    # pinned first before the one pinned later; not before the Integrator's job.
     newer.pinned, again.pinned = NOW - 2, NOW - 1
+    assert order() == ["batch", "newer", "again", "check", "older"]
+    assert [item.id for item in pinned_waiting(jobs)] == ["newer", "again"]
+    # Of those pinned at once, the one that has waited longer.
+    again.pinned = check.pinned = NOW - 2
     assert order() == ["batch", "check", "newer", "again", "older"]
-    # It also goes before its owner's turn comes round: its owner already runs a job.
+    check.pinned = None
+    # A pinned job of the Integrator is first in its class, and other work does not wait for it
+    # more than for any job of the Integrator.
+    late = job("late", lane="integrator", owner="integrator", submitted_at=NOW, pinned=NOW)
+    assert [item.id for item in sorted([*jobs, late], key=lambda item: rank(item, NOW))][:3] == ["late", "batch", "newer"]
+    assert [item.id for item in pinned_waiting([*jobs, late])] == ["newer", "again"]
+    # It does not wait for its owner's turn: its owner already runs as many jobs as a worker may.
     busy = running("busy", owner="w1")
     started = starts(plan([busy, older, newer, job("other", owner="w9", submitted_at=NOW - 800)],
-                          machine(threads=2), NOW, Policy(per_owner=2, validation_slots=9)))
+                          machine(threads=2), NOW, Policy(per_owner=1, validation_slots=9)))
     assert started == [("newer", 1)]
+
+
+def test_while_a_pinned_job_cannot_start_no_other_job_starts_but_the_integrators():
+    policy = Policy(per_owner=9, validation_slots=4, starving_seconds=600)
+    # A pinned development check that waits for the large job that runs to end holds nobody up by
+    # itself, and smaller jobs would start meanwhile in the memory that comes free.
+    holder = running("holder", owner="v", memory=20 * GIB, commit=20 * GIB, observed_memory=20 * GIB,
+                     observed_commit=20 * GIB, seconds=600.0)
+    big = job("big", lane="interactive", owner="b", memory=30 * GIB, commit=30 * GIB, seconds=600.0,
+              submitted_at=NOW - 3000)
+    small = [job(f"small{n}", lane="interactive", owner=f"s{n}", memory=GIB, commit=GIB, seconds=10.0,
+                 submitted_at=NOW - 60 + n) for n in range(2)]
+    review = job("review", owner="r", blocking=True, memory=GIB, commit=GIB, seconds=10.0, submitted_at=NOW - 4000)
+    batch = job("batch", lane="integrator", owner="integrator", memory=GIB, commit=GIB)
+    queue = [holder, big, *small, review]
+    short = machine(memory=30 * GIB, commit=100 * GIB, reserve=8 * GIB, commit_reserve=0)  # 22 GiB free.
+    assert [name for name, _ in starts(plan(queue, short, NOW, policy))] == ["review", "small0", "small1"]
+    big.pinned = NOW - 1
+    assert plan(queue, short, NOW, policy) == []
+    # The Integrator's job still starts, before it.
+    assert starts(plan([*queue, batch], short, NOW, policy)) == [("batch", 1)]
+    # With the memory for it, it starts beside the large job that runs, and the others after it
+    # in what it leaves: 32 GiB free, 2 once it has started.
+    room = machine(memory=40 * GIB, commit=100 * GIB, reserve=8 * GIB, commit_reserve=0)
+    assert [name for name, _ in starts(plan(queue, room, NOW, policy))] == ["big", "review", "small0"]
+    assert [name for name, _ in starts(plan([*queue, batch], room, NOW, policy))] == ["batch", "big", "review"]
+    # Pinned jobs go in the order of their pins: the second does not start before the first has.
+    small[1].pinned = NOW
+    assert plan(queue, short, NOW, policy) == []
+    assert [name for name, _ in starts(plan(queue, room, NOW, policy))] == ["big", "small1", "review"]
+    small[1].pinned = None
+    # Nothing runs and it still does not fit: it runs alone, as any job that never fits.
+    assert starts(plan([big, *small], machine(memory=20 * GIB, commit=100 * GIB, reserve=8 * GIB, commit_reserve=0),
+                       NOW, policy)) == [("big", 1)]
+    # One the operator paused, or of a paused class, does not start, and nothing waits for it.
+    big.paused = True
+    assert [name for name, _ in starts(plan(queue, short, NOW, policy))] == ["review", "small0", "small1"]
+    big.paused = False
+    paused = Policy(per_owner=9, validation_slots=4, starving_seconds=600, paused_lanes=frozenset({"interactive"}))
+    assert [name for name, _ in starts(plan(queue, short, NOW, paused))] == ["review"]
+    assert pinned_waiting(queue, paused) == [] and kept_threads(queue, paused) == 0
+
+
+def test_a_pinned_job_waits_only_for_what_it_needs_itself_and_for_the_integrator():
+    policy = Policy(per_owner=9, warm_wait_seconds=300)
+    # A build slot: every one is taken.
+    review = job("review", owner="a", blocking=True, slot=True, submitted_at=NOW - 30, pinned=NOW - 1)
+    check = job("check", lane="interactive", owner="c")
+    assert starts(plan([review, check], machine(build_slots=0), NOW, policy)) == []
+    assert starts(plan([review, check], machine(build_slots=1), NOW, policy)) == [("review", 1), ("check", 1)]
+    # A new session: it takes the place of one whose worker has a check waiting without the wait
+    # of the others, and where every session is in use it waits for one to end.
+    cold = session_check("cold", "w1", submitted_at=NOW - 50, pinned=NOW - 1)
+    build = job("build", lane="interactive", owner="w3", submitted_at=NOW - 30)
+    assert starts(plan([cold, build], machine(session_places=0, session_reserved=1), NOW, policy)) == [
+        ("cold", 1), ("build", 1)]
+    assert starts(plan([cold, build], machine(session_places=0, session_reserved=0), NOW, policy)) == []
+    # The Integrator comes first, and a job of its waits to start: a pinned job waits as other
+    # work does, and starts once the Integrator's has.
+    first = Policy(per_owner=9, integrator_first=True)
+    whole = job("whole", lane="integrator", owner="integrator", shape="build", threads=16, min_threads=12,
+                processes=16)
+    short = job("short", lane="interactive", owner="s", seconds=30, pinned=NOW - 1)
+    other = job("other", lane="interactive", owner="o", seconds=30)
+    assert starts(plan([running("long", threads=8, seconds=600), whole, short, other], machine(), NOW, first)) == []
+    narrow = job("narrow", lane="integrator", owner="integrator", shape="build", threads=8, min_threads=8,
+                 processes=8)
+    assert starts(plan([running("long", threads=2, seconds=600), narrow, other, short], machine(), NOW, first)) == [
+        ("narrow", 8), ("short", 1), ("other", 1)]
+    # While a build of the Integrator has the machine, too; within the spare threads a pinned
+    # development check starts as any, and before the others.
+    batch = running("batch", lane="integrator", owner="integrator", threads=4)
+    batch.waiting = 3
+    assert starts(plan([batch, short, other], machine(), NOW, first)) == []
+    spare = Policy(per_owner=9, integrator_first=True, integrator_spare_threads=1)
+    assert starts(plan([batch, other, short], machine(), NOW, spare)) == [("short", 1)]
+    # Without `integrator_first` a job of the Integrator that cannot start yet keeps its place as
+    # the head, and a pinned job starts beside it only if it cannot delay it.
+    plain = Policy(per_owner=9)
+    assert starts(plan([running("long", threads=8, seconds=600), whole, short, other], machine(), NOW, plain)) == [
+        ("short", 1), ("other", 1)]
+    every = job("every", lane="integrator", owner="integrator", shape="build", threads=16, min_threads=16,
+                processes=16)
+    slow = job("slow", lane="interactive", owner="s", seconds=3000)
+    tight = [running("long", threads=15, seconds=600), every, slow, other]
+    assert starts(plan(tight, machine(), NOW, plain)) == [("other", 1)]
+    slow.pinned = NOW - 1
+    assert starts(plan(tight, machine(), NOW, plain)) == []
+
+
+def test_a_thread_and_the_memory_of_the_pinned_job_that_goes_next_are_kept_from_the_builds_that_run():
+    two = Policy(per_owner=9, compile_threads=2)
+    batch = running("batch", lane="integrator", owner="integrator", threads=1)
+    batch.threads = 16
+    review = running("review", blocking=True, owner="a", threads=1)
+    review.threads = 4
+    demand = {"batch": Demand(used=3, waiting=20), "review": Demand(used=1, waiting=5)}
+    assert allowances([batch, review], demand, 12, NOW, two)[0] == {"batch": 11, "review": 1}
+    # A pinned job waits to start: the builds are given one thread less, and so with the idle threads.
+    pinned = job("pinned", lane="interactive", owner="p", memory=30 * GIB, commit=31 * GIB, pinned=NOW - 5)
+    later = job("later", lane="interactive", owner="q", shape="build", threads=4, min_threads=2, processes=4,
+                memory=GIB, pinned=NOW - 1)
+    jobs = [batch, review, pinned, later]
+    assert kept_threads(jobs) == 1 and kept_memory(jobs) == (30 * GIB, 31 * GIB)
+    assert allowances(jobs, demand, 12, NOW, two)[0] == {"batch": 10, "review": 1}
+    wide = Policy(per_owner=9, validation_idle_threads=12, compile_threads=1)
+    allowed = {"batch": 3, "review": 4}
+    assert idle_allowances([batch, review], demand, allowed, 8, NOW, wide) == {"batch": 3, "review": 5}
+    assert idle_allowances(jobs, demand, allowed, 8, NOW, wide) == {"batch": 3, "review": 4}
+    # Only for the one that goes next, at the fewest threads it starts with.
+    pinned.state = "running"
+    assert kept_threads(jobs) == 2 and kept_memory(jobs) == (2 * GIB, 2 * GIB)
+    pinned.state = "queued"
+    # While the Integrator has the machine nothing is kept from its builds.
+    first = Policy(per_owner=9, integrator_first=True, compile_threads=1)
+    batch.threads = 32
+    having = {"batch": Demand(used=30, waiting=9, overdue=5), "review": Demand(used=1, waiting=3)}
+    assert allowances([batch, review], having, 32, NOW, first) == ({"batch": 31, "review": 1}, True, set())
+    assert allowances(jobs, having, 32, NOW, first) == ({"batch": 31, "review": 1}, True, set())
 
 
 def test_what_the_operator_paused_neither_starts_nor_resumes_and_holds_nobody_up():
@@ -804,3 +937,182 @@ def test_no_job_of_a_paused_class_starts_and_what_runs_of_it_goes_on():
     # A paused class holds nothing back: an Integrator job that will not start keeps nobody waiting.
     both = Policy(integrator_first=True, paused_lanes=frozenset({"integrator"}))
     assert starts(plan([batch, review, check], machine(threads=4), NOW, both)) == [("check", 1), ("review", 1)]
+
+
+def waiter(id, lent=1, regains=None, **kwargs):
+    """A running job whose build waits for a build slot, or (`regains`) has it and asks for the
+    threads it gave back."""
+    item = running(id, threads=lent, slot=True, **kwargs)
+    item.assigned, item.lent, item.regains = 0, lent, regains
+    return item
+
+
+def test_a_job_that_builds_in_a_slot_starts_only_while_one_is_free_and_holds_nobody_up():
+    reviews = [job(f"review{n}", blocking=True, owner=f"a{n}", slot=True, submitted_at=NOW - 30 + n) for n in range(3)]
+    check = job("check", lane="interactive", owner="c")
+    policy = Policy(per_owner=9)
+    # One slot is free: the first validation of the queue takes it and the others wait, queued,
+    # while the development check, which builds in none, starts.
+    assert starts(plan([*reviews, check], machine(build_slots=1), NOW, policy)) == [("review0", 1), ("check", 1)]
+    assert starts(plan([*reviews, check], machine(build_slots=0), NOW, policy)) == [("check", 1)]
+    assert starts(plan([*reviews, check], machine(build_slots=2), NOW, policy)) == [
+        ("review0", 1), ("review1", 1), ("check", 1)]
+    # Without a limit on builds, as before.
+    assert len(starts(plan([*reviews, check], machine(), NOW, policy))) == 4
+    # The queue's order decides who has the slot that comes free, not who came first: a pinned
+    # validation, one started over, one a review waits for.
+    plain = job("plain", owner="p", slot=True, submitted_at=NOW - 900)
+    assert starts(plan([plain, *reviews], machine(build_slots=1), NOW, policy)) == [("review0", 1)]
+    reviews[2].requeues = 1
+    assert starts(plan([plain, *reviews], machine(build_slots=1), NOW, policy)) == [("review2", 1)]
+    plain.pinned = NOW - 1
+    assert starts(plan([plain, *reviews], machine(build_slots=1), NOW, policy)) == [("plain", 1)]
+
+
+def test_a_job_that_waits_for_a_build_slot_takes_no_reservation_and_no_validations_place():
+    busy = running("busy", lane="interactive", owner="b", seconds=600)
+    # Too large to start beside what runs, it would have the head's reservation, and the long
+    # check behind it would wait for it.
+    big = job("big", blocking=True, owner="a", slot=True, memory=30 * GIB, commit=30 * GIB)
+    later = job("later", owner="l", seconds=900)
+    assert starts(plan([busy, big, later], machine(build_slots=1), NOW)) == []
+    assert starts(plan([busy, big, later], machine(build_slots=0), NOW)) == [("later", 1)]
+    # With one place for validations ahead of development checks, a validation that waits for a
+    # slot does not take it from the one that builds in none.
+    one = Policy(per_owner=9, validation_slots=1)
+    review = job("review", blocking=True, owner="r", slot=True, submitted_at=NOW - 60)
+    other = job("other", blocking=True, owner="o", submitted_at=NOW - 30)
+    check = job("check", lane="interactive", owner="c")
+    assert starts(plan([review, other, check], machine(threads=1, build_slots=0), NOW, one)) == [("other", 1)]
+    assert starts(plan([review, other, check], machine(threads=1, build_slots=1), NOW, one)) == [("review", 1)]
+
+
+def test_an_integrator_job_that_waits_only_for_a_build_slot_does_not_have_the_machine():
+    first = Policy(per_owner=9, integrator_first=True)
+    batch = job("batch", lane="integrator", owner="integrator", shape="build", threads=8, processes=8, slot=True)
+    paused = job("paused", lane="interactive", owner="p", state="suspended", assigned=1, threads=1)
+    check = job("check", lane="interactive")
+    review = job("review", blocking=True, owner="a", slot=True)
+    builds = [running(f"build{n}", owner=f"b{n}", slot=True) for n in range(2)]
+    # Every slot is taken: its job waits for one, as the validation does, and what builds in no
+    # slot starts and resumes meanwhile. No other job could take that slot before it.
+    actions = plan([*builds, batch, paused, check, review], machine(build_slots=0), NOW, first)
+    assert [(action.kind, action.job_id) for action in actions] == [("resume", "paused"), ("start", "check")]
+    # The slot that comes free is the Integrator's, and from then on it comes first as before.
+    actions = plan([builds[0], batch, paused, check, review], machine(build_slots=1), NOW, first)
+    assert [(action.kind, action.job_id, action.threads) for action in actions] == [("start", "batch", 8)]
+    # While it cannot start for want of threads, it has the machine as it had.
+    narrow = plan([builds[0], batch, check, review], machine(threads=1, build_slots=1), NOW, first)
+    assert narrow == []
+
+
+def test_a_job_whose_build_waits_for_a_build_slot_holds_no_thread_and_keeps_its_other_places():
+    held = waiter("waiter", lent=2, blocking=True, owner="a", memory=GIB, commit=GIB, processes=2)
+    checks = [job(f"check{n}", lane="interactive", owner=f"c{n}") for n in range(3)]
+    # Both threads of the machine go to other work.
+    assert starts(plan([held, *checks], machine(threads=2), NOW)) == [("check0", 1), ("check1", 1)]
+    # It is still sized with the threads it gave back, which it will have again,
+    assert held.size() == held.need(2) == (2 * GIB, 2 * GIB) != held.need(0)
+    # still one of its owner's running jobs,
+    same = job("same", blocking=True, owner="a")
+    assert starts(plan([held, same], machine(threads=2), NOW, Policy(per_owner=1))) == []
+    assert starts(plan([held, same], machine(threads=2), NOW, Policy(per_owner=2))) == [("same", 1)]
+    # and still takes a validation's place ahead of the development checks.
+    other = job("other", blocking=True, owner="o")
+    assert starts(plan([held, other, checks[0]], machine(threads=1), NOW, Policy(validation_slots=1))) == [("check0", 1)]
+    assert starts(plan([held, other, checks[0]], machine(threads=1), NOW, Policy(validation_slots=2))) == [("other", 1)]
+    # Suspended while it waits, it resumes without a thread.
+    held.state, held.suspended_for, held.suspended_at = "suspended", "operator", NOW - 600
+    busy = running("busy", lane="interactive", owner="b", threads=2)
+    [action] = plan([held, busy], machine(threads=2), NOW)
+    assert (action.kind, action.job_id, action.threads) == ("resume", "waiter", 0)
+
+
+def test_a_job_that_has_its_build_slot_takes_its_threads_again_before_anything_else():
+    held = waiter("waiter", lent=2, regains=NOW - 1, owner="a")
+    busy = running("busy", lane="interactive", owner="b", threads=3)
+    check = job("check", lane="interactive", owner="c")
+    paused = job("paused", lane="interactive", owner="p", state="suspended", assigned=1, threads=1)
+    jobs = [held, busy, check, paused]
+    # One thread is free and it asks for two: it waits, and nothing starts or resumes with the
+    # thread it waits for.
+    assert plan(jobs, machine(threads=4), NOW) == []
+    # Two are free: it has them, and nothing is left for the others.
+    busy.assigned = 2
+    assert plan(jobs, machine(threads=4), NOW) == [Action("regain", "waiter", 2, "slot_taken")]
+    # What it leaves is other work's, suspended work first.
+    busy.assigned = 1
+    assert [(action.kind, action.job_id) for action in plan(jobs, machine(threads=4), NOW)] == [
+        ("regain", "waiter"), ("resume", "paused")]
+    # One that only waits for its slot asks for nothing yet.
+    held.regains = None
+    assert [(action.kind, action.job_id) for action in plan(jobs, machine(threads=4), NOW)] == [
+        ("resume", "paused"), ("start", "check")]
+    # After `regain_seconds` it takes them whatever is free, and nothing starts until the count
+    # is within the machine again.
+    busy.assigned, held.regains = 3, NOW - 30
+    assert plan(jobs, machine(threads=4), NOW) == [Action("regain", "waiter", 2, "slot_taken")]
+    assert plan(jobs, machine(threads=4), NOW, Policy(regain_seconds=60)) == []
+    # Below the low watermark nothing new computes, a job with its slot neither.
+    busy.assigned = 1
+    assert plan(jobs, machine(threads=4, memory=2 * GIB), NOW) == []
+    # Of two, the first in the queue is first.
+    review = waiter("review", lent=1, regains=NOW - 1, owner="r", blocking=True)
+    busy.assigned = 2
+    held.regains = NOW - 1
+    assert plan([held, review, busy], machine(threads=4), NOW) == [Action("regain", "review", 1, "slot_taken")]
+
+
+def test_with_permits_a_job_whose_build_waits_for_a_slot_may_hold_no_thread():
+    one = Policy(per_owner=9, compile_threads=1)
+    review = running("review", blocking=True, owner="a", threads=1)
+    review.threads = 4
+    held = waiter("waiter", owner="b")
+    held.threads = 4
+    jobs = [review, held]
+    demand = {"review": Demand(used=1, waiting=5)}
+    # Of the two threads the validation holds one; the other is its waiting compile's, not kept
+    # for a job that runs nothing.
+    assert allowances(jobs, demand, 2, NOW, one) == ({"review": 2, "waiter": 0}, False, set())
+    idle = Policy(per_owner=9, compile_threads=1, validation_idle_threads=8)
+    assert idle_allowances(jobs, demand, {"review": 1, "waiter": 0}, 2, NOW, idle) == {"review": 2, "waiter": 0}
+    # A decision made before its build began to wait gave it one: it holds none all the same.
+    assert idle_allowances(jobs, demand, {"review": 1, "waiter": 1}, 2, NOW, idle) == {"review": 2, "waiter": 0}
+    # Once it has the slot, the thread it asks for again is kept from the other's compiles,
+    # for `plan` to give it back.
+    held.regains = NOW
+    assert allowances(jobs, demand, 2, NOW, one)[0] == {"review": 1, "waiter": 0}
+    assert idle_allowances(jobs, demand, {"review": 1, "waiter": 0}, 2, NOW, idle) == {"review": 1, "waiter": 0}
+    held.assigned = 0
+    assert plan(jobs, machine(threads=2), NOW, one) == [Action("regain", "waiter", 1, "slot_taken")]
+    # With its thread again it is a running job as any other.
+    held.assigned, held.lent, held.regains = 1, 0, None
+    assert allowances(jobs, demand, 2, NOW, one)[0] == {"review": 1, "waiter": 1}
+
+
+def test_the_integrators_builds_take_the_thread_a_job_gave_back_while_it_waits_for_a_slot():
+    batch = running("batch", lane="integrator", owner="integrator", threads=1)
+    batch.threads = 32
+    others = [running(f"review{n}", blocking=True, owner=f"a{n}", threads=1) for n in range(6)]
+    for other in others:
+        other.threads = 4
+    held = waiter("waiter", owner="w")
+    held.threads = 4
+    jobs = [batch, *others, held]
+    demand = {"batch": Demand(used=10, waiting=22, overdue=0),
+              **{other.id: Demand(used=n % 3, waiting=2) for n, other in enumerate(others)}}
+    first = Policy(per_owner=9, integrator_first=True)
+    # As without the waiting job (test_with_integrator_first_its_overdue_compiles_...): it counts
+    # for nothing, where as a running job with its one thread it left the Integrator 23.
+    allowed, has_machine, _ = allowances(jobs, demand, 32, NOW, first)
+    assert not has_machine and allowed["batch"] == 24 and allowed["waiter"] == 0
+    assert [allowed[other.id] for other in others] == [1, 1, 2, 1, 1, 2]
+    demand["batch"] = Demand(used=10, waiting=22, overdue=4)
+    allowed, has_machine, _ = allowances(jobs, demand, 32, NOW, first)
+    assert has_machine and allowed["batch"] == 26 and allowed["waiter"] == 0
+    # While it has the machine nothing is kept from it, the thread of a job that has its slot
+    # neither: that job has its thread after `regain_seconds`, as every running job has one.
+    held.regains = NOW - 5
+    assert allowances(jobs, demand, 32, NOW, first)[0]["batch"] == 26
+    spare = Policy(per_owner=9, integrator_first=True, integrator_spare_threads=8)
+    assert allowances(jobs, demand, 32, NOW, spare)[0]["waiter"] == 0

@@ -45,7 +45,10 @@ async def test_final_note_uses_same_environment_as_bounds(public_tree, monkeypat
     seen = []
     async def build(self, hub, task, artifact):
         seen.append(artifact["data"]["environment_artifact"])
-        return ValidationReport(verdict="accepted", policy="lean.build@1", details={"synthetic_fixture": True})
+        # The final tree's build also reads its modules' names (duplicate_names): none clash.
+        names = {"names": {"ok": True, "clashes": []}} if self.names else {}
+        return ValidationReport(verdict="accepted", policy="lean.build@1",
+                                details={"synthetic_fixture": True, **names})
     monkeypatch.setattr("formal_geyser.plugin.BuildVerifier.validate", build)
     assert await submission_environment(hub, task, artifact) == env["id"]
     assert (await submission_limits(hub, task, artifact))["max_files"] == 2048

@@ -1,4 +1,5 @@
-"""The audited Claude Code itself runs a worker's Bash commands with stdin from /dev/null.
+"""The audited Claude Code itself runs a worker's Bash commands with stdin from /dev/null, and
+saves a long output to a file where the bridge's setting says.
 
 Opt-in: set FORMAL_GEYSER_TEST_CLAUDE_CLI=1 on a Linux host with the `claude` extra
 (`uv sync --extra claude`), bubblewrap and socat, and run it again whenever the audited Claude
@@ -12,11 +13,13 @@ import asyncio
 import importlib.util
 import json
 import os
+import re
 import shutil
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 
 import pytest
 
@@ -32,9 +35,10 @@ WAIT_SECONDS = 90
 
 
 class Model(BaseHTTPRequestHandler):
-    """Each request offering Bash asks for the next command; once all have results, it ends."""
+    """Each request offering Bash asks for the next command; once all have results, it ends.
+    A command may be a function of the results so far."""
     protocol_version = "HTTP/1.1"
-    commands: list[str] = []
+    commands: list[str | Callable[[dict[int, str]], str]] = []
     results: dict[int, str] = {}
 
     def log_message(self, *args) -> None:
@@ -53,8 +57,10 @@ class Model(BaseHTTPRequestHandler):
         following = len(Model.results)
         if any(tool.get("name") == "Bash" for tool in body.get("tools") or []) and following < len(Model.commands):
             block = {"type": "tool_use", "id": f"toolu_case_{following}", "name": "Bash", "input": {}}
-            delta = {"type": "input_json_delta",
-                     "partial_json": json.dumps({"command": Model.commands[following], "description": "case"})}
+            command = Model.commands[following]
+            delta = {"type": "input_json_delta", "partial_json": json.dumps({
+                "command": command if isinstance(command, str) else command(dict(Model.results)),
+                "description": "case"})}
             stop = "tool_use"
         else:
             block, delta, stop = {"type": "text", "text": ""}, {"type": "text_delta", "text": "Done."}, "end_turn"
@@ -88,7 +94,7 @@ class Model(BaseHTTPRequestHandler):
         self.close_connection = True
 
 
-async def _run(commands: list[str], tmp_path: Path, monkeypatch) -> list[str]:
+async def _run(commands: list[str | Callable[[dict[int, str]], str]], tmp_path: Path, monkeypatch) -> list[str]:
     sdk = claude_bridge.load_sdk()
     Model.commands, Model.results = list(commands), {}
     server = ThreadingHTTPServer(("127.0.0.1", 0), Model)
@@ -139,3 +145,22 @@ async def test_claude_code_runs_commands_with_stdin_from_dev_null(tmp_path, monk
         "touch ../outside 2>/dev/null && echo wrote-outside || echo outside-denied",
     ], tmp_path, monkeypatch)
     assert results == ["grep-done", "heredoc ok\nafter-cat", "stdin /dev/null", "2", "2", "outside-denied"]
+
+
+async def test_claude_code_saves_a_long_output_to_a_file_the_worker_can_search(tmp_path, monkeypatch):
+    limit = claude_bridge.SHELL_OUTPUT_CHARACTERS
+    lines = limit // 80  # About 90 characters a line: past the limit, below Claude Code's own 30,000.
+    assert limit < lines * 88 and lines * 92 < 30000
+
+    def search(results: dict[int, str]) -> str:
+        named = re.search(r"saved to: (\S+)", results.get(1, ""))
+        return f"grep -c '^line ' {named.group(1)}" if named else "echo no-file-named"
+
+    results = await _run([
+        f"python3 -c \"print('a' * {limit - 1000})\"",
+        f"python3 -c \"[print('line', n, 'b' * 80) for n in range({lines})]\"",
+        search,
+    ], tmp_path, monkeypatch)
+    assert results[0] == "a" * (limit - 1000)
+    assert "Output too large" in results[1] and "/tool-results/" in results[1] and len(results[1]) < 3000
+    assert results[2] == str(lines)

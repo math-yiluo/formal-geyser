@@ -13,6 +13,23 @@ Choose **Project setup** in the page header:
    chosen (Workers on Claude only where Claude workers can start). Rotation settings (the
    mode of new workers, each backend's idle time and rotation point) are in the header's
    **Rotation** tab, which saves its own changes, before the first run as after it.
+   **Workers per task** is the team mode: one (single-worker), the default, or up to two
+   (two-worker), where after a task's first turn the Dispatcher decides whether it recruits
+   one collaborator. It has a default and can change at any time; choosing single-worker
+   while a run goes on closes the recruitment decisions and collaborator places still open,
+   and a task that already has two executors keeps them. A change reaches each worker at its
+   next turn, which continues in a new conversation, since the operations it is offered
+   change. project.toml may set it (`team_mode = "two-worker"`, a top-level key above the
+   first `[section]`); the panel's choice overrides that.
+   **Contributions reviewed** is the review scope: all (strict), the default, where every
+   submitted contribution gets an independent reviewer; only new or changed definitions and
+   statements (medium), where a contribution of proofs alone, or a public note, goes to the
+   Integrator without one; or none (lenient). A contribution without a reviewer still needs
+   its machine validation and is built and checked in the Integrator's batch; nobody reads
+   it for meaning, duplication or placement. It has a default and can change at any time; a
+   change applies to contributions submitted afterwards, and those already submitted keep
+   what was decided for them. project.toml may set it (`review_scope = "definitions"`, a
+   top-level key above the first `[section]`); the panel's choice overrides that.
 3. Click **Start**.
 
 Before the first run the **Worker · Codex** row is the project's own model and effort:

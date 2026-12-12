@@ -23,6 +23,7 @@ from typing import Any
 
 import httpx
 
+from . import tree_blobs
 from .collaboration import completion_requirement, requirement_where
 from .config import codex_profiles_equal, load_config
 from .content import NativeContentStore
@@ -271,7 +272,9 @@ def _read_interruptions(connection: sqlite3.Connection, project: Path) -> dict:
         snapshot = row["snapshot"]
         if not isinstance(snapshot, str) or re.fullmatch(r"[0-9a-f]{64}", snapshot) is None:
             reasons.append("snapshot_reference_invalid")
-        elif not (project / ".task-based" / "objects" / "sha256" / snapshot[:2] / snapshot).is_file():
+        elif not any(stored.is_file() for stored in (
+                project / ".task-based" / "objects" / "sha256" / snapshot[:2] / snapshot,
+                tree_blobs.packed_path(project / ".task-based" / "objects" / "sha256", snapshot))):
             reasons.append("snapshot_reference_missing")
         if re.fullmatch(r"[A-Za-z0-9_-]+", row["worker_id"] or ""):
             workspace = project / ".task-based" / "workers" / row["worker_id"] / "work"

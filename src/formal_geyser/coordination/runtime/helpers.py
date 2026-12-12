@@ -1,4 +1,5 @@
-"""One-use decisions of the cheap decision model, each in a new conversation without tools."""
+"""One-use decisions of the cheap decision model, each in a new conversation without tools, on
+the account of the role that decides (the Dispatcher's or the Waker's: Codex or Claude)."""
 from __future__ import annotations
 
 import asyncio
@@ -14,6 +15,7 @@ from ..errors import HubError
 from ..faults import ACCOUNT_HOLDS
 from ..storage import canonical
 from ..waker import WAKE_INPUT_CHARS, wake_parts, wake_schema
+from .claude_bridge import ANSWER_TOOL
 from .diagnostics import normalize_error
 from .handoff import handoff_path, sections
 from .helper_entries import assignment_entry, recruitment_entry
@@ -84,8 +86,18 @@ DECISION_SECONDS = 600.0
 DECISION_INSTRUCTIONS = (
     "You make one decision for a task coordinator. Everything you need is in the message: do not "
     "run commands, read files or use tools. Answer only with the JSON object your output schema asks for.")
+# Claude Code takes the answer through a tool of its own, the only one a decision's session has.
+CLAUDE_DECISION_INSTRUCTIONS = (
+    "You make one decision for a task coordinator. Everything you need is in the message: there is "
+    f"nothing to run and nothing to read. Give your answer by calling the {ANSWER_TOOL} tool once, with "
+    "the JSON object its schema asks for, and write nothing else.")
 INVITATION = ("Join this task as its second executor: take on a part that can proceed independently of "
               "the first executor's work, and agree on it with them.")
+
+
+def decision_instructions(backend: str) -> str:
+    """The standing instructions of a decision's conversation on this backend."""
+    return CLAUDE_DECISION_INSTRUCTIONS if backend == "claude" else DECISION_INSTRUCTIONS
 
 
 class DecisionHelpers:
@@ -267,7 +279,8 @@ class DecisionTurn:
         self.previous_total: int | None = None
         self.charged_total = 0
         self.packet: tuple[dict | None, dict] | None = None  # A wake decision's, read before its schema.
-        # Decisions use the cheap decision model on the Codex account, whatever the worker's backend.
+        # Decisions use the cheap decision model on the account of the role that decides, whatever
+        # the worker's backend: the Waker's for a wake decision, else the Dispatcher's (_open).
         self.backend = "codex"
 
     async def run(self) -> dict:
@@ -316,10 +329,23 @@ class DecisionTurn:
     async def _open(self, schema: dict) -> str:
         """Start the decision's own new conversation and prepare its single input."""
         runner, hub, intent, helper_id, worker_id = self.runner, self.hub, self.intent, self.helper_id, self.worker_id
-        preferences = await (hub.waker_preferences() if intent["kind"] == "wake" else hub.decision_preferences())
+        preferences = await hub.decision_session("waker" if intent["kind"] == "wake" else "dispatcher")
+        self.backend = preferences["backend"]
         await runner._read_usage_recording()
-        self.harness = harness = await runner._new_harness(self.backend, model=preferences["model"],
-                                                           effort=preferences["effort"], decision=True)
+        profile = None
+        if self.backend == "claude":
+            # Like every Claude conversation, it runs on the profile in use now.
+            chooser = getattr(hub, "claude_session_profile", None)
+            profile = await chooser() if callable(chooser) else None
+        self.harness = harness = await runner._new_harness(
+            self.backend, model=preferences["model"], effort=preferences["effort"], decision=True,
+            **({"claude_profile": profile} if profile is not None else {}))
+        usage_setter, observed = getattr(harness, "set_rate_limit_handler", None), getattr(hub, "claude_usage_observed", None)
+        if profile is not None and usage_setter is not None and callable(observed):
+            usage_setter(lambda info, name=profile["name"]: observed(name, info))
+        cost_setter, spent = getattr(harness, "set_cost_handler", None), getattr(hub, "claude_spend_observed", None)
+        if profile is not None and cost_setter is not None and callable(spent) and profile.get("api_key"):
+            cost_setter(lambda info, name=profile["name"]: spent(name, info))
         diagnostic_setter = getattr(harness, "set_diagnostic_handler", None)
         if diagnostic_setter is not None:
             diagnostic_setter(self._diagnostic)
@@ -337,12 +363,13 @@ class DecisionTurn:
         # read-only over an empty directory, never in a worker's workspace.
         workspace = hub.state_dir / "decision-workspace"
         await asyncio.to_thread(workspace.mkdir, parents=True, exist_ok=True)
+        instructions = decision_instructions(self.backend)
         self.session = session = await harness.open(
             workspace=workspace, thread_id=None,
-            tools=[], instructions=DECISION_INSTRUCTIONS, read_only=True)
+            tools=[], instructions=instructions, read_only=True)
         await hub.note_owned_process("helper", helper_id, getattr(harness, "ownership_receipt", None))
         runner.transcripts.record_instructions(worker_id, session.thread_id, {
-            "instructions": DECISION_INSTRUCTIONS, "sandbox": "read-only", "tools": [],
+            "instructions": instructions, "sandbox": "read-only", "tools": [],
             "codex_profile": {**hub.config.runtime_profile(self.backend),
                               "model": preferences["model"], "effort": preferences["effort"]}},
             helper_id=helper_id)
@@ -554,7 +581,8 @@ class DecisionTurn:
         sample_id = hashlib.sha256((self.session.thread_id + canonical(sample)).encode()).hexdigest()
         try:
             await self.runner._command("helper.usage", {"intent_id": self.helper_id, "sample_id": sample_id,
-                                                        "sample": sample, "delta_tokens": delta},
+                                                        "sample": sample, "delta_tokens": delta,
+                                                        "backend": self.backend},
                                        key="helper-usage:" + sample_id)
             self.charged_total += delta
             await self.runner.activity.emit("usage", **self.identity, thread_id=self.session.thread_id,

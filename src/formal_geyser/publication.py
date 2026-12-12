@@ -159,11 +159,11 @@ async def validate_metadata(hub, task: dict, artifact: dict) -> ValidationReport
                 max_files=environment.limits.snapshot_file_limit,
                 max_bytes=environment.limits.snapshot_byte_limit)
             modules = await source_work(snapshot_module_order, hub.blobs, entries)
-            # The Lean service builds the frozen snapshot, replays it through the kernel and
-            # inspects the declaration, and checks that this left its sources unchanged.
+            # Declaration inspection takes place in the same frozen build with either replay setting.
             result = await lean_service.check(
                 Path(hub.root), environment, hub.blobs, snapshot=artifact.get("snapshot") or record.bundle.snapshot,
                 modules=modules,
+                kernel_replay="replay_statements" if isinstance(record, StatementRecord) else "replay_definitions",
                 inspections=[{"module": record.entry_module, "declaration": record.declaration}], lane="official",
                 owner=artifact.get("producer") or "validation", label="Candidate " + artifact["id"])
             failed = service_failure(result, details, policy, "inspection")

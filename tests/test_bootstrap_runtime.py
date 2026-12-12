@@ -133,6 +133,8 @@ async def test_api_start_and_resume_fail_without_rearming_execution(ready):
 
 async def test_assignments_turns_and_decision_admission_recheck_readiness(ready):
     hub = ready.hub
+    # A first turn's recruitment decision is one of the decisions held: the two-worker mode.
+    await command(hub, "runtime.set_team_mode", {"mode": "two-worker"})
     _, run = await task_and_run(ready)
     attempt = await hub.next_assignment(run["id"])
     helper = await hub.record_first_turn(attempt["worker_id"], attempt["task_id"], "synthetic-turn")

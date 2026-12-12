@@ -73,6 +73,26 @@ def persisted(catalog):
     return list(reversed(result))
 
 
+def test_a_stored_null_output_schema_is_the_definition_without_one():
+    stored = [{**deepcopy(TOOL), "outputSchema": None}]
+    assert normalize_catalog(stored) == normalize_catalog([TOOL])
+    assert catalog_binding(stored) == catalog_binding([TOOL])
+    assert normalize_catalog([{**deepcopy(TOOL), "output_schema": None}]) == normalize_catalog([TOOL])
+
+
+def test_a_declared_output_schema_is_part_of_the_definition():
+    declared = {**deepcopy(TOOL), "outputSchema": {"type": "object", "properties": {"ok": {"type": "boolean"}}}}
+    assert normalize_catalog([declared])[0]["outputSchema"] == declared["outputSchema"]
+    assert catalog_binding([declared]) != catalog_binding([TOOL])
+    assert normalize_catalog([{**deepcopy(TOOL), "output_schema": declared["outputSchema"]}]) == normalize_catalog([declared])
+    with pytest.raises(CatalogError, match="Malformed output schema"):
+        normalize_catalog([{**deepcopy(TOOL), "outputSchema": "object"}])
+    with pytest.raises(CatalogError, match="Conflicting outputSchema/output_schema"):
+        normalize_catalog([{**declared, "output_schema": {"type": "string"}}])
+    with pytest.raises(CatalogError, match="Malformed input schema or non-JSON definition"):
+        normalize_catalog([{**deepcopy(TOOL), "outputSchema": {"type": 7}}])
+
+
 def test_serialization_aliases_defaults_and_catalog_order_preserve_exact_digest():
     tools = [deepcopy(TOOL), {**deepcopy(TOOL), "name": "second"}]
     assert catalog_binding(persisted(tools)) == catalog_binding(tools)

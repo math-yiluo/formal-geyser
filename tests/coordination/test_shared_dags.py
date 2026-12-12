@@ -21,7 +21,7 @@ from formal_geyser.coordination.runtime import (
 )
 from formal_geyser.coordination.runtime.entries import scenario_entry
 from formal_geyser.coordination.shared_dags import DagFiles, prepare_dag_checker
-from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker
+from tests.coordination.lifecycle_helpers import assignment_decision, idle_worker, two_workers
 
 from .test_gateway_runtime import call
 from .test_gateway_runtime import project as project
@@ -173,6 +173,7 @@ async def test_decisions_have_no_tools_and_cannot_write_graphs(project):
     run = await hub.run(attempt["run_id"])
     # The first executor's first turn prepares its task's recruitment decision; an idle
     # worker and a newly published task prepare an assignment decision.
+    await two_workers(hub)
     await hub.ordinary_turn_completed(attempt["worker_id"], attempt["id"])
     [recruitment] = await hub.due_recruitment_intents(run["id"])
     await idle_worker(hub, run, "Earlier task")

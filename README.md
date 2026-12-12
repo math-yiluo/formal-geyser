@@ -9,8 +9,9 @@ and recovery. Workers do their actual work in ordinary files with native tools.
 There is no embedded mathematical workload.
 
 - `docs/` holds topic guides on [initialization](docs/initialization.md), [project
-  setup](docs/project-setup.md), [mathematical artifacts](docs/mathematical-artifacts.md) and
-  [the coordination database](docs/database-storage.md).
+  setup](docs/project-setup.md), [mathematical artifacts](docs/mathematical-artifacts.md),
+  [the coordination database](docs/database-storage.md) and
+  [operator edits of the Library](docs/library-edits.md).
 
 ## Where it runs
 
@@ -63,7 +64,7 @@ Sign in with the ChatGPT subscription before running workers (on arm64, the pack
 
 ```bash
 CODEX_HOME=~/.local/share/formal-geyser/codex \
-  .tools/codex-0.167.2/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex login
+  .tools/codex-0.177.3/node_modules/@openai/codex-linux-x64/vendor/x86_64-unknown-linux-musl/bin/codex login
 ```
 
 ## Run and supervise
@@ -78,7 +79,8 @@ uv run taskctl --project ~/project serve --port 8765
    it in an HTTP-only cookie. From Windows or macOS, the VM's forwarded `localhost` works.
 2. For the first run, use **Project setup**: enter the Task 0 goal, choose the agents'
    models and sessions under **Agents and sessions**, and click **Start**. See
-   [project setup](docs/project-setup.md).
+   [project setup](docs/project-setup.md). **Workers per task** there is one by default
+   (single-worker); two-worker lets a task recruit one collaborator after its first turn.
 
 What the dashboard shows:
 
@@ -101,7 +103,7 @@ Run control is yours:
   them. Both exist for everyone and for one person. **Controls** also pauses after
   turn, or resumes, all of Codex, Codex's workers or reviewers alone, or all of
   Claude; a group resumed while everyone else is paused runs in full.
-- Completing Task 0 stops autonomous work.
+- Completing Task 0 ends Task 0 alone: the other tasks go on until you pause or stop the run.
 - After a service restart, runs that were being driven resume automatically; a
   paused run stays paused until you resume it. `serve --no-resume` starts the
   service for inspection only.
@@ -130,22 +132,40 @@ start it when needed:
 uv run formalizectl --project ~/project lean-service status
 ```
 
+The Integrator's final validation refuses a batch that would make two modules of the Library
+declare one name. The names the
+Library already declares twice, as the latest Integrator build read them, are listed by:
+
+```bash
+uv run formalizectl --project ~/project duplicate-names
+uv run formalizectl --project ~/project index-names   # once, service stopped, where the check is new
+```
+
+Library files say nothing of the instance that wrote them: a candidate's validation and the
+Integrator's final validation refuse lines they write into Lean and Markdown files that name
+workers, reviewers or tasks by number, ids of records, or workers as authors. What the published Library
+still holds is listed, with counts, by:
+
+```bash
+uv run formalizectl --project ~/project instance-wording [--summary] [--directory TREE]
+```
+
 ### Acceptance policies
 
 | Policy | What it establishes |
 | --- | --- |
 | `lean.definition@1`, `lean.statement@1` | Independent semantic review: literature, Lean and Markdown correspondence, plus exact dependencies. |
-| `lean.proof@1` | Lake incremental build, kernel replay and exact proposition-target checks plus peer review and publication. |
-| `lean.build@1` | Successful Lake compilation and kernel replay of frozen paired files; build evidence only. |
+| `lean.proof@1` | Lake incremental build, kernel replay when enabled, and exact proposition-target checks, plus peer review and publication. |
+| `lean.build@1` | Build evidence from Lake compilation of the frozen paired files, including kernel replay when enabled. |
 | `lean.peer@1` | Peer review of an ordinary work product, such as a report. |
 | `lean.development@1` | Development comparison; always ends in `needs_operator`. |
 
 Authored source must not contain `sorry`, `admit`, `axiom`, or `sorryAx`, nor the
 commands and options that bypass the kernel or run code while the source compiles
 (listed in [mathematical artifacts](docs/mathematical-artifacts.md)). Official machine
-validation builds the candidate with Lake, replays every declaration of the built project
-modules through the kernel, and checks the submitted declaration's allowed assumptions; it
-does not audit every module's axioms.
+validation builds the candidate with Lake and limits its axiom check to the submitted
+declaration's transitive assumptions. The operator can enable kernel replay of the built
+project modules separately for each kind of check, including the Integrator's final build.
 
 ## Development
 
@@ -180,6 +200,7 @@ to also test read-only use of its shared Mathlib cache.
 | Setup | [initialization](docs/initialization.md), [project setup](docs/project-setup.md) |
 | Lean | [mathematical artifacts](docs/mathematical-artifacts.md) |
 | Storage | [coordination database and reports](docs/database-storage.md) |
+| Operator | [Library edits](docs/library-edits.md) |
 
 ## License
 

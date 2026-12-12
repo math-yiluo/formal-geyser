@@ -15,7 +15,7 @@ from formal_geyser.coordination.runtime import (
     ScriptedTurn,
     WorkerRunner,
 )
-from tests.coordination.lifecycle_helpers import assignment_decision, record_saved_turn
+from tests.coordination.lifecycle_helpers import assignment_decision, record_saved_turn, two_workers
 from tests.coordination.test_native_session_delivery import native
 
 
@@ -101,6 +101,8 @@ async def test_start_installs_gateway_and_scripted_resume_preserves_recorded_met
 @pytest.mark.parametrize("kind", ["assignment", "recruitment"])
 async def test_decisions_inherit_no_catalog_and_answer_legacy_mutation_without_effect(project, kind):
     hub, _, run = project
+    if kind == "recruitment":
+        await two_workers(hub)  # A first turn's recruitment decision: the two-worker mode.
     opened = []
 
     class Decision(ScriptedHarness):

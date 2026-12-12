@@ -48,12 +48,15 @@ FIRST_REVISION_SQL = (
     "json_remove({b}.contract_json,'$.title','$.context','$.priority','$.requirements','$.constraints')")
 
 
-def standing_requirements(original: list[dict], current: list[dict]) -> list[dict]:
+def standing_requirements(original: list[dict], current: list[dict],
+                          replaced: frozenset[str] = frozenset()) -> list[dict]:
     """The requirements a completion must still meet: the current revision's, and each of the first
-    revision's that the current one did not re-point. A first requirement is re-pointed when the
-    current revision has one under the same key that names the same task at a later revision: the
-    task was revised to depend on that later revision instead, and the current requirement is the
-    one that stands."""
+    revision's that the current one did not re-point and the operator did not replace. A first
+    requirement is re-pointed when the current revision has one under the same key that names the
+    same task at a later revision: the task was revised to depend on that later revision instead,
+    and the current requirement is the one that stands. `replaced`: the keys of the first
+    requirements in whose place the operator put a requirement on another task
+    (replaced_requirements); there too the current requirement under the key is the one that stands."""
     later = {(item.get("key"), item["task_id"]): item.get("task_revision")
              for item in current if item.get("task_id") and not item.get("artifact_id")}
 
@@ -62,7 +65,34 @@ def standing_requirements(original: list[dict], current: list[dict]) -> list[dic
         return (bool(item.get("task_id")) and not item.get("artifact_id")
                 and isinstance(revision, int) and isinstance(item.get("task_revision"), int)
                 and revision > item["task_revision"])
-    return [item for item in original if not repointed(item)] + list(current)
+    return [item for item in original if not repointed(item) and item.get("key") not in replaced] + list(current)
+
+
+def replaced_requirements(rows, original: list[dict], current: list[dict]) -> frozenset[str]:
+    """The keys of the first contract's requirements that the operator replaced and whose
+    replacement still stands. `rows`: the task's rows of `requirement_replacements`, which
+    `task.revise` writes when the operator names the keys that a revision replaces (`replaces`).
+
+    A row counts while the first contract has, under its key, the requirement the row records as
+    replaced, and the contract `current` has under that key the one requirement the row records in
+    its place. A later revision that changes the requirement under the key again, without the
+    operator replacing it anew, lets the first requirement stand as before.
+
+    A revision by itself re-points a first requirement only to a later revision of the same task,
+    so a requirement on a whole programme is narrowed to the one task whose result is needed
+    only by the operator's replacement.
+    The tasks that name such a task at its first revision are met by its completion at the revised
+    one, which differs from the first in its requirements only (completion_requirement)."""
+    first: dict[Any, list[dict]] = {}
+    for item in original:
+        first.setdefault(item.get("key"), []).append(item)
+    now: dict[Any, list[dict]] = {}
+    for item in current:
+        now.setdefault(item.get("key"), []).append(item)
+    return frozenset(
+        row["key"] for row in rows
+        if [canonical(item) for item in first.get(row["key"], [])] == [row["original_json"]]
+        and [canonical(item) for item in now.get(row["key"], [])] == [row["replacement_json"]])
 
 
 def requirement_where(req):
@@ -162,6 +192,8 @@ class Collaboration:
         _publication_paths: Any
         _require_source_files: Any
         _bind_publication_repository: Any
+        _record_candidate_files: Any
+        _selected_files: Any
         _candidate_repository: Any
         _reconsider_task_revision: Any
         _independent: Any
@@ -172,6 +204,8 @@ class Collaboration:
         _record_body: Any
         _available_artifact: Any
         _normalize_worker_fields: Any
+        _note_staged_scope: Any
+        _review_waiver: Any
 
     def _collaboration(self, c, task_id):
         row = c.execute("SELECT task_id,host_task_id,created_by,created_at FROM task_collaboration "
@@ -198,6 +232,9 @@ class Collaboration:
             acceptance = self._review_acceptance(c, task_id)
             if acceptance is not None:
                 result["review"]["acceptance"] = acceptance
+            waiver = self._review_waiver(c, task_id)
+            if waiver is not None:
+                result["review"]["waiver"] = waiver
             feedback = self._review_feedback(c, task_id)
             if feedback is not None:
                 result["review"]["feedback"] = feedback
@@ -301,6 +338,13 @@ class Collaboration:
     def _original_task(self, c, task_id):
         """The task as its publisher first asked for it: its first revision."""
         return self._task(c, task_id, 1)
+
+    def _replaced_requirements(self, c, task_id, original, current):
+        """The keys of the task's first requirements that the operator replaced and whose
+        replacement the requirements `current` still carry (replaced_requirements)."""
+        rows = c.execute("SELECT key,original_json,replacement_json FROM requirement_replacements WHERE task_id=?",
+                         (task_id,)).fetchall()
+        return replaced_requirements(rows, original, current) if rows else frozenset()
 
     def _basis_valid(self, c, binding):
         task = self._task(c, binding["task_id"])
@@ -410,6 +454,9 @@ class Collaboration:
         artifact = self._insert_artifact(c, p["kind"], p["data"], snapshot=snapshot, task=task,
                                          producer=author_id, input_refs=refs, source_paths=publication_paths)
         self._bind_publication_repository(c, attempt, artifact, publication_paths)
+        # What a batch's source tree takes from this candidate, of the list read above.
+        self._record_candidate_files(c, artifact["id"], snapshot,
+                                     self._selected_files(publication_paths, manifest["files"]))
         review_contract = TaskContract(
             title=shorten("Review: " + task["contract"]["title"], 300),
             objective="Review the exact immutable candidate, its evidence, and the host task contract. "
@@ -430,15 +477,19 @@ class Collaboration:
                    0, review_id, self.clock()))
         c.execute("INSERT INTO review_requests VALUES(?,?,?,'pending',?)",
                   (review_id, artifact["id"], task["id"], self.clock()))
+        # The review scope in force now decides whether this candidate gets its reviewer
+        # (review_scope.py); the request is made either way and waits for machine validation.
+        scope = self._note_staged_scope(c, artifact["id"], review_id)
         c.execute("UPDATE artifacts SET status='staged' WHERE id=?", (artifact["id"],))
         c.execute("DELETE FROM search_index WHERE object_id=?", (artifact["id"],))
         self._event(c, "artifact.staged", artifact["id"],
                     {"candidate_hash": artifact["body_sha"], "review_task_id": review_id,
-                     "policy": policy, "author_id": author_id},
+                     "policy": policy, "author_id": author_id, "review_scope": scope},
                     task["id"], author_id)
         self._event(c, "review.requested", review_id, {"candidate_id": artifact["id"]}, task["id"])
         result = self._artifact(c, artifact["id"])
-        return {**result, "artifact_id": artifact["id"], "review_task_id": review_id, "artifact": result}
+        return {**result, "artifact_id": artifact["id"], "review_task_id": review_id, "review_scope": scope,
+                "artifact": result}
 
     def _review_acceptance(self, c, review_id):
         row = c.execute("SELECT * FROM review_acceptances WHERE review_task_id=?", (review_id,)).fetchone()
@@ -590,7 +641,10 @@ class Collaboration:
             return False
         receipt = c.execute("SELECT * FROM peer_review_receipts WHERE candidate_id=? ORDER BY created_at DESC,id DESC LIMIT 1",
                             (artifact_id,)).fetchone()
-        eligible = (receipt is not None and self._independent(c, binding, receipt["reviewer_id"])
+        # A waived candidate's record names the Integrator of its batch, who reviewed nothing:
+        # there is no reviewer whose independence could be asked for (review_scope).
+        waived = receipt is not None and self._review_waiver(c, receipt["review_task_id"]) is not None
+        eligible = (receipt is not None and (waived or self._independent(c, binding, receipt["reviewer_id"]))
                     and receipt["verdict"] == "approve" and json.loads(receipt["qualifications_json"]) == []
                     and json.loads(receipt["binding_json"]) == self._review_basis(binding))
         domain = self._accepted_validation(c, binding) if eligible else None

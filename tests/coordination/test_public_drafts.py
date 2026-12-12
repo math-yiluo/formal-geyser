@@ -19,6 +19,7 @@ from formal_geyser.coordination.runtime import (
     WorkerRunner,
 )
 from formal_geyser.coordination.runtime.entries import scenario_entry
+from tests.coordination.lifecycle_helpers import two_workers
 
 from .test_gateway_runtime import call
 from .test_gateway_runtime import project as project
@@ -67,6 +68,7 @@ async def test_unimplemented_public_pair_is_readable_without_artifact_or_task_re
     read = await call(runner, attempt, "resource_read", {"root": "drafts", "path": relative}, "read")
     assert "MissingBase" in read["text"]
     # A decision about this task has no tools: it can neither read nor change the draft.
+    await two_workers(hub)  # The first turn's recruitment decision: the two-worker mode.
     await hub.ordinary_turn_completed(attempt["worker_id"], attempt["id"])
     [intent] = await hub.due_recruitment_intents(attempt["run_id"])
     decision = ScriptedHarness([ScriptedTurn([

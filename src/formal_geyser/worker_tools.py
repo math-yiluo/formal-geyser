@@ -40,6 +40,81 @@ WORKER_INSTRUCTIONS = """Lean work has no required reasoning order. Every Lean f
 has a nonempty Markdown file with the same path and name; statements are Prop-valued def/abbrev; never use
 sorry, admit, or new axioms. Read submission procedures only when preparing a submission.
 """
+# What a development check's messages put into the conversation that asked for it; the check's
+# private record keeps every message whole. A long message is most often a goal or a type printed
+# in full, and a module's linter warnings, which precede its errors in the file's order, could
+# take the errors' places among the messages given. What a file prints (`#print`, `#check`) the
+# worker asked for, so it is given at greater length than an error.
+MESSAGES_GIVEN = 20
+MESSAGE_CHARACTERS = 2000  # An error.
+PRINTED_CHARACTERS = 8000  # What the file printed.
+WARNING_CHARACTERS = 400
+MESSAGES_CHARACTERS = 8000  # The errors and warnings of one result.
+PRINTED_MESSAGES_CHARACTERS = 12000  # What the file printed, in one result.
+FIRST_LINE_CHARACTERS = 160
+_FIRST = {"error": 0, "information": 1, "info": 1}
+
+
+def _shortened(text: str, limit: int) -> str:
+    """A text within about `limit` characters: its beginning and its end, with a note between
+    them of how much is left out."""
+    if len(text) <= limit:
+        return text
+    tail = limit // 4
+    return f"{text[:limit - tail]}\n[... {len(text) - limit} characters left out ...]\n{text[-tail:]}"
+
+
+def _rank(message: Any) -> int:
+    """0 for an error, 1 for what the file printed, 2 for a warning and anything else."""
+    severity = message.get("severity") if isinstance(message, dict) else None
+    return _FIRST.get(severity, 2) if isinstance(severity, str) else 2
+
+
+def given_messages(messages: list[Any]) -> tuple[list[Any], int]:
+    """A check's messages as its result gives them, and how many of all its messages are not
+    whole there.
+
+    Errors come first, then what the file printed, then warnings and the rest, each kind in the
+    file's order. Of a long text the beginning and the end are kept, more of what the file
+    printed than of an error, and least of a warning. Once the errors and warnings given hold
+    MESSAGES_CHARACTERS, a further one of them keeps its place and its first line, so that
+    every one of the first MESSAGES_GIVEN is at least named; what the file printed has its own
+    share, PRINTED_MESSAGES_CHARACTERS, which errors do not use up."""
+    ordered = sorted(enumerate(messages), key=lambda item: (_rank(item[1]), item[0]))
+    given: list[Any] = []
+    used = {False: 0, True: 0}  # Errors and warnings; what the file printed.
+    partial = 0
+    for _, message in ordered[:MESSAGES_GIVEN]:
+        text = message.get("data") if isinstance(message, dict) else None
+        if not isinstance(text, str):
+            given.append(message)
+            continue
+        rank = _rank(message)
+        printed = rank == 1
+        if used[printed] >= (PRINTED_MESSAGES_CHARACTERS if printed else MESSAGES_CHARACTERS):
+            first = (text.strip().splitlines() or [""])[0][:FIRST_LINE_CHARACTERS]
+            entry = {key: message[key] for key in ("severity", "fileName", "pos") if key in message}
+            entry["data"] = first
+        else:
+            limit = (MESSAGE_CHARACTERS, PRINTED_CHARACTERS, WARNING_CHARACTERS)[rank]
+            entry = {**message, "data": _shortened(text, limit)}
+        if entry["data"] != text:
+            entry["whole_characters"] = len(text)
+            partial += 1
+        used[printed] += len(entry["data"])
+        given.append(entry)
+    return given, partial + max(0, len(messages) - MESSAGES_GIVEN)
+
+
+def _record_path(hub, actor: Actor, report: dict) -> str | None:
+    """Where a check's private record is, relative to its worker's workspace when it lies there."""
+    path = (report.get("content_file") or {}).get("path")
+    if not isinstance(path, str):
+        return None
+    try:
+        return Path(path).resolve().relative_to(hub.workspace(actor.worker_id).resolve()).as_posix()
+    except (OSError, ValueError):
+        return path
 
 
 def worker_tools() -> list[dict]:
@@ -118,11 +193,10 @@ async def handle_worker_tool(hub, name: str, arguments: dict, actor: Actor, *, k
         return {"verdict": "unavailable", "proof_accepted": False,
                 "reason": "This approved environment does not permit local Lean execution"}
     directory = await asyncio.to_thread(source_directory, hub, directory)
-    # A development check, never acceptance: the project's Lean service compiles the working
-    # files where they are, keeps its outputs out of the workspace and skips the kernel replay.
+    # The project's Lean service keeps development outputs outside the workspace.
     checked = await lean_service.check(
         Path(hub.root), record, hub.blobs, directory=directory, overlay=overlay, modules=parsed.modules,
-        kernel_replay=False,
+        kernel_replay="replay_dev_checks",
         inspections=[{"module": parsed.modules[-1], "declaration": parsed.declaration}] if parsed.declaration else [],
         lane="interactive", owner=actor.worker_id or "worker", label="lean_check " + ", ".join(parsed.modules[:3]))
     if not checked["doctor"]["ok"]:
@@ -134,17 +208,24 @@ async def handle_worker_tool(hub, name: str, arguments: dict, actor: Actor, *, k
     report = await hub.execute(Command(name="record.private", key=key,
                                        payload={"kind": "tool.lean-development", "data": result,
                                                 "input_refs": [parsed.environment_artifact]}), actor)
+    # The record's file holds the whole result; its path is all a conversation needs of it.
     summary = {"ok": result["ok"], "proof_accepted": False, "sources_sha256": checked["sources_sha256"],
-               "diagnostic_id": report["id"], "content_file": report.get("content_file"), "modules": []}
+               "diagnostic_id": report["id"], "record": _record_path(hub, actor, report), "modules": []}
     summary["build"] = {k: result[k] for k in ("validation_method", "built_modules", "reused_modules", "cache_retention",
                                                "session") if k in result}
     if result.get("reason"):
         summary["reason"] = result["reason"]
     # A Lake process reports the complete build once, not once per target.
     diagnostic = result.get("diagnostics", {})
+    messages = diagnostic.get("messages", [])
+    given, partial = given_messages(messages)
     summary["diagnostics"] = {"errors": diagnostic.get("errors", 0),
                               "warnings": diagnostic.get("warnings", 0),
-                              "messages": diagnostic.get("messages", [])[:20]}
+                              "messages": given}
+    if partial:
+        summary["diagnostics"]["not_whole"] = (
+            f"{partial} of {len(messages)} messages are shortened or left out here; the file at `record` has "
+            "each whole, in the file's order, under diagnostics.messages")
     summary["returncode"] = result.get("process", {}).get("returncode")
     summary["modules"] = [{"module": item["module"]} for item in result["modules"]]
     if inspection := result.get("inspection"):

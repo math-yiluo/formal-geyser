@@ -147,10 +147,13 @@ async def _finish_close(host: OwnedProcessHost, rpc: JsonRpcClient | None, grace
 
 async def discover_models(
     config: CodexConfig, workspace: Path, *, command: Sequence[str] | None = None,
-    timeout: float = 30.0,
+    timeout: float = 30.0, account: dict[str, str] | None = None,
 ) -> dict[str, Any]:
     """Read every visible model page from a fresh, version-checked metadata session.
 
+    ``account`` is the Codex profile the session signs in from, its name and directory
+    (codex_profiles): the models are the ones that account is offered. Without one the
+    session signs in from the configured home.
     ``command`` and ``timeout`` allow deterministic fake-process tests. Discovery
     never opens/resumes a thread, starts a model turn, refreshes credentials, or
     falls back to a static/stale model list. The timeout bounds metadata work;
@@ -163,7 +166,7 @@ async def discover_models(
     try:
         try:
             async with asyncio.timeout(timeout):
-                harness = CodexHarness(config, command=command)
+                harness = CodexHarness(config, command=command, account=account)
                 host = await OwnedProcessHost.start(
                     harness.command, cwd=workspace.resolve(), env=harness.process_environment(),
                     max_frame_bytes=config.max_frame_bytes, startup_timeout=min(timeout, 10.0),

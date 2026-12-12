@@ -34,6 +34,7 @@ from .conversation_archive import ConversationArchive
 from .errors import HubError, WorkerWorkspaceError
 from .faults import FaultIsolation
 from .integration import RepositoryCoordination
+from .library_edit import LIBRARY_EDIT_SCHEMA, LibraryEdits
 from .lifecycle import Lifecycle, usage_samples
 from .lifecycle_schema import LIFECYCLE_SCHEMA
 from .material_files import MaterialFiles
@@ -41,6 +42,7 @@ from .models import (
     BACKENDS,
     CLAUDE_EFFORTS,
     CLAUDE_MODELS,
+    GATING,
     Actor,
     Checkpoint,
     CodexEffort,
@@ -52,6 +54,7 @@ from .models import (
     TaskContract,
 )
 from .native import MATHEMATICAL_KINDS, NativeWorkflow
+from .review_scope import REVIEW_SCOPE_SCHEMA, ReviewScope
 from .rotation import ROTATION_SCHEMA, Rotation
 from .schema import LATEST_VERSION_SQL, SCHEMA
 from .session_settings import (
@@ -70,6 +73,7 @@ from .task_names import (
     initialize_task_names,
     task_name,
 )
+from .team_mode import TEAM_MODE_SCHEMA, TeamMode
 from .usage_recording import USAGE_RECORDING_SCHEMA, UsageRecording
 from .wait_graph import path_between, wait_edges
 from .waker import WAKER_PREFERENCES_SCHEMA, Waker
@@ -189,7 +193,7 @@ RUN_STOP_REASONS = {"run.pause": "operator_pause", "run.pause_after_turn": "oper
                     "run.stop": "operator_stop"}
 
 
-class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIntegration, FaultIsolation, WorkerNames, TaskNames, SharedDags, NativeWorkflow, Communications, PeerTalk, RepositoryCoordination, Rotation, UsageRecording, ClaudeProfiles, CodexProfiles, SessionSettings, Waker, Lifecycle):
+class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIntegration, LibraryEdits, FaultIsolation, WorkerNames, TaskNames, SharedDags, NativeWorkflow, Communications, PeerTalk, RepositoryCoordination, Rotation, UsageRecording, TeamMode, ReviewScope, ClaudeProfiles, CodexProfiles, SessionSettings, Waker, Lifecycle):
     def __init__(
         self, root: Path, config: ProjectConfig | None = None,
         clock: Callable[[], int] | None = None,
@@ -213,7 +217,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         # revision files are recorded and written after commit, never inside the transaction.
         self._defer_archive_moves = threading.local()
         self.draft_files.ensure()
-        self.db = Database(self.state_dir / "state.sqlite3", SCHEMA + COMMUNICATION_SCHEMA + LIFECYCLE_SCHEMA + BATCH_SCHEMA + ROTATION_SCHEMA + SESSION_SETTINGS_SCHEMA + CLAUDE_PROFILES_SCHEMA + CODEX_PROFILES_SCHEMA + WORKSPACE_RETENTION_SCHEMA + WAKER_PREFERENCES_SCHEMA + USAGE_RECORDING_SCHEMA, on_open=self._recover_startup,
+        self.db = Database(self.state_dir / "state.sqlite3", SCHEMA + COMMUNICATION_SCHEMA + LIFECYCLE_SCHEMA + BATCH_SCHEMA + ROTATION_SCHEMA + SESSION_SETTINGS_SCHEMA + CLAUDE_PROFILES_SCHEMA + CODEX_PROFILES_SCHEMA + WORKSPACE_RETENTION_SCHEMA + WAKER_PREFERENCES_SCHEMA + USAGE_RECORDING_SCHEMA + TEAM_MODE_SCHEMA + REVIEW_SCOPE_SCHEMA + LIBRARY_EDIT_SCHEMA, on_open=self._recover_startup,
                            before_call=self._clear_native_read_cache, before_read=self._clear_native_read_cache)
         # The runtimes' usage samples: those of several workers share one transaction (execute).
         self._usage_writes = GroupedWrites(self.db, "command:usage.record")
@@ -262,6 +266,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             self._reconcile_drafts(c)
             self._reconcile_dags(c)
             self._note_usage_recording(c)  # project.toml's mode may have changed.
+            self._note_team_mode(c)  # So may its team mode: single-worker closes open recruitment.
+            self._recover_library_edits(c)  # An edit holding the door without a recorded intent lets go.
             c.execute("COMMIT")
         except BaseException:
             c.execute("ROLLBACK")
@@ -392,6 +398,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             result["review_task_id"] = result["candidate_binding"]["review_task_id"]
             result["review_feedback"] = self._review_feedback(c, result["review_task_id"])
             result["review_acceptance"] = self._review_acceptance(c, result["review_task_id"])
+            result["review_waiver"] = self._review_waiver(c, result["review_task_id"])
             result["peer_reviews"] = [{**dict(row), "binding": json.loads(row["binding_json"]),
                                        "evidence": json.loads(row["evidence_json"]),
                                        "qualifications": json.loads(row["qualifications_json"])}
@@ -440,8 +447,24 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         self._execution_environment(c)
         return a, task
 
+    def _requirements_gate(self) -> bool:
+        """Whether a contract's requirements gate its task (project.toml `requirements`). Where
+        they do not, they are hints: they order admission (lifecycle._admission_key), a worker
+        reads which of them hold (`satisfied` of each, in its packet: context), and nothing
+        refuses a claim, a candidate or a completion for them. The mathematics keeps its own gates: a proof candidate names a
+        statement of the Library it builds on, and its build needs every import.
+
+        Where they gate, a task with an unmet requirement is not offered, so a chain of tasks that
+        each require the one before is worked one link at a time, each link a pass through
+        validation, review and integration."""
+        return self.config.requirements == GATING
+
+    def _unmet_requirements(self, c, contract) -> list[dict]:
+        """The contract's requirements that do not hold now, in its order."""
+        return [req for req in contract.get("requirements", []) if not self._requirement(c, req)]
+
     def _valid_inputs(self, c, contract):
-        if any(not self._requirement(c, req) for req in contract.get("requirements", [])):
+        if self._requirements_gate() and self._unmet_requirements(c, contract):
             raise HubError("PREREQUISITES_MISSING", "Execution requirements no longer hold")
         for ref in contract.get("inputs", []):
             artifact = self._get(c, "artifacts", ref)
@@ -876,7 +899,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         reconsider = self._reconsidering_continuation(c, continuation_id)
         if not (reconsider or message_wake):
             self._valid_inputs(c, task["contract"])
-        if not (reconsider or message_wake) and any(not self._requirement(c, r) for r in task["contract"].get("requirements", [])):
+        if (not (reconsider or message_wake) and self._requirements_gate()
+                and self._unmet_requirements(c, task["contract"])):
             raise HubError("PREREQUISITES_MISSING", "Execution requirements are not satisfied")
         if task["contract"]["kind"] in {"review"} and not message_wake:
             request = c.execute("SELECT state FROM review_requests WHERE task_id=?", (task_id,)).fetchone()
@@ -951,7 +975,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             # completion cites, which are none when it cites the Library alone.
             cited = self._requirement_completion(c, req)
             return cited is not None and refs.issuperset(cited["artifact_ids"])
-        if not all(bound(req) for req in task["contract"]["requirements"]):
+        if self._requirements_gate() and not all(bound(req) for req in task["contract"]["requirements"]):
             raise HubError("PREREQUISITES_MISSING", "Original requirement evidence no longer holds")
         if attempt["continuation_id"]:
             prior = self._get(c, "continuations", attempt["continuation_id"])
@@ -1272,13 +1296,14 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 raise HubError("INTEGRATOR_SCOPE", "The integrator maintains accepted batches, not ordinary task work", 403)
             if kind == "review" and attempt["execution_mode"] == "message_only" and not name.startswith(("talk.", "message.", "request.", "context.")):
                 raise HubError("REVIEW_ANSWER_SCOPE", "This clarification turn only answers questions about your review", 403)
-            if attempt["execution_mode"] == "message_only" and name == "task.revise":
-                # An original publisher may revise its task from a correspondence turn; a current
-                # executor revises in its own task turn. task.revise makes every other check.
+            if attempt["execution_mode"] == "message_only" and name in {"task.revise", "task.retire"}:
+                # An original publisher may revise or retire its task from a correspondence turn; a
+                # current executor revises in its own task turn. The command makes every other check.
                 if not c.execute("SELECT 1 FROM task_publishers WHERE task_id=? AND worker_id=?",
                                  (p.get("task_id"), actor.worker_id)).fetchone():
                     raise HubError("MESSAGE_ONLY_AUTHORITY", "In a message-only turn only the task's original "
-                                   "publishers may revise it; its executors revise it in their own task turn", 403)
+                                   "publishers may revise or retire it; its executors revise it in their own "
+                                   "task turn", 403)
             elif attempt["execution_mode"] == "message_only" and not (
                     name.startswith(("message.", "literature.", "request.")) or name in {"dag.update", "talk.send", "talk.ack", "integrator.retry", "context.ack", "record.private", "task.publish", "worker.resume_work", "task.resume_work"}):
                 raise HubError("MESSAGE_ONLY_AUTHORITY", "This one-off communication turn has no task execution or peer-send authority", 403)
@@ -1325,6 +1350,11 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
     @CORE.handles("talk.")
     def _on_peer_talk(self, c, name, p, actor):
         return self._peer_talk_command(c, name, p, actor)
+
+    @CORE.handles("library.")
+    def _on_library(self, c, name, p, actor):
+        # Operator edits of the Library: the work runs afterwards, outside the coordination thread.
+        return self._library_edit_command(c, name, p, actor)
 
     @CORE.handles("repository.")
     def _on_repository(self, c, name, p, actor):
@@ -1521,12 +1551,15 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 raise HubError("INVALID_INPUT", "Only a task's kept number, not yet taken, is given to a new worker", 422)
         number = (kept if kept is not None else allocate_worker_number(c)) if kind == "ordinary" else None
         reviewer_number = allocate_reviewer_number(c) if kind == "review" else None
-        # A worker keeps its backend for life: its native session cannot move between them.
+        # A conversation cannot move between backends; a worker or the Integrator that moves
+        # begins a new one. Any other agent starts on its role's backend (runtime.set_role_backend).
         backend = p.get("backend") or self._creation_backend(c, kind, number)
         if backend not in BACKENDS:
             raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
-        if kind != "ordinary" and backend != "codex":
-            raise HubError("INVALID_INPUT", "Reviewers, the Integrator and the decision helpers run on Codex", 422)
+        if kind != "ordinary" and backend != self._role_backend(c, kind):
+            # A role's backend is chosen only once the role has a model and effort there.
+            raise HubError("INVALID_INPUT", "A reviewer, the Integrator, the Dispatcher and the Waker start on "
+                           "their role's backend (runtime.set_role_backend)", 422)
         self.workspace(wid)
         c.execute("INSERT INTO workers(id,worker_number,reviewer_number,kind,created_at,backend,work_intention,"
                   "rotation_mode) VALUES(?,?,?,?,?,?,'idle',?)",
@@ -1555,8 +1588,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         self._event(c, "runtime.backend_selected", "runtime", {"new_worker_backend": backend})
         return self._backend_status(c)
 
-    @CORE.handles("runtime.set_role_model", "runtime.set_concurrency", "worker.select_backend",
-                  "worker.select_model")
+    @CORE.handles("runtime.set_role_model", "runtime.set_role_backend", "runtime.set_concurrency",
+                  "worker.select_backend", "worker.select_model")
     def _on_session_settings(self, c, name, p, actor):
         # Each applies to conversations that begin from now on; running ones keep theirs.
         return self._session_settings_command(c, name, p, actor)
@@ -1587,6 +1620,17 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         # Holds from each agent's next sample, once an activation has begun after the change.
         return self._usage_recording_command(c, name, p, actor)
 
+    @CORE.handles("runtime.set_team_mode")
+    def _on_team_mode(self, c, name, p, actor):
+        # Single-worker closes open recruitment at once; either mode reaches each conversation at
+        # its next activation (team_mode.py).
+        return self._team_mode_command(c, name, p, actor)
+
+    @CORE.handles("runtime.set_review_scope")
+    def _on_review_scope(self, c, name, p, actor):
+        # Decides for the candidates staged from now on (review_scope.py).
+        return self._review_scope_command(c, name, p, actor)
+
     @CORE.handles("runtime.set_answer_deadline")
     def _on_runtime_set_answer_deadline(self, c, name, p, actor):
         # Applies to waits for an answer recorded from now on.
@@ -1613,8 +1657,9 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         """What must still be chosen before a run starts, in words: every role's model and effort
         and the answer deadline. None has a default."""
         missing = self._missing_role_choices(c)
-        for label, chosen in (("The Dispatcher", self._decision_preferences(c)),
-                              ("The Waker", self._waker_preferences(c))):
+        for label, role in (("The Dispatcher", "dispatcher"), ("The Waker", "waker")):
+            chosen = self._decision_choice(c, role)  # On the backend its decisions run on.
+            label = label if chosen["backend"] == "codex" else label + " on Claude"
             missing += [f"{label}: {field}" for field in ("model", "effort") if not chosen[field]]
         if self._answer_deadline(c)["minutes"] is None:
             missing.append("The answer deadline")
@@ -1633,8 +1678,13 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
 
     @CORE.handles("runtime.set_decision_model")
     def _on_runtime_set_decision_model(self, c, name, p, actor):
-        # Applies to assignment and recruitment decisions started from now on.
+        # Applies to assignment and recruitment decisions started from now on. `backend` names
+        # the account the choice is for: Codex unless it says Claude.
         self._role(actor, Role.OPERATOR)
+        if p.get("backend", "codex") not in BACKENDS:
+            raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
+        if p.get("backend", "codex") == "claude":
+            return self._set_claude_decision_model(c, "dispatcher", p)
         model, effort = p.get("model"), p.get("effort")  # Both chosen: neither has a default.
         if (not isinstance(model, str) or not model.strip() or len(model) > 200
                 or any(ch.isspace() for ch in model)):
@@ -2098,7 +2148,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                                      json.loads(ticket["codex_profile_json"]))
                 or not codex_profiles_equal(json.loads(worker["profile_json"]).get("codex_profile"),
                                             json.loads(ticket["codex_profile_json"]))):
-            raise HubError("PROFILE_CHANGED", "Resume requires the interrupted native version and profile")
+            raise HubError("PROFILE_CHANGED", "Resume requires the interrupted native profile")
         self._run_controls(c, p["run_id"], worker["id"])
         refs = self._interruption_inputs(c, origin, task)
         if refs != json.loads(ticket["input_refs_json"]):
@@ -2126,7 +2176,7 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             return self._collaboration_command(c, "artifact.stage", p, actor)
         kind = p.get("kind", "")
         if isinstance(kind, str) and any(part in {"note", "notes", "wiki"} for part in kind.lower().split(".")):
-            raise HubError("NOTE_FILES_REQUIRED", "Write notes in files; public notes require a source-file submission and independent review", 422)
+            raise HubError("NOTE_FILES_REQUIRED", "Write notes in files; public notes require a source-file submission", 422)
         if self.config.domain == "lean":
             # Direct registration is for schema-checked operator records,
             # such as execution environments, not a second note interface.
@@ -2207,6 +2257,8 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
             self._close_rejected_candidate(c, artifact["id"])
         elif binding:
             self._promote_candidate(c, artifact["id"])
+            # An accepted candidate staged under a narrower review scope is decided here.
+            self._settle_review_scope(c, binding, report.details)
         else:
             evidence_valid = c.execute(
                 "SELECT 1 FROM evidence e WHERE e.artifact_id=? AND e.verdict='accepted' "
@@ -2234,10 +2286,54 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 "evidence": [{"id": eid, "policy": report.policy, "verdict": report.verdict,
                               "details": report.details, "qualifications": report.qualifications}]}
 
+    def _publisher_retirement(self, c, task, p, actor) -> tuple[str, str, list[str]]:
+        """A worker retires a task it published: who it is, its reason, and the task's other
+        executors, who are told the reason (_on_task_retire).
+
+        A task directs labour; the worker that published it knows best when the direction is
+        spent: its target was proved under another task, its route was given up, or it was
+        published by mistake. The publisher needs no consent of the executors, who read the
+        reason. It cannot retire a task that has a candidate staged or accepted and not yet
+        published: retirement would discard it (_invalidate_reviews). A task without a publisher
+        on record (the operator's, or one carried over from another instance) stays the
+        operator's to retire."""
+        attempt, _ = self._active(c, actor)
+        worker_id = attempt["worker_id"]
+        if task["contract"]["kind"] == "review" or c.execute(
+                "SELECT 1 FROM integrator_control WHERE task_id=?", (task["id"],)).fetchone():
+            raise HubError("INVALID_INPUT", "A review ends with its verdict, and the Integrator's task is not "
+                           "retired", 422)
+        if task["state"] in {"done", "retired"}:
+            raise HubError("TASK_TERMINAL", "A done or retired task is not retired again", 409)
+        if not c.execute("SELECT 1 FROM task_publishers WHERE task_id=? AND worker_id=?",
+                         (task["id"], worker_id)).fetchone():
+            raise HubError("PUBLISHER_REQUIRED", "Only the worker that published a task, or the operator, retires "
+                           "it. An executor of a task it did not publish leaves it (leave_task) or asks its "
+                           "publisher with talk_send", 403)
+        reason = p.get("reason")
+        if not isinstance(reason, str) or not reason.strip() or len(reason) > 4000:
+            raise HubError("REASON_REQUIRED", "Say why the task is retired, in at most 4000 characters: its "
+                           "executors read it", 422)
+        # Staged: in validation, in review, or accepted by its review and waiting for integration.
+        pending = [row[0] for row in c.execute(
+            "SELECT id FROM artifacts WHERE task_id=? AND status='staged' ORDER BY created_at,id", (task["id"],))]
+        if pending:
+            raise HubError("CANDIDATES_PENDING", "This task has candidates that are staged or accepted and not yet "
+                           "published (" + ", ".join(pending[:5]) + "): retiring it would discard them. Retire it "
+                           "when they are published, or ask its executors to withdraw them", 409)
+        executors = [row[0] for row in c.execute(
+            "SELECT worker_id FROM task_members WHERE task_id=? AND executor=1 AND membership_state='member' "
+            "AND worker_id<>? ORDER BY joined_at,worker_id", (task["id"], worker_id))]
+        return worker_id, reason.strip(), executors
+
     @CORE.handles("task.retire")
     def _on_task_retire(self, c, name, p, actor):
-        self._role(actor, Role.OPERATOR)
         task = self._task(c, p["task_id"])
+        publisher = None
+        if actor.role == Role.WORKER:
+            publisher = self._publisher_retirement(c, task, p, actor)
+        else:
+            self._role(actor, Role.OPERATOR)
         if "revision" in p and p["revision"] != task["revision"]:
             raise HubError("STALE_REVISION", "Expected current revision")
         self._expected_revision(task, p)
@@ -2252,7 +2348,22 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                   (task["id"],))
         self._invalidate_interruptions(c, task["id"], "superseded")
         self._notify(c, task["id"], task["id"], name)
-        self._event(c, name, task["id"], task_id=task["id"])
+        if publisher is None:
+            self._event(c, name, task["id"], task_id=task["id"])
+        else:
+            worker_id, reason, executors = publisher
+            self._event(c, name, task["id"], {"retired_by": worker_id, "reason": reason}, task["id"], worker_id)
+            for executor in executors:
+                # Each executor reads why, as a message from the publisher, and is turned to it:
+                # its task is gone, so nothing else would bring it the reason.
+                client_id = "task-retired:" + task["id"] + ":" + executor
+                self._peer_talk_command(c, "talk.send", {
+                    "message_id": client_id, "recipient_id": executor,
+                    "text": "I retired " + task["name"] + " (" + task["contract"]["title"][:200] + "), which you "
+                            "executed and I published. The reason: " + reason}, actor)
+                sent = c.execute("SELECT id FROM peer_messages WHERE sender_id=? AND client_message_id=?",
+                                 (worker_id, client_id)).fetchone()
+                self._wake_for_message(c, executor, sent["id"])
         return self._task(c, task["id"])
 
     @CORE.handles("turn.reserve")
@@ -2756,12 +2867,14 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         return row["new_worker_backend"] if row else self.config.new_worker_backend
 
     def _creation_backend(self, c, kind: str = "ordinary", number: int | None = None) -> str:
-        """The backend a new agent of this kind gets. A new worker: the operator's choice, else the
-        assignment plan's, else the project's. Every other agent (a reviewer, the Integrator, a
-        decision helper) runs on Codex, whatever backend workers take. Without a number, that of the
-        next ordinary worker."""
+        """The backend a new agent of this kind gets. A new worker: the operator's choice, else
+        the assignment plan's, else the project's. Every other agent (a reviewer, the Integrator,
+        the Dispatcher, the Waker) starts on its role's backend, which is Codex until the operator
+        chooses (runtime.set_role_backend), whatever backend workers take: a role's backend is
+        chosen only once its model and effort there are. Without a number, that of
+        the next ordinary worker."""
         if kind != "ordinary":
-            return "codex"
+            return self._role_backend(c, kind)
         if self._operator_worker_backend(c):
             return self._new_worker_backend(c)
         if number is None:
@@ -2798,6 +2911,10 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 "new_worker_source": "operator" if self._operator_worker_backend(c)
                 else "plan" if self.config.assignment.worker_backends else "config",
                 "role_models": self._role_models(c),
+                # The backend of each role that has one for all of it, and on Claude the
+                # Dispatcher's and the Waker's model (decision_model and waker_model are Codex's).
+                "role_backends": self._role_backends(c),
+                "claude_decision_models": self._claude_decision_models(c),
                 # What a Claude choice is made from; Codex's models come from /v1/setup/models.
                 "claude_models": [{"id": model, "name": name} for model, name in CLAUDE_MODELS],
                 "claude_efforts": list(CLAUDE_EFFORTS),
@@ -2819,11 +2936,14 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
                 "missing_choices": self._missing_choices(c),
                 "rotation": self._rotation_settings(c),
                 "usage_recording": self._usage_recording(c),
+                "team_mode": self._team_mode(c),
+                "review_scope": self._review_scope(c),
                 "integrator_batch": self._batch_rule(c)}
 
     def _decision_preferences(self, c) -> dict:
-        """The Dispatcher's model and effort for assignment and recruitment decisions: the
-        operator's recorded choice, else the project configuration; None while neither chose."""
+        """The Dispatcher's model and effort on Codex for assignment and recruitment decisions:
+        the operator's recorded choice, else the project configuration; None while neither chose.
+        Those on the backend its decisions run on are SessionSettings._decision_choice's."""
         row = c.execute("SELECT model,effort FROM decision_preferences WHERE id=1").fetchone()
         if row is not None:
             return {"model": row["model"], "effort": row["effort"], "source": "operator"}
@@ -2863,8 +2983,12 @@ class Hub(WorkspacePreparation, WorkspaceRetention, ConversationArchive, BatchIn
         def read(c):
             result = self._get(c, "runs", run_id)
             result["limits"] = Limits.model_validate(json.loads(result.pop("limits_json"))).model_dump()
-            # A held account stops only its own backend's workers.
-            backend = self._get(c, "workers", worker_id)["backend"] if worker_id is not None else None
+            # A held account stops only the workers whose sessions run on it: for a worker that
+            # admission is moving, the account it moves to (_session_backend).
+            backend = None
+            if worker_id is not None:
+                self._get(c, "workers", worker_id)
+                backend = self._session_backend(c, worker_id)
             result["dispatch_hold"] = self._dispatch_hold(c, backend)
             result["dispatch_holds"] = self._dispatch_holds(c)
             result["resumed_workers"] = sorted(self._controlled_workers(c, run_id, "resumed"))

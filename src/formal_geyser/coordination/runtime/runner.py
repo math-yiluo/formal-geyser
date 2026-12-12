@@ -25,7 +25,7 @@ from ..errors import HubError, ValidationContinues
 from ..json_io import read_json
 from ..lifecycle import USAGE_BATCH
 from ..material_files import MaterialFiles
-from ..models import Actor, Command, Role, ValidationReport, file_name_fields
+from ..models import TWO_WORKER, Actor, Command, Role, ValidationReport, file_name_fields
 from ..plugins import load_plugin
 from ..shared_dags import prepare_dag_checker
 from ..storage import canonical, collected
@@ -68,6 +68,8 @@ ADMISSION_INTERVAL_SECONDS = 1.0
 ADMISSION_PASS_SECONDS = 30.0
 # Before the driver attaches again to a validation whose attempt failed.
 VALIDATION_RETRY_SECONDS = 30.0
+# Before it attaches again to a queued validation that an attempt left unfinished.
+QUEUED_VALIDATION_RETRY_SECONDS = 10.0
 # Library checkouts prepared at once by activations; more would only queue on the thread pool.
 WORKSPACE_PREPARATIONS = 4
 # How often the control checks of turns and validations under way are read, all at once.
@@ -82,7 +84,7 @@ NATIVE_COMMAND_OPERATIONS = frozenset({
     "batch_publish", "batch_finish_empty", "batch_defer", "batch_retry",
     "publish", "checkpoint", "stage", "contribute", "complete", "talk_send",
     "propose_revision",
-    "resume_work", "leave_task", "withdraw", "invitation_update", "invitation_withdraw",
+    "resume_work", "leave_task", "retire_task", "withdraw", "invitation_update", "invitation_withdraw",
     "completion_feedback", "completion_finalize", "message_send", "literature_register",
     "request_resolve", "pause", "request", "review", "wiki_submit", "draft_update", "dag_update",
 })
@@ -144,15 +146,28 @@ def _material_parts(files: MaterialFiles, value: Any, path: tuple[str, ...] = ()
             parts.extend(_material_parts(files, item, field, limit))
     return sorted(parts, key=lambda part: (part["field"].count("."), -part["bytes"]))[:limit]
 
+# A new conversation has its backend's context size to work with, and what it reads on starting is
+# taken from that. Most of what a conversation reads before its first change is command output, so
+# the reminder asks for a handoff that can be acted on without printing whole files, and the start
+# for the two memory files alone. Each is read by itself: printed by one command the two can pass
+# the size at which a Claude conversation receives a saved file's path in place of the text.
 ROTATION_REMINDER = ("This conversation's context is past {limit} tokens. When the command you are running "
                      "finishes, update your handoff file {path} and your journal {journal}, then end this turn: "
-                     "the task continues in a new conversation that starts from that file.")
+                     "the task continues in a new conversation that starts from that file. It will read that "
+                     "file and little else, so make its Next step exact (the file, the declaration or line range "
+                     "to continue at, what to do there, whether the file compiles now) and write down the names "
+                     "and statements that step needs.")
 ROTATION_START = ("This task continues from an earlier conversation of yours, which was replaced because {reason}. "
-                  "First read rotation.handoff, your own handoff file, then rotation.state, TaskHub's record of the "
-                  "task, and the files your handoff's Next step names; the other files listed there are for lookup. "
-                  "Check the current state before you continue: recompile the modules you were changing and "
-                  "inspect the candidates you submitted. Your journal is " + JOURNAL_PATH + "; history_search finds "
-                  "anything else from earlier conversations.")
+                  "Start from two files: rotation.handoff, your own handoff file, and rotation.state, TaskHub's "
+                  "record of the task (where your candidates stand in validation and review, the files you used "
+                  "with their sizes, your last replies and errors). Read each whole in a call of its own, not "
+                  "both by one command. Then take up the handoff's Next step at once. "
+                  "This conversation's context is what you have to work with, and reading spends it: do not go "
+                  "through the files again to find your bearings. Of any other file (a draft, a module, a message, "
+                  "your journal " + JOURNAL_PATH + ") open only the part the step at hand needs, by a search or a "
+                  "line range, and change a file by editing that part, not by writing the whole file again. "
+                  "Compile a module or look into a candidate when the step depends on it, not as a first round. "
+                  "history_search finds anything else from earlier conversations.")
 REVIEW_CLARIFICATION = ("Answer the directed messages about your review, then finish. This turn runs in a new "
                         "conversation{report}; history_search finds anything else from your earlier conversation. "
                         "This is a clarification turn, not a new review.")
@@ -188,6 +203,7 @@ HUB_COMMANDS = {
     "taskhub_resume_work": "worker.resume_work",
     "taskhub_leave_task": "task.leave",
     "taskhub_invite_back": "task.invite_back",
+    "taskhub_retire_task": "task.retire",
     "taskhub_withdraw": "artifact.withdraw",
     "taskhub_invitation_update": "task.invitation.update",
     "taskhub_invitation_withdraw": "task.invitation.withdraw",
@@ -318,9 +334,10 @@ class WorkerRunner(DecisionHelpers):
                            claude_profile: dict[str, str] | None = None) -> Harness:
         """A model and effort override the backend's own: a conversation's own settings, or the
         cheap decision model; otherwise the agent's role picks its effort. A decision gets no
-        native tools. A Claude activation signs in with the given profile's directory; a Codex
-        activation, a worker's, a reviewer's, the Integrator's or a decision's, with the Codex
-        profile in use now."""
+        native tools: on Codex its own harness, on Claude a session opened read-only with its
+        answer's schema (ClaudeHarness.open). A Claude activation, a decision's too, signs in with
+        the given profile's directory; a Codex activation, a worker's, a reviewer's, the
+        Integrator's or a decision's, with the Codex profile in use now."""
         # Recheck previously selected work before starting any native process.
         prepared = await self.hub.execution_environment()
         self._prepared_environment = prepared
@@ -482,19 +499,29 @@ class WorkerRunner(DecisionHelpers):
             return "integrator"
         return "reviewer" if kind == "review" or task_kind == "review" else "worker"
 
-    async def _standing_instructions(self, worker: dict[str, Any], attempt: dict[str, Any], backend: str) -> str:
+    async def _read_team_mode(self) -> str:
+        """The project's team mode now (coordination/team_mode.py), read for each activation's
+        standing instructions and guides and for each operation call. A hub without one offers
+        every operation, as the two-worker mode does."""
+        reader = getattr(self.hub, "team_mode", None)
+        return (await reader())["mode"] if callable(reader) else TWO_WORKER
+
+    async def _standing_instructions(self, worker: dict[str, Any], attempt: dict[str, Any], backend: str,
+                                     team_mode: str | None = None) -> str:
         """The conversation's standing instructions. They are the same for every worker of a
-        role, so they can be a shared cached prefix, and for every mode of one conversation: an
-        ordinary worker's message turns use its work text, and the input says what the turn is."""
+        role in one team mode, so they can be a shared cached prefix, and for every mode of one
+        conversation: an ordinary worker's message turns use its work text, and the input says
+        what the turn is. The single-worker mode lists no invitation operation."""
         kind, review = worker.get("kind", "ordinary"), worker.get("kind") == "review"
         mode = "work" if kind == "ordinary" else attempt.get("execution_mode", "work")
+        team_mode = team_mode or await self._read_team_mode()
         standing = await asyncio.to_thread(standing_guides, self.plugin, review=review, worker_kind=kind,
-                                           execution_mode=mode)
+                                           execution_mode=mode, team_mode=team_mode)
         anchor = await asyncio.to_thread(standing_anchor, self.plugin, review=review, worker_kind=kind,
                                          execution_mode=mode)
         capability = self._capability(worker, {**attempt, "execution_mode": mode})
         return "\n\n".join((self.instructions + self._backend_notes[backend], standing,
-                            self.actions.cheat_sheet(capability), anchor))
+                            self.actions.cheat_sheet(capability, team_mode), anchor))
 
     async def _await_rotation_validation(self, worker_id: str, attempt: dict[str, Any]) -> None:
         """Before the activation opens its conversation: while a rotation its previous turn prepared
@@ -515,6 +542,12 @@ class WorkerRunner(DecisionHelpers):
         logger.warning("Rotation of %s still waits for a validation after %.0f s: this turn continues "
                        "the old conversation", worker_id, time.monotonic() - began)
 
+    @staticmethod
+    def _sized_history(workspace: Path, events: Path, thread_id: str | None) -> dict[str, Any]:
+        """What a conversation's record says of its recent work, its files with their sizes."""
+        history = transcript_digest(events, thread_id)
+        return {**history, "files": state_packet.with_sizes(workspace, history.get("files", []))}
+
     async def _rotate_if_due(self, worker: dict[str, Any], attempt: dict[str, Any],
                              instructions_sha256: str | None = None) -> dict[str, Any] | None:
         """Replace the conversation before this activation if a rotation is due.
@@ -533,7 +566,7 @@ class WorkerRunner(DecisionHelpers):
             check_handoff, workspace, task_id, review=worker.get("kind") == "review")).record()
         state = await self.hub.rotation_state(worker["id"], task_id)
         history = await asyncio.to_thread(
-            transcript_digest, self.transcripts.events_path(worker["id"]), rotation["thread_id"])
+            self._sized_history, workspace, self.transcripts.events_path(worker["id"]), rotation["thread_id"])
         text = state_packet.render(state=state, history=history, reason=rotation["reason"], mode=rotation["mode"],
                                    handoff=HandoffCheck(
                                        handoff["path"], handoff.get("exists", False), handoff.get("sha256"),
@@ -550,7 +583,8 @@ class WorkerRunner(DecisionHelpers):
         if not check.valid:
             return None
         state = await self.hub.rotation_state(worker["id"], task_id)
-        history = await asyncio.to_thread(transcript_digest, self.transcripts.events_path(worker["id"]), None)
+        history = await asyncio.to_thread(
+            self._sized_history, workspace, self.transcripts.events_path(worker["id"]), None)
         mode = worker.get("effective_rotation_mode") or "conservative"
         text = state_packet.render(state=state, history=history, reason="handoff", mode=mode, handoff=check)
         path = await asyncio.to_thread(state_packet.write, workspace, task_id, text)
@@ -884,11 +918,13 @@ class WorkerRunner(DecisionHelpers):
             args = validate_gateway(name, args)
             worker = await self.hub.worker(attempt["worker_id"])
             capability = self._capability(worker, attempt, await self.hub.task_kind(attempt["task_id"]))
+            # The single-worker mode offers no invitation operation (team_mode.py).
+            team_mode = await self._read_team_mode()
             if name == "taskhub_actions":
                 await self.hub.authorize_worker(self._worker_actor(attempt))
-                return self.actions.describe(capability=capability, **args)
+                return self.actions.describe(capability=capability, team_mode=team_mode, **args)
             operation, arguments = self.actions.resolve(
-                args["operation"], args["arguments"], capability=capability)
+                args["operation"], args["arguments"], capability=capability, team_mode=team_mode)
         except ActionError as exc:
             return exc.as_result()
         return await self._dispatch_operation(
@@ -1246,7 +1282,8 @@ class WorkerRunner(DecisionHelpers):
         guidance = await asyncio.to_thread(
             prepare_guidance, self.hub.workspace(attempt["worker_id"]), self.plugin,
             review=worker.get("kind") == "review", worker_kind=worker.get("kind", "ordinary"), context_epoch=worker["context_epoch"],
-            compacted=compacted, execution_mode=attempt.get("execution_mode", "work"))
+            compacted=compacted, execution_mode=attempt.get("execution_mode", "work"),
+            team_mode=await self._read_team_mode())
         native.setdefault("directories", {})["instructions"] = guidance["directory"]
         inbox = await self.hub.peer_unread(actor, max_bytes=4096, reference_only=True) if include_messages else {}
         human = await self.hub.human_unread(actor, max_bytes=4096, reference_only=True) if include_messages else {}
@@ -1535,7 +1572,11 @@ class WorkerRunner(DecisionHelpers):
     async def _original_validation(self, task, artifact, phase):
         if phase is None:
             return await self.plugin.validate_candidate(self.hub, task, artifact)
-        validation = asyncio.create_task(self.plugin.validate_candidate(self.hub, task, artifact))
+        bind = getattr(self.plugin, "validation_attempt", None)
+        with (bind("candidate", artifact["id"], phase["validation_generation"],
+                   recovering=phase.get("was_queued", False), previous_job=phase.get("previous_job"))
+              if bind else contextlib.nullcontext()):
+            validation = asyncio.create_task(self.plugin.validate_candidate(self.hub, task, artifact))
         try:
             async with self.controls.watch(phase["validation_run_id"], phase.get("worker_id")) as watch:
                 while not validation.done():
@@ -1679,8 +1720,9 @@ class WorkerRunner(DecisionHelpers):
         assignments: deque[dict] = deque()
         validation_attempts: set[tuple[str, int]] = set()
         # A queued validation the driver could not attach to yet (its author drains, say) is
-        # tried again after a while, and so is one whose attempt failed once it is pending or
-        # queued again; every other generation is attempted once per drive.
+        # tried again after a while, and so are one that became queued while the driver waited
+        # for it and one whose attempt failed once it is pending or queued again; every other
+        # generation is attempted once per drive.
         queued_retry_at: dict[tuple[str, int], float] = {}
         state = "idle"
 
@@ -1824,8 +1866,14 @@ class WorkerRunner(DecisionHelpers):
                     completed_steps += 1
                     if identity.get("validation_artifact_id") is not None:
                         generation = (identity["validation_artifact_id"], identity.get("validation_generation", 0))
-                        if identity.get("validation_state") == "queued" and result.get("validation_pending"):
-                            queued_retry_at[generation] = time.monotonic() + 10
+                        if result.get("validation_pending") and "queued" in {
+                                identity.get("validation_state"), result.get("state")}:
+                            # Queued when the driver began it, or queued by now: pending then, its
+                            # wait was stopped (a pause of its author, say) while the check goes on
+                            # in the plugin's own service, and only the driver attaches to a queued
+                            # one. Without it such a check ends in
+                            # the Lean service and its result is not read.
+                            queued_retry_at[generation] = time.monotonic() + QUEUED_VALIDATION_RETRY_SECONDS
                         elif result.get("directive") == "recovery_required":
                             # It failed before its validation could record why (a full disk, say):
                             # attached again once it is pending or queued again.
@@ -1908,6 +1956,7 @@ class Activation:
         self.worker: dict[str, Any] = {}
         self.backend = "codex"
         self.instructions_sha256 = ""
+        self.team_mode = TWO_WORKER  # The project's, read as the activation prepares.
         self.rotation: dict[str, Any] | None = None
         self.context_limit: int | None = None
         self.rotation_notice: list[str] = []
@@ -2061,7 +2110,9 @@ class Activation:
             await preflight(runner._review_report_file(worker), cancellable=False)
             await preflight(hub.release_conversation(worker_id, "review_clarification"), cancellable=False)
             worker = await preflight(hub.worker(worker_id))
-        activation_instructions = await preflight(runner._standing_instructions(worker, attempt, backend),
+        # Its standing instructions and its guides follow the project's team mode now.
+        self.team_mode = await preflight(runner._read_team_mode())
+        activation_instructions = await preflight(runner._standing_instructions(worker, attempt, backend, self.team_mode),
                                                   cancellable=False)
         self.instructions_sha256 = hashlib.sha256(activation_instructions.encode("utf-8")).hexdigest()
         self.rotation = await preflight(runner._rotate_if_due(worker, attempt, self.instructions_sha256),
@@ -2077,7 +2128,7 @@ class Activation:
                 if fresh["backend"] != backend:
                     backend = self.backend = fresh["backend"]
                     activation_instructions = await preflight(
-                        runner._standing_instructions(worker, attempt, backend), cancellable=False)
+                        runner._standing_instructions(worker, attempt, backend, self.team_mode), cancellable=False)
                     self.instructions_sha256 = hashlib.sha256(activation_instructions.encode("utf-8")).hexdigest()
                 harness = await preflight(self._open_harness(fresh))
             settings = fresh
@@ -2092,7 +2143,7 @@ class Activation:
         await preflight(asyncio.to_thread(
             prepare_guidance, hub.workspace(worker_id), runner.plugin,
             review=worker.get("kind") == "review", worker_kind=worker.get("kind", "ordinary"), context_epoch=worker["context_epoch"],
-            execution_mode=attempt.get("execution_mode", "work")), cancellable=False)
+            execution_mode=attempt.get("execution_mode", "work"), team_mode=self.team_mode), cancellable=False)
         note_launch = getattr(hub, "note_launch", None)
         if callable(note_launch):
             # Durable before any process exists: recovery after a crash in this window

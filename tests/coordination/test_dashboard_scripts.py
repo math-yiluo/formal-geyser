@@ -9,7 +9,7 @@ import pytest
 
 
 @pytest.mark.parametrize("script", ["dashboard_refresh", "dashboard_setup", "dashboard_tasks", "dashboard_status",
-                                    "dashboard_stream", "dashboard_task_center", "dashboard_lean"])
+                                    "dashboard_stream", "dashboard_task_center", "dashboard_lean", "dashboard_people"])
 def test_dashboard_script(script):
     executable = shutil.which("node")
     if executable is None:

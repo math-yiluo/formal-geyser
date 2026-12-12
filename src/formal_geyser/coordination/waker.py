@@ -11,10 +11,17 @@ uncertain helper, and the waits it judged go on waiting. A decision that a pause
 stops before it answers is asked again, as the same attempt, about the waits that still wait;
 one that failed by itself is asked again as the next attempt, WAKE_ATTEMPTS times in all. A
 decision whose input would be longer than WAKE_INPUT_CHARS becomes several, before any model call.
+
+A wait names the task it expects its result from, but a result is the same whoever proves it: a
+proof of a published statement may be staged under any proof task. So the decision after an
+integration also takes each wait whose need names a declaration that the integration published
+from another task than the one the wait subscribes to (Waker._elsewhere), and shows the waker that
+publication beside the pair (`published_elsewhere`).
 """
 from __future__ import annotations
 
 import json
+import re
 from collections.abc import Callable
 from datetime import UTC, datetime
 from typing import TYPE_CHECKING, Any, get_args
@@ -35,12 +42,21 @@ WAKE_GAVE_UP = (f"The waker failed {WAKE_ATTEMPTS} times; the waits it judged ke
 # The longest input one wake decision is given, in characters: under half of the 1,048,576 that
 # Codex accepts. A longer one is split (wake_parts, Waker._split_wake).
 WAKE_INPUT_CHARS = 500_000
+# The shortest declaration name (its last component) that is looked for in the needs of waits on
+# other tasks (Waker._elsewhere): a shorter one would be found in needs that do not mean it.
+ELSEWHERE_NAME_CHARS = 12
+# What a wake decision shows of a publication's record (Waker._wake_names), and how many records
+# one read of them takes: a read holds its connection, one of a few, until it ends.
+WAKE_ENTRY_KEYS = ("declaration", "statement_declaration", "entry_module")
+WAKE_RECORDS_PER_READ = 100
 WAKE_INSTRUCTION = (
     "Workers wait on other tasks. Each pair below gives a waiting worker's need, in its own words, "
     "the task it waits on, and when it began waiting; each task lists what it has published to the "
-    "Library, with times. For each pair, decide whether what its task published since the pair "
-    "began waiting meets the need, so that the worker should wake and use it. Wake only when it "
-    "does; a worker woken too early is woken in vain. Answer only with one boolean for each pair, "
+    "Library, with times. A pair may also list, under published_elsewhere, what another task has "
+    "just published that the need names: a result counts whoever published it. For each pair, decide "
+    "whether what its task published since the pair began waiting, or what the pair lists as "
+    "published elsewhere, meets the need, so that the worker should wake and use it. Wake only when "
+    "it does; a worker woken too early is woken in vain. Answer only with one boolean for each pair, "
     "under the pair's name.")
 WAKER_PREFERENCES_SCHEMA = """
 CREATE TABLE IF NOT EXISTS waker_preferences(
@@ -107,15 +123,19 @@ class Waker:
         _assignment_scope: Any
         _end_subscription_wait: Any
         _check_saved_helper_decision: Any
+        _role_backend: Any
+        _decision_choice: Any
+        _set_claude_decision_model: Any
         _latest_event: Any
-        artifact: Any
+        _native_view: Any
+        _record_body: Any
 
     def _waker(self, c) -> str:
         """The system identity that owns wake decisions; it never executes a task."""
         row = c.execute("SELECT id FROM workers WHERE kind='waker'").fetchone()
         if row is not None:
             return str(row["id"])
-        worker_id = self._new_worker(c, kind="waker", backend="codex")
+        worker_id = self._new_worker(c, kind="waker")
         c.execute("UPDATE workers SET work_intention='retired' WHERE id=?", (worker_id,))
         return str(worker_id)
 
@@ -143,18 +163,66 @@ class Waker:
         self._event(c, "wake.requested", helper_id, {"origin": origin, "attempt": attempt, "pairs": len(pairs)})
         return helper_id
 
+    @staticmethod
+    def _elsewhere(c, batch_id, taken: set[tuple[str, str]]) -> list[dict]:
+        """One pair for each wait and subscribed task, not among `taken`, whose need names a
+        declaration that this batch published from another task: the candidates that declare it or
+        prove it are the pair's `elsewhere`. A name is the last component of a Lean declaration
+        name, found in the need as a whole word; whether the publication meets the need is the
+        waker's judgment, as for the subscribed task's own.
+
+        A statement's proof may be wanted from one task and published by another, for instance after
+        the first task's target is changed: without this the worker subscribed to the first task
+        sleeps through it."""
+        names: dict[str, list[tuple[str, str]]] = {}
+        for row in c.execute(
+                "SELECT i.candidate_id,b.task_id,s.body FROM integration_batch_items i "
+                "JOIN artifacts a ON a.id=i.candidate_id JOIN candidate_bindings b ON b.artifact_id=i.candidate_id "
+                "JOIN search_index s ON s.object_id=i.candidate_id "
+                "WHERE i.batch_id=? AND i.state='published' AND a.kind<>'note.wiki' AND json_valid(s.body) "
+                "ORDER BY i.candidate_id", (batch_id,)):
+            data = json.loads(row["body"])
+            for key in ("statement_declaration", "declaration"):
+                value = data.get(key) if isinstance(data, dict) else None
+                short = value.rsplit(".", 1)[-1] if isinstance(value, str) else ""
+                if len(short) >= ELSEWHERE_NAME_CHARS:
+                    names.setdefault(short, []).append((row["task_id"], row["candidate_id"]))
+        if not names:
+            return []
+        named = re.compile(r"(?<![A-Za-z0-9_'])(?:" + "|".join(
+            re.escape(name) for name in sorted(names, key=lambda name: (-len(name), name))) + r")(?![A-Za-z0-9_'])")
+        pairs = []
+        for row in c.execute("SELECT k.id,k.predicate_json FROM continuations k WHERE k.state='waiting' "
+                             "AND json_array_length(k.predicate_json,'$.subscriptions')>0 "
+                             "ORDER BY k.created_at,k.id").fetchall():
+            for item in json.loads(row["predicate_json"])["subscriptions"]:
+                if (row["id"], item["task_id"]) in taken:
+                    continue
+                found = sorted({candidate for short in set(named.findall(item.get("need") or ""))
+                                for task_id, candidate in names[short] if task_id != item["task_id"]})
+                if found:
+                    taken.add((row["id"], item["task_id"]))
+                    pairs.append({"continuation_id": row["id"], "task_id": item["task_id"], "elsewhere": found})
+        return pairs
+
     def _wake_after_batch(self, c, batch_id, run_id) -> str | None:
-        """After a published integration batch: a wake decision for the tasks it published Lean
-        from. A batch of public notes alone asks none."""
+        """After a published integration batch: a wake decision for the waits subscribed to the
+        tasks it published Lean from, and for the waits on other tasks whose need names what it
+        published (_elsewhere). A batch of public notes alone asks none."""
         tasks = [row[0] for row in c.execute(
             "SELECT DISTINCT b.task_id FROM integration_batch_items i JOIN artifacts a ON a.id=i.candidate_id "
             "JOIN candidate_bindings b ON b.artifact_id=i.candidate_id "
             "WHERE i.batch_id=? AND i.state='published' AND a.kind<>'note.wiki'", (batch_id,))]
-        return self._request_wake(c, tasks, run_id, origin=batch_id) if tasks else None
+        if not tasks:
+            return None
+        pairs = self._subscribers(c, tasks)
+        pairs += self._elsewhere(c, batch_id, {(pair["continuation_id"], pair["task_id"]) for pair in pairs})
+        return self._request_wake(c, tasks, run_id, origin=batch_id, pairs=pairs)
 
     def _waker_preferences(self, c) -> dict:
-        """The waker's model and effort: the operator's recorded choice, else the project
-        configuration; None while neither chose one."""
+        """The waker's model and effort on Codex: the operator's recorded choice, else the project
+        configuration; None while neither chose one. Those on the backend its decisions run on
+        are SessionSettings._decision_choice's."""
         row = c.execute("SELECT model,effort FROM waker_preferences WHERE id=1").fetchone()
         if row is not None:
             return {"model": row["model"], "effort": row["effort"], "source": "operator"}
@@ -167,6 +235,11 @@ class Waker:
 
     def _set_waker_model(self, c, p, actor) -> dict:
         self._role(actor, Role.OPERATOR)
+        # `backend` names the account the choice is for: Codex unless it says Claude.
+        if p.get("backend", "codex") not in ("codex", "claude"):
+            raise HubError("INVALID_INPUT", "Expected the codex or claude backend", 422)
+        if p.get("backend", "codex") == "claude":
+            return self._set_claude_decision_model(c, "waker", p)
         model, effort = p.get("model"), p.get("effort")
         if (not isinstance(model, str) or not model.strip() or len(model) > 200
                 or any(ch.isspace() for ch in model)):
@@ -181,13 +254,15 @@ class Waker:
 
     async def due_wake_intents(self, run_id) -> list[dict]:
         """Wake decisions ready to run, or whose retained answer still needs its commit. None
-        while the run gives no new work, the Codex account is held or no waker model is chosen."""
+        while the run gives no new work, the Waker's account is held or no waker model is chosen
+        on it."""
         def read(c):
             try:
                 self._assignment_scope(c, run_id)
             except HubError:
                 return []
-            if "codex" in set(self._dispatch_holds(c)) or self._waker_preferences(c)["model"] is None:
+            if (self._role_backend(c, "waker") in self._dispatch_holds(c)
+                    or self._decision_choice(c, "waker")["model"] is None):
                 return []
             return [self._helper(c, row["id"]) for row in c.execute(
                 "SELECT id FROM helper_intents WHERE kind='wake' AND run_id=? "
@@ -200,7 +275,12 @@ class Waker:
         coordination writer. Each task waited on appears once (`task_1`, ...): its title and what
         it published to the Library since the earliest of its waits here began (kind,
         declaration, statement declaration, entry module, time). Each pair whose wait still
-        waits gives its name, the wait's need, its task and when the wait began."""
+        waits gives its name, the wait's need, its task and when the wait began, and, where
+        another task published what the need names (_elsewhere), those publications in the same
+        form (`published_elsewhere`).
+
+        A task's publications are listed once for all its pairs, without artifact ids, so that a
+        decision about many waits stays within what a model accepts as input."""
         def read(c):
             pairs: list[dict] = []
             tasks: dict[str, dict] = {}
@@ -221,6 +301,12 @@ class Waker:
                 task["since"] = min(task["since"], wait["created_at"])
                 pairs.append({"pair": _pair_name(index), "need": "\n".join(needs), "task": task["task"],
                               "waiting_since": _time(wait["created_at"])})
+                if pair.get("elsewhere"):
+                    pairs[-1]["published_elsewhere"] = [dict(row) for row in c.execute(
+                        "SELECT p.candidate_id,a.kind,MIN(p.created_at) AS published_at FROM repository_publications p "
+                        "JOIN artifacts a ON a.id=p.candidate_id WHERE p.candidate_id IN (SELECT value FROM json_each(?)) "
+                        "GROUP BY p.candidate_id ORDER BY published_at,p.candidate_id",
+                        (json.dumps(pair["elsewhere"]),))]
             for task_id, task in tasks.items():
                 task["published"] = [dict(row) for row in c.execute(
                     "SELECT p.candidate_id,a.kind,MIN(p.created_at) AS published_at FROM repository_publications p "
@@ -229,16 +315,38 @@ class Waker:
                     (task_id, task.pop("since")))]
             return list(tasks.values()), pairs
         tasks, pairs = await self.db.read(read)
+        listings = [task["published"] for task in tasks] + [pair["published_elsewhere"] for pair in pairs
+                                                            if "published_elsewhere" in pair]
+        wanted = list(dict.fromkeys(row["candidate_id"] for rows in listings for row in rows))
+        names: dict[str, dict] = {}
+        for start in range(0, len(wanted), WAKE_RECORDS_PER_READ):
+            names.update(await self._native_view(
+                lambda c, part=wanted[start:start + WAKE_RECORDS_PER_READ]: self._wake_names(c, part)))
+
+        def entries(rows):
+            return [{"kind": row["kind"], **names[row["candidate_id"]], "published_at": _time(row["published_at"])}
+                    for row in rows]
         for task in tasks:
-            entries = []
-            for row in task.pop("published"):
-                data = (await self.artifact(row["candidate_id"])).get("data") or {}
-                entries.append({"kind": row["kind"],
-                                **{key: data[key] for key in ("declaration", "statement_declaration", "entry_module")
-                                   if isinstance(data.get(key), str)},
-                                "published_at": _time(row["published_at"])})
-            task["published"] = entries
+            task["published"] = entries(task["published"])
+        for pair in pairs:
+            if "published_elsewhere" in pair:
+                pair["published_elsewhere"] = entries(pair["published_elsewhere"])
         return {"instruction": WAKE_INSTRUCTION, "tasks": tasks, "pairs": pairs}
+
+    def _wake_names(self, c, candidate_ids) -> dict:
+        """What a wake decision shows of each of these publications beside its kind and time: the
+        declaration, the statement declaration and the entry module of its record, where the
+        record has them. Only the record is read and checked (_record_body), on the read
+        connection of a native view, and each publication once for the whole decision.
+
+        A whole artifact (Hub.artifact) would be one coordination call for each publication, with
+        files, dependency references, evidence and review of which the decision uses nothing."""
+        names = {}
+        for candidate_id in candidate_ids:
+            data = self._record_body(c, self._get(c, "artifacts", candidate_id))
+            names[candidate_id] = {key: data[key] for key in WAKE_ENTRY_KEYS
+                                   if isinstance(data, dict) and isinstance(data.get(key), str)}
+        return names
 
     def _complete_wake(self, c, intent_id, decision) -> dict:
         """Commit a wake decision: each pair answered true ends its wait. No decision (`None`)

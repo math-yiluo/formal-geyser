@@ -119,8 +119,7 @@ def snapshot_sources(hub, directory: Path, *, max_files: int = 2048,
 def _bounded_blob(blobs, sha: str, max_bytes: int) -> bytes:
     content_hash(sha)
     # The core content-addressed store is immutable; check its size before materializing bytes.
-    stored = Path(blobs.root) / sha[:2] / sha
-    if stored.stat().st_size > max_bytes:
+    if blobs.size(sha) > max_bytes:
         raise RegistryError("Snapshot byte limit exceeded before reading blob")
     body = blobs.get(sha)
     if len(body) > max_bytes:
@@ -128,42 +127,72 @@ def _bounded_blob(blobs, sha: str, max_bytes: int) -> bytes:
     return body
 
 
-# A stored blob's bytes are fixed by its SHA-256. Once read and verified, its size is reused
-# while the stored file is present with that size; every use of the bytes still verifies them.
-_VERIFIED_SIZES: dict[tuple[str, str], int] = {}
-_VERIFIED_SIZES_LIMIT = 200_000
+class _VerifiedSizes:
+    """Verified file sizes keyed by store and SHA-256.
+
+    A cache hit needs no filesystem access. The store treats each digest as immutable.
+    External damage may go unnoticed until the bytes are requested or the size is evicted.
+    Each generation holds up to one maximum-size snapshot. A hit in the older generation
+    promotes the size so it survives the next rotation.
+    """
+
+    def __init__(self, limit: int = 2 * MAX_SNAPSHOT_FILES):
+        self._capacity = max(1, limit // 2)
+        self._lock = threading.Lock()
+        self._recent: dict[tuple[str, str], int] = {}
+        self._earlier: dict[tuple[str, str], int] = {}
+
+    def __len__(self) -> int:
+        with self._lock:
+            return len(self._recent) + len(self._earlier)
+
+    def get(self, key: tuple[str, str]) -> int | None:
+        # Recent hits dominate a manifest walk. A concurrent eviction only costs a miss.
+        known = self._recent.get(key)
+        if known is None:
+            known = self._earlier.get(key)
+            if known is not None:
+                self.add(key, known)
+        return known
+
+    def add(self, key: tuple[str, str], size: int) -> None:
+        with self._lock:
+            if key in self._recent:
+                return
+            if len(self._recent) >= self._capacity:
+                self._earlier, self._recent = self._recent, {}
+            self._recent[key] = size
+
+    def clear(self) -> None:
+        with self._lock:
+            self._recent, self._earlier = {}, {}
+
+
+_VERIFIED_SIZES = _VerifiedSizes()
 
 
 def _blob_size(blobs, sha: str, max_bytes: int) -> int:
     content_hash(sha)
     key = (str(blobs.root), sha)
     known = _VERIFIED_SIZES.get(key)
-    if known is not None and (Path(blobs.root) / sha[:2] / sha).stat().st_size == known:
-        if known > max_bytes:
-            raise RegistryError("Snapshot byte limit exceeded before reading blob")
-        return known
-    size = len(_bounded_blob(blobs, sha, max_bytes))
-    if len(_VERIFIED_SIZES) >= _VERIFIED_SIZES_LIMIT:
-        _VERIFIED_SIZES.clear()
-    _VERIFIED_SIZES[key] = size
-    return size
+    if known is None:
+        known = len(_bounded_blob(blobs, sha, max_bytes))
+        _VERIFIED_SIZES.add(key, known)
+    elif known > max_bytes:
+        raise RegistryError("Snapshot byte limit exceeded before reading blob")
+    return known
 
 
 class _AcceptedSnapshots:
     """Entry lists read_snapshot has accepted, by blob store and snapshot.
 
-    A snapshot is named by its manifest's SHA-256 and names each file by its content's, and nothing
-    removes or rewrites a blob (BlobStore only adds them, by atomic rename), so the list accepted
-    once is the list every later read returns. The limits only refuse: a list accepted under some
-    limits is the answer under any limits its manifest's size, its number of files and their total
-    bytes fit, so those three are kept with it.
-
-    Each list is kept as its paths (shared between snapshots) and its digests, 32 bytes a file,
-    and every read builds new entries from them, so no caller holds what is kept. The least
-    recently read lists go first, beyond `files` files or `snapshots` lists in all.
+    The manifest digest fixes the paths and file digests. A hit must still satisfy the
+    caller's limits on manifest bytes, file count and total file bytes. Keep paths and
+    packed digests, then build fresh entries for each caller. Evict the least recently
+    used lists when either the file budget or the list count is exceeded.
     """
 
-    def __init__(self, files: int = 400_000, snapshots: int = 256):
+    def __init__(self, files: int = 5 * MAX_SNAPSHOT_FILES, snapshots: int = 256):
         self.files, self.snapshots = files, snapshots
         self._lock = threading.Lock()
         self._kept: OrderedDict[tuple[str, str], tuple[tuple[str, ...], bytes, int, int]] = OrderedDict()
@@ -180,7 +209,7 @@ class _AcceptedSnapshots:
             if manifest_bytes > max_files * 1200 + 1024 or len(paths) > max_files or total > max_bytes:
                 return None  # The full read below reports which limit refuses it.
             self._kept.move_to_end(key)
-        if not (Path(blobs.root) / snapshot[:2] / snapshot).is_file():
+        if not blobs.has(snapshot):
             return None  # Another store at this path: the full read reports what is missing.
         return [{"path": path, "sha256": digests[start:start + 32].hex()}
                 for path, start in zip(paths, range(0, len(digests), 32))]
@@ -210,9 +239,11 @@ ACCEPTED_SNAPSHOTS = _AcceptedSnapshots()
 
 def read_snapshot(blobs, snapshot: str, *, max_files: int = MAX_SNAPSHOT_FILES,
                   max_bytes: int = MAX_SNAPSHOT_BYTES) -> list[dict[str, str]]:
-    """A snapshot's entries, each a new `{"path", "sha256"}`, once every rule below accepts them
-    and every file's blob is stored within the limits. A snapshot accepted before is not read
-    again (_AcceptedSnapshots); every use of a file's bytes still verifies them."""
+    """Return fresh manifest entries after checking the requested limits.
+
+    File sizes can come from an earlier verified read in this store. Reading the manifest
+    does not attest to the current presence or integrity of every referenced file.
+    """
     content_hash(snapshot)
     accepted = ACCEPTED_SNAPSHOTS.entries(blobs, snapshot, max_files, max_bytes)
     if accepted is not None:
@@ -515,8 +546,9 @@ LIBRARY_HASH_WORKERS = 8
 LIBRARY_HASH_BATCH = 64
 
 # Digests of the file identities (size, mtime, file ID) of libraries that passed
-# a full byte validation in this process, keyed by root and manifest. Only routine
-# development checks may reuse them; acceptance paths always re-hash.
+# a full byte validation in this process, keyed by root and manifest. Checks made
+# through tooling.LeanTooling may reuse them (validate_library); registering an
+# environment always re-hashes.
 _VERIFIED_LIBRARIES: dict[tuple[str, str], str] = {}
 
 
@@ -596,7 +628,7 @@ def validate_library(blobs, location: str, manifest_sha256: str, *,
     and file ID seen at an earlier full validation in this process is accepted
     without re-reading it; any difference falls back to the full check. Registering
     an environment always re-hashes every byte.
-    The coordination service uses tooling.validate_library_isolated instead.
+    The services use tooling.validate_libraries_isolated instead.
     """
     key = library_key(location, manifest_sha256)
     root, seen, _ = check_library(blobs, location, manifest_sha256,
@@ -605,17 +637,9 @@ def validate_library(blobs, location: str, manifest_sha256: str, *,
     return root
 
 
-def check_library(blobs, location: str, manifest_sha256: str, *,
-                  reuse_digest: str | None = None) -> tuple[Path, str, bool]:
-    """Return the resolved root, its file-identity digest, and whether every byte was read.
-
-    Reading is skipped only when ``reuse_digest`` (from an earlier full check) still
-    matches the walked identities; any difference falls back to the full check.
-    """
-    root = Path(location)
-    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
-        raise RegistryError("Library roots must be absolute, existing, unlinked directories")
-    root = root.resolve()
+def _manifest_files(blobs, manifest_sha256: str) -> tuple[dict[str, str], list[str]]:
+    """A library manifest read from the blob store and validated: each file's hash by its
+    case-folded path, and the paths as the manifest writes them."""
     manifest = blobs.get_json(manifest_sha256)
     if not isinstance(manifest, dict) or set(manifest) != {"files"} or not isinstance(manifest["files"], list):
         raise RegistryError("Invalid library manifest")
@@ -630,11 +654,44 @@ def check_library(blobs, location: str, manifest_sha256: str, *,
             raise RegistryError("Library manifest contains colliding paths")
         expected[item["path"].casefold()] = item["sha256"]
         relatives.append(item["path"])
-    # Walk first: reject links and an unexpected file set before reading any bytes.
+    return expected, relatives
+
+
+def _walked(root: Path) -> tuple[dict[str, tuple[int, int, int]], str]:
     identities = _library_identities(root)
-    seen = _identities_digest(identities)
-    if reuse_digest is not None and reuse_digest == seen:
-        return root, seen, False
+    return identities, _identities_digest(identities)
+
+
+def check_library(blobs, location: str, manifest_sha256: str, *,
+                  reuse_digest: str | None = None) -> tuple[Path, str, bool]:
+    """Return the resolved root, its file-identity digest, and whether every byte was read.
+
+    Reading is skipped only when ``reuse_digest`` (from an earlier full check) still
+    matches the walked identities; any difference falls back to the full check.
+
+    With a reuse digest the root is walked first, and a match returns before the manifest is
+    read. A caller holds a reuse digest for a root and a manifest hash only from a call here for
+    the same two that returned (validate_library, tooling.validate_libraries_isolated). Such a
+    call made the full check or returned the digest it was given, so the digest is one a full
+    check returned: that check read the manifest, validated it, and found the file set and
+    every byte as the manifest says, for the identities the digest is of. The manifest is a blob
+    named by the hash of its bytes, so reading it again gives that manifest or fails, and
+    validating it again says nothing new of the library. What a match no longer notices is a
+    manifest since lost from the blob store or damaged there; the check after a difference
+    reads it.
+    """
+    root = Path(location)
+    if not root.is_absolute() or not root.is_dir() or root.is_symlink():
+        raise RegistryError("Library roots must be absolute, existing, unlinked directories")
+    root = root.resolve()
+    walked = None
+    if reuse_digest is not None:
+        walked = _walked(root)
+        if walked[1] == reuse_digest:
+            return root, reuse_digest, False
+    expected, relatives = _manifest_files(blobs, manifest_sha256)
+    # Walk first: reject links and an unexpected file set before reading any bytes.
+    identities, seen = walked if walked is not None else _walked(root)
     if set(expected) != set(identities):
         raise RegistryError("Registered library file set has changed")
     with closing(_library_hashes(root, relatives)) as hashes:

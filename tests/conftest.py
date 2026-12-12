@@ -173,6 +173,10 @@ def fake_build_outputs(directory):
         target = directory / ".lake/build/lib/lean" / relative
         target.parent.mkdir(parents=True, exist_ok=True)
         target.write_bytes(source.read_bytes())
+        # As Lake 4.35: a setup file for each module it compiles, which a build removes after it.
+        setup = (directory / ".lake/build/ir" / relative).with_suffix(".setup.json")
+        setup.parent.mkdir(parents=True, exist_ok=True)
+        setup.write_text("{}", encoding="utf-8")
 
 
 VERIFIED_REPLAY = (0, {"verdict": "verified", "constants": 1})
@@ -191,17 +195,62 @@ def fake_kernel_replay(argv, outcome=VERIFIED_REPLAY):
     return ProcessResult(tuple(argv), code, body if "finding" in (result or {}) else "", "", 0.01)
 
 
+def fake_module_names(argv, cwd, names=None, exit_code=0):
+    """The names helper's synthetic result, if argv runs it (lean_tools/ModuleNames.lean). A
+    module's names are those its text declares (fake_build_outputs makes its compiled output its
+    source), or `names[module]` = (theorems, others) where given, a dependency's too; a name two
+    modules declare, not both as theorems, is a clash, as Lean's import would refuse it. A
+    nonzero `exit_code` writes no result."""
+    from formal_geyser.declared_names import declared_names
+    from formal_geyser.process import ProcessResult
+    if len(argv) <= 2 or Path(argv[2]).name != "ModuleNames.lean":
+        return None
+    if exit_code:
+        return ProcessResult(tuple(argv), exit_code, "", "Environment unavailable: synthetic", 0.01)
+    request = json.loads(Path(argv[-2]).read_text(encoding="utf-8"))
+    lines, declarers = [], {}
+    for module in [*request["dependencies"], *request["modules"]]:
+        given = (names or {}).get(module)
+        if given is None:
+            olean = Path(cwd) / (module.replace(".", "/") + ".olean")
+            read = declared_names(olean.read_text(encoding="utf-8")) if olean.is_file() else []
+            given = ([item.name for item in read if item.kind == "theorem"],
+                     [item.name for item in read if item.kind != "theorem"])
+        theorems, others = given
+        for name in theorems:
+            declarers.setdefault(name, []).append((module, True))
+        for name in others:
+            declarers.setdefault(name, []).append((module, False))
+        if module in request["modules"] or request.get("list_dependencies"):
+            lines.append({"module" if module in request["modules"] else "dependency": module,
+                          "theorems": list(theorems), "others": list(others)})
+    clashes = [{"clash": name, "modules": [module for module, _ in found]} for name, found in declarers.items()
+               if len({module for module, _ in found}) > 1 and not all(theorem for _, theorem in found)]
+    lines += clashes
+    lines.append({"protocol": "task-based-lean-names@1", "verdict": "read", "modules": len(request["modules"]),
+                  "dependencies": len(request["dependencies"]), "clashes": len(clashes),
+                  "names": sum(len(line.get("theorems", [])) + len(line.get("others", []))
+                               for line in lines if "module" in line)})
+    Path(argv[-1]).write_text("".join(json.dumps(line) + "\n" for line in lines), encoding="utf-8")
+    return ProcessResult(tuple(argv), 0, "", "", 0.01)
+
+
 class FakeRunner:
     """Synthetic Lake/inspector responses, never claims to run Lean.
 
-    kernel_replay is the synthetic replay helper outcome (fake_kernel_replay).
+    kernel_replay is the synthetic replay helper outcome (fake_kernel_replay); module_names and
+    names_exit_code the names helper's (fake_module_names).
     """
-    def __init__(self, mutate=None, *, exit_code=0, kernel_replay=VERIFIED_REPLAY):
+    def __init__(self, mutate=None, *, exit_code=0, kernel_replay=VERIFIED_REPLAY, module_names=None,
+                 names_exit_code=0):
         self.calls = []
         self.replays = []  # The module list of each kernel replay request.
+        self.name_requests = []  # Each names helper request.
         self.mutate = mutate
         self.exit_code = exit_code
         self.kernel_replay = kernel_replay
+        self.module_names = module_names
+        self.names_exit_code = names_exit_code
 
     async def run(self, argv, **kwargs):
         from formal_geyser.process import ProcessResult
@@ -211,6 +260,9 @@ class FakeRunner:
         if (replayed := fake_kernel_replay(argv, self.kernel_replay)) is not None:
             self.replays.append(json.loads(Path(argv[-2]).read_text(encoding="utf-8"))["modules"])
             return replayed
+        if len(argv) > 2 and Path(argv[2]).name == "ModuleNames.lean":
+            self.name_requests.append(json.loads(Path(argv[-2]).read_text(encoding="utf-8")))
+            return fake_module_names(argv, kwargs["cwd"], self.module_names, self.names_exit_code)
         if "build" in argv:
             fake_build_outputs(kwargs["cwd"])
             return ProcessResult(tuple(argv), self.exit_code, "", "", 0.01)

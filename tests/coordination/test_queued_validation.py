@@ -332,3 +332,57 @@ async def test_the_driver_finishes_a_validation_whose_wait_failed_on_a_full_disk
     assert await finished(case.hub, artifact_id)
     events = [event["kind"] for event in await case.hub.events(limit=1000) if event["object_id"] == artifact_id]
     assert events.count("validation.stranded") == 1
+
+
+async def test_the_driver_attaches_again_to_a_validation_that_a_pause_of_its_author_queued(native_runtime, monkeypatch):
+    from formal_geyser.coordination.runtime import runner as runner_module
+
+    case, attempt, runner, _, args = await prepare(native_runtime)
+    runner.plugin = plugin = Outliving()
+    staged = await call(runner, attempt, "author", "stage", args, "stage-1")
+    artifact_id = staged["artifact_id"]
+    await case.hub.ordinary_turn_completed(attempt["worker_id"], attempt["id"])
+
+    def pending(c):  # As one staged while its author was held: the driver begins it, not the author's turn.
+        c.execute("UPDATE native_call_receipts SET validation_state='pending',validation_reason=NULL "
+                  "WHERE validation_artifact_id=?", (artifact_id,))
+
+    def pause(c):  # The operator pauses the author while the driver waits for the check.
+        c.execute("INSERT INTO worker_controls(worker_id,run_id,control,created_at) VALUES(?,?,'paused',0)",
+                  (attempt["worker_id"], case.run["id"]))
+
+    def resume(c):
+        c.execute("DELETE FROM worker_controls WHERE worker_id=?", (attempt["worker_id"],))
+
+    async def nothing(*_):
+        return None
+
+    async def none(*_):
+        return []
+
+    def no_model():
+        raise AssertionError("Collecting a validation starts no model turn")
+
+    await case.hub.db.call(pending, write=True)
+    monkeypatch.setattr(runner_module, "QUEUED_VALIDATION_RETRY_SECONDS", 0.0)
+    monkeypatch.setattr(runner, "_select", nothing)
+    monkeypatch.setattr(case.hub, "due_recruitment_intents", none)
+    monkeypatch.setattr(case.hub, "due_assignment_intents", none)
+    runner.harness_factory = no_model
+    driving = asyncio.create_task(runner.run_until_idle(case.run["id"]))
+    for _ in range(1000):
+        if plugin.started == 2:  # The driver waits for the check, which goes on in its own service.
+            break
+        await asyncio.sleep(0.01)
+    assert plugin.started == 2 and not driving.done()
+    await case.hub.db.call(pause, write=True)
+    for _ in range(1000):
+        if (await receipt(case.hub, artifact_id))["validation_state"] == "queued":
+            break
+        await asyncio.sleep(0.01)
+    assert (await receipt(case.hub, artifact_id))["validation_state"] == "queued"  # The wait stopped.
+    await case.hub.db.call(resume, write=True)
+    plugin.release.set()
+    await asyncio.wait_for(driving, 60)
+    assert (await case.hub.native_validation(artifact_id))["validation_state"] == "completed"
+    assert await finished(case.hub, artifact_id)

@@ -17,7 +17,7 @@ from .worker_names import worker_identity
 VIEWS = frozenset({"all", "running", "pool", "history"})
 KINDS = frozenset({"work", "review", "both"})
 SORTS = frozenset({"newest", "oldest", "title"})
-NO_REVIEWS = {"total": 0, "open": 0, "accepted": 0, "changes": 0, "ended": 0}
+NO_REVIEWS = {"total": 0, "open": 0, "accepted": 0, "waived": 0, "changes": 0, "ended": 0}
 TERMINAL = frozenset({"done", "retired"})
 _TASK_ROWS = """
 SELECT t.id,t.current_revision,t.state,t.state_version,t.created_at,t.task_number,
@@ -39,10 +39,14 @@ def review_counts(c, task_ids: list[str] | None = None) -> dict[str, dict[str, i
     return {row["host_task_id"]: {key: row[key] for key in NO_REVIEWS}
             for row in c.execute(
                 "SELECT r.host_task_id,COUNT(*) AS total,SUM(r.state IN ('pending','integrating')) AS open,"
-                "SUM(coalesce(p.verdict,'')='approve' AND r.state IN ('resolved','integrating')) AS accepted,"
+                "SUM(coalesce(p.verdict,'')='approve' AND r.state IN ('resolved','integrating') "
+                "AND w.review_task_id IS NULL) AS accepted,"
+                # Without a reviewer (review_scope): counted apart, since nobody accepted it.
+                "SUM(w.review_task_id IS NOT NULL) AS waived,"
                 "SUM(coalesce(p.verdict,'')='request_changes') AS changes,"
                 "SUM(r.state IN ('withdrawn','invalidated') AND coalesce(p.verdict,'')<>'request_changes') AS ended "
-                "FROM review_requests r LEFT JOIN peer_review_receipts p ON p.review_task_id=r.task_id"
+                "FROM review_requests r LEFT JOIN peer_review_receipts p ON p.review_task_id=r.task_id "
+                "LEFT JOIN review_waivers w ON w.review_task_id=r.task_id AND w.state='waived'"
                 + where + " GROUP BY r.host_task_id", args)}
 
 
@@ -133,8 +137,10 @@ def _summaries(c, rows, *, running: set[str], opportunities: dict | None = None,
     lifecycles = by_task("SELECT task_id,opportunity_state,recruitment_decision,invitation FROM task_lifecycle "
                          "WHERE task_id IN (SELECT value FROM json_each(?))")
     # The list needs a verdict, not every receipt, rationale or integration (one receipt a review).
-    reviews = by_task("SELECT r.task_id,r.state,r.candidate_id,p.verdict,p.qualifications_json FROM review_requests r "
+    reviews = by_task("SELECT r.task_id,r.state,r.candidate_id,p.verdict,p.qualifications_json,"
+                      "v.review_task_id AS waived FROM review_requests r "
                       "LEFT JOIN peer_review_receipts p ON p.review_task_id=r.task_id "
+                      "LEFT JOIN review_waivers v ON v.review_task_id=r.task_id AND v.state='waived' "
                       "WHERE r.task_id IN (SELECT value FROM json_each(?))")
     counted = review_counts(c, task_ids)
     invalid = {(row[0], row[1]) for row in c.execute(
@@ -162,6 +168,8 @@ def _summaries(c, rows, *, running: set[str], opportunities: dict | None = None,
                 value["feedback"] = {"verdict": review["verdict"],
                                      "qualifications": json.loads(review["qualifications_json"])}
             value["acceptance"] = review["state"] == "integrating"
+            if review["waived"] is not None:
+                value["waived"] = True  # No reviewer: the review scope waived it (review_scope.py).
             collaboration["review"] = value
         opportunity = (opportunities or {}).get(task_id)
         result = {key: row[key] for key in ("id", "task_number", "state", "revision", "current_revision", "created_at",
@@ -212,7 +220,8 @@ async def task_page(hub, *, view: str = "all", query: str = "", offset: int = 0,
         running = _running_ids(c)
         # This is the exact scheduler helper, not a frontend approximation such
         # as state == ready. An executing task can offer a collaborator slot.
-        pool = {item["task_id"]: item for item in hub._opportunities(c)}
+        unready: set[str] = set()  # Open though their requirements do not hold (hub._requirements_gate).
+        pool = {item["task_id"]: item for item in hub._opportunities(c, unready)}
         awaited = awaited_tasks(c)
         kinds = {"work": "NOT " + _REVIEW_KIND, "review": _REVIEW_KIND, "both": "1"}[kind]
 
@@ -255,7 +264,8 @@ async def task_page(hub, *, view: str = "all", query: str = "", offset: int = 0,
             matching = {row[0] for row in c.execute("SELECT t.id FROM (" + _TASK_ROWS + where + ") t", values)}
             ordered = [item["task_id"] for item in sorted(pool.values(), key=lambda item: (
                 item["opportunity"] != "review",
-                hub._admission_key(item, None if item["opportunity"] == "review" else awaited)))
+                hub._admission_key(item, None if item["opportunity"] == "review" else awaited,
+                                   ready=item["task_id"] not in unready)))
                 if item["task_id"] in matching]
             total = len(ordered)
             start = _page_offset(offset, limit, total)

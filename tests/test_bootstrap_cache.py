@@ -22,6 +22,8 @@ from formal_geyser.bootstrap_pins import (
 class FakeCommands:
     """Synthetic external processes; production receipt/lock code remains active."""
 
+    mathlib_init = False  # Also give the Mathlib root the module `Mathlib.Init`, as a compiled file.
+
     def __init__(self, root: Path, baseline=DEFAULT_BASELINE):
         self.root = root
         self.baseline = baseline
@@ -75,6 +77,9 @@ class FakeCommands:
             output = root / ".lake/build/lib/lean"
             output.mkdir(parents=True, exist_ok=True)
             (output / ("Mathlib.olean" if index == 0 else root.name + ".olean")).write_bytes(b"synthetic verified olean")
+            if index == 0 and (self.packages or self.mathlib_init):  # What the synthetic packages import of Mathlib.
+                (output / "Mathlib").mkdir(exist_ok=True)
+                (output / "Mathlib/Init.olean").write_bytes(b"synthetic verified olean")
 
     async def run(self, argv, *, cwd, env, stdin=None):
         self.calls.append({"argv": list(argv), "cwd": cwd, "env": dict(env), "stdin": stdin})
@@ -90,8 +95,10 @@ class FakeCommands:
         if name == "lean":
             if argv[1:] == ["--githash"]:
                 return cache._Result(0, self.lean_hash)
-            assert argv[1:] == ["--stdin"] and stdin.startswith(b"import Mathlib\n")
-            also = [line.removeprefix("import ") for line in stdin.decode().splitlines()[1:]]
+            # Mathlib by itself, and the roots of each package by themselves.
+            assert argv[1:] == ["--stdin"] and stdin.startswith(b"import ")
+            also = [line.removeprefix("import ") for line in stdin.decode().splitlines() if line != "import Mathlib"]
+            assert not also or b"import Mathlib\n" not in stdin
             roots = [Path(path) for path in env["LEAN_PATH"].split(os.pathsep)]
             mathlib = roots[0].parents[3]
             required = [roots[0], *(mathlib / ".lake/packages" / item["name"] / ".lake/build/lib/lean"
@@ -112,6 +119,10 @@ class FakeCommands:
                         output = (cwd / ".lake/build/lib/lean" / source.relative_to(cwd / "source")).with_suffix(".olean")
                         output.parent.mkdir(parents=True, exist_ok=True)
                         output.write_bytes(b"synthetic package olean")
+                        # As Lake 4.35: a setup file for each module, which preparation removes.
+                        setup = (cwd / ".lake/build/ir" / source.relative_to(cwd / "source")).with_suffix(".setup.json")
+                        setup.parent.mkdir(parents=True, exist_ok=True)
+                        setup.write_text("{}", encoding="utf-8")
                 return cache._Result(0 if self.package_build_ok else 1,
                                      stderr="" if self.package_build_ok else "package build failed")
             if argv[2:] == ["exe", "cache", "get"]:
@@ -438,6 +449,8 @@ async def test_a_pinned_package_is_read_compiled_once_and_registered_as_a_librar
     # The workspace is this instance's: the closure only, the package's options, no configuration of its own.
     workspace = directory / "package-builds/Extra"
     assert sorted(path.name for path in (workspace / "source/Extra").iterdir()) == ["A.lean", "B.lean"]
+    # The compiled modules stay; the setup files Lake wrote for the compile do not.
+    assert len(list(workspace.rglob("*.olean"))) == 2 and not list(workspace.rglob("*.setup.json"))
     config = (workspace / "lakefile.toml").read_text()
     assert "maxSynthPendingDepth = 3" in config and "pp.unicode.fun = true" in config and "mathlib" not in config.lower()
     stubs = [(workspace / ".prebuilt" / str(index) / "lakefile.toml").read_text()
@@ -446,9 +459,11 @@ async def test_a_pinned_package_is_read_compiled_once_and_registered_as_a_librar
     assert all(f'path = ".prebuilt/{index}"' in config for index in range(len(stubs)))
     build = next(call for call in fake.calls if call["cwd"] == workspace)
     assert build["argv"][2:] == ["build", "+Extra.A:olean"]
-    # A ready cache is reused after one import of Mathlib and the package's roots; nothing is rebuilt.
+    # A ready cache is reused after one import of Mathlib and one of the package's roots, each in an
+    # environment of its own; nothing is rebuilt.
     assert await cache.prepare_cache(root, packages=[extra_pin()]) == receipt
-    assert fake.package_builds == 1 and fake.calls[-1]["stdin"] == b"import Mathlib\nimport Extra.A\n"
+    assert fake.package_builds == 1
+    assert [call["stdin"] for call in fake.calls[-2:]] == [b"import Mathlib\n", b"import Extra.A\n"]
     # Its packages cannot change afterwards.
     with pytest.raises(cache.CacheError, match="other package pins"):
         await cache.prepare_cache(root)
@@ -456,7 +471,7 @@ async def test_a_pinned_package_is_read_compiled_once_and_registered_as_a_librar
         await cache.prepare_cache(root, packages=[extra_pin(commit="f" * 40)])
 
 
-@pytest.mark.parametrize("failure", ["hash", "collision", "missing_root", "no_options", "build"])
+@pytest.mark.parametrize("failure", ["hash", "collision", "missing_root", "no_options", "build", "unprovided"])
 async def test_a_package_that_differs_from_its_pin_or_collides_is_refused(tmp_path, monkeypatch, failure):
     fake = FakeCommands(tmp_path)
     fake.packages["Extra"] = dict(EXTRA)
@@ -465,6 +480,12 @@ async def test_a_package_that_differs_from_its_pin_or_collides_is_refused(tmp_pa
     pin, match = extra_pin(), ""
     if failure == "hash":
         pin, match = extra_pin(source_sha256="0" * 64), "hashes to"
+    elif failure == "unprovided":
+        # The package keeps `Elsewhere.Defs` under another directory, so the closure read from its
+        # source directory lacks it, and no library has it: said before anything is compiled.
+        fake.packages["Extra"]["Extra/B.lean"] = "import Mathlib.Init\nimport Elsewhere.Defs\nimport Lean\n"
+        fake.packages["Extra"]["Other/Elsewhere/Defs.lean"] = "import Mathlib.Init\n"
+        match = "1 imported module is provided by nothing.*the first is Elsewhere.Defs, imported by Extra.B"
     elif failure == "collision":
         fake.packages["Extra"]["Mathlib.lean"] = "import Mathlib.Init\n"
         pin, match = extra_pin(roots=("Extra.A", "Mathlib")), "both provide the module Mathlib"
@@ -479,6 +500,8 @@ async def test_a_package_that_differs_from_its_pin_or_collides_is_refused(tmp_pa
     with pytest.raises(cache.CacheError, match=match):
         await cache.prepare_cache(root, packages=[pin])
     assert not (root / cache._DIRECTORY / "ready.json").exists()
+    if failure == "unprovided":
+        assert fake.package_builds == 0  # Refused before the compile, not by it.
     if failure == "no_options":
         # Options named in the lock replace the package's own, which are then not read.
         receipt = await cache.prepare_cache(root, packages=[extra_pin(lean_options=())])
@@ -497,6 +520,7 @@ def vendored_pin(**changes) -> PackagePin:
 
 async def test_a_vendored_package_is_compiled_from_the_files_the_instance_keeps(tmp_path, monkeypatch):
     fake = FakeCommands(tmp_path)
+    fake.mathlib_init = True  # A vendored package is not among the fake's checkouts.
     fake.install(monkeypatch)
     root = tmp_path / "project/.dependencies"
     reads = []
@@ -540,6 +564,7 @@ async def test_a_vendored_package_is_compiled_from_the_files_the_instance_keeps(
 @pytest.mark.parametrize("failure", ["hash", "outside", "missing_root", "nested", "none", "foreign"])
 async def test_a_vendored_package_that_differs_from_its_pin_is_refused(tmp_path, monkeypatch, failure):
     fake = FakeCommands(tmp_path)
+    fake.mathlib_init = True  # A vendored package is not among the fake's checkouts.
     fake.install(monkeypatch)
     root = tmp_path / "project/.dependencies"
     files, pin = dict(KEPT), vendored_pin()
@@ -577,6 +602,7 @@ async def test_a_vendored_package_that_differs_from_its_pin_is_refused(tmp_path,
 async def test_a_vendored_package_replaces_what_this_cache_made_for_it_and_what_a_stopped_run_left(
         tmp_path, monkeypatch):
     fake = FakeCommands(tmp_path)
+    fake.mathlib_init = True  # A vendored package is not among the fake's checkouts.
     fake.packages["Extra"] = EXTRA
     fake.install(monkeypatch)
     root = tmp_path / "project/.dependencies"

@@ -42,6 +42,8 @@ _MAX_STATE_FILES = 20_000  # Generated taskhub/ state keeps its own allowance.
 _MAX_SYNC_BYTES = MAX_SNAPSHOT_BYTES + _MAX_STATE_BYTES
 _MAX_SYNC_FILES = MAX_SNAPSHOT_FILES + _MAX_STATE_FILES
 _MAX_CACHE_BYTES = 4 * _MAX_SYNC_BYTES
+_MAX_GENERATED_BYTES = 1024 * 1024
+_GENERATED = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")  # One file at the top of the public tree.
 _HELPER = re.compile(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,79}\Z")
 _REPOSITORY = re.compile(r"[A-Za-z0-9-]{1,39}/[A-Za-z0-9_.-]{1,100}\Z")
 STATE_DIRECTORY = "taskhub"
@@ -506,6 +508,16 @@ class GitSyncTransport:
         return entries, bodies, {name: self._cache._commit_tree(self.path, item)
                                  for name, item in sorted(packages.items())}
 
+    def _top_entries(self, tree: str) -> list[str]:
+        """The names at the top of a tree, a directory's ending in `/`."""
+        records = self._cache._git(["ls-tree", "-z", tree], git_dir=self.path).decode("utf-8").split("\0")
+        found = []
+        for record in records:
+            if record:
+                meta, _, name = record.partition("\t")
+                found.append(name + "/" if meta.split(" ")[1] == "tree" else name)
+        return sorted(found)
+
     def _with_packages(self, tree: str, packages: dict[str, str]) -> str:
         """The tree with one more directory at its top, external/, which holds the tree of each
         vendored package under the package's name; the tree itself where there is none."""
@@ -522,7 +534,9 @@ class GitSyncTransport:
 
     async def publish_project(self, repository: RepositoryStore, source_commit: str, branch: str,
                               state_files: dict[str, bytes], expected_head: str | None,
-                              message: str, on_prepared: Callable[[str], Awaitable[None]]) -> dict[str, Any]:
+                              message: str, on_prepared: Callable[[str], Awaitable[None]], *,
+                              generated: Callable[[list[str], dict[str, list[str]]], dict[str, bytes]] | None = None
+                              ) -> dict[str, Any]:
         """Publish reviewed source plus taskhub/ as one atomic, recoverable update.
 
         Only this remote presentation commit contains the generated state. Its
@@ -530,6 +544,12 @@ class GitSyncTransport:
         the local review repository and its evidence bindings never change.
         The vendored packages, which the review repository keeps on branches of their
         own, are published in the same tree, each as external/<name>/.
+
+        `generated` makes further files for the top of the tree from the paths of the
+        reviewed source and the packages published beside it, each by its name with the
+        entries at the top of its directory (for a Lean project, the `lakefile.toml` of
+        public_lakefile). A name the reviewed source already uses at its top stays the
+        source's.
         """
         branch, source_commit = validate_branch(branch), self._cache._oid(source_commit)
         if expected_head is not None:
@@ -562,6 +582,16 @@ class GitSyncTransport:
                                     for name in source_entries):
                     raise GitSyncError(f"Reviewed source uses {EXTERNAL_DIRECTORY}/, where the vendored packages "
                                        "are published; relocate that source before syncing")
+                if generated is not None:
+                    taken = {name.split("/", 1)[0].casefold() for name in source_entries}
+                    beside = {name: self._top_entries(tree) for name, tree in sorted(packages.items())}
+                    for name, body in sorted(generated(sorted(source_entries), beside).items()):
+                        if (not isinstance(name, str) or _GENERATED.fullmatch(name) is None
+                                or name.casefold() in {STATE_DIRECTORY, EXTERNAL_DIRECTORY}
+                                or not isinstance(body, bytes) or len(body) > _MAX_GENERATED_BYTES):
+                            raise GitSyncError("A generated file of the public tree is one bounded file at its top")
+                        if name.casefold() not in taken:
+                            entries[name] = ("100644", self._cache._hash_bytes(body, self.path))
                 tree = self._with_packages(self._cache._tree(entries, self.path), packages)
                 current = await self._fetch(branch)
                 parents = [expected_head] if expected_head is not None else []

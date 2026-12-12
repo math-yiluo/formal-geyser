@@ -90,6 +90,8 @@ class RepositoryCoordination:
         _quarantine_workspace_failure: Any
         _refresh_aggregate: Any
         _refresh_message_wake: Any
+        _library_door: Any
+        _library_edit_publications: Any
 
     def _repository(self):
         config = self.config.repository
@@ -99,9 +101,12 @@ class RepositoryCoordination:
 
     @staticmethod
     def _repository_head_recorded(c, head):
+        """Whether the ledger records the publication of this head: the initial commit, a batch's
+        or an operator edit's (library_edit.py)."""
         return bool(c.execute("SELECT 1 FROM events WHERE kind='repository.initialized' AND object_id=?",
                               (head,)).fetchone()
-                    or c.execute("SELECT 1 FROM repository_publications WHERE commit_sha=?", (head,)).fetchone())
+                    or c.execute("SELECT 1 FROM repository_publications WHERE commit_sha=?", (head,)).fetchone()
+                    or c.execute("SELECT 1 FROM library_edit_publications WHERE commit_sha=?", (head,)).fetchone())
 
     def _require_recorded_repository_head(self, c, repository):
         head = repository.head()
@@ -119,13 +124,19 @@ class RepositoryCoordination:
             except ValueError as error:
                 return {"enabled": True, "initialized": False, "branch": self.config.repository.branch,
                         "error": str(error)}
-        rows = c.execute("SELECT * FROM repository_publications ORDER BY created_at DESC LIMIT 20").fetchall()
+        rows = c.execute("SELECT p.*,v.candidate_id IS NOT NULL AS waived FROM repository_publications p "
+                         "LEFT JOIN review_waivers v ON v.candidate_id=p.candidate_id AND v.state='waived' "
+                         "ORDER BY p.created_at DESC LIMIT 20").fetchall()
         return {"enabled": True, "initialized": True, "head": head,
                 "reconciliation_required": not self._repository_head_recorded(c, head),
                 "branch": self.config.repository.branch,
-                "publications": [{key: row[key] for key in
-                                  ("integration_id", "candidate_id", "reviewer_id", "commit_sha", "snapshot_sha", "previous_head", "created_at")}
-                                 for row in rows]}
+                # waived: no reviewer; reviewer_id then names the Integrator that published it.
+                "publications": [{**{key: row[key] for key in
+                                     ("integration_id", "candidate_id", "reviewer_id", "commit_sha", "snapshot_sha", "previous_head", "created_at")},
+                                  "waived": bool(row["waived"])}
+                                 for row in rows],
+                # Operator edits (library_edit.py): their publications, and the one holding the door.
+                "library_edits": self._library_edit_publications(c), "library_edit_door": self._library_door(c)}
 
     async def repository_status(self):
         # The head read takes the repository lock and checks the whole tree; do it off the
@@ -377,11 +388,17 @@ class RepositoryCoordination:
         return result
 
     def _integration_queue(self, c):
-        """Accepted reviews waiting for or included in an integration batch, in acceptance order."""
-        return c.execute(
+        """Accepted reviews, and waived ones (review_scope.py: no reviewer, `waived` true), waiting
+        for or included in an integration batch, in the order they were cleared."""
+        rows = [{**dict(row), "waived": False} for row in c.execute(
             "SELECT r.task_id AS review_task_id,a.reviewer_id,a.created_at AS accepted_at "
             "FROM review_requests r JOIN review_acceptances a ON a.review_task_id=r.task_id "
-            "WHERE r.state='integrating' ORDER BY a.created_at,r.task_id").fetchall()
+            "WHERE r.state='integrating'")]
+        rows += [{**dict(row), "waived": True} for row in c.execute(
+            "SELECT r.task_id AS review_task_id,NULL AS reviewer_id,a.decided_at AS accepted_at "
+            "FROM review_requests r JOIN review_waivers a ON a.review_task_id=r.task_id "
+            "WHERE r.state='integrating' AND a.state='waived'")]
+        return sorted(rows, key=lambda row: (row["accepted_at"], row["review_task_id"]))
 
     async def integration_queue(self):
         """The current batch and each accepted review waiting for integration, for operators."""
@@ -406,7 +423,8 @@ class RepositoryCoordination:
             return {"mode": "batch", "holder": {"worker_id": batch["worker_id"], "batch_id": batch["id"],
                     "review_task_ids": sorted(selected), "granted_at": batch["created_at"], "state": batch["state"]} if batch else None,
                     "reviews": items, "last_finished_at": control["last_finished_at"] if control else None,
-                    "delay_minutes": rule["delay_minutes"], "threshold": rule["threshold"]}
+                    "delay_minutes": rule["delay_minutes"], "threshold": rule["threshold"],
+                    "library_edit": self._library_door(c)}
         return await self.db.read(read)
 
     def _unrecorded_publication(self, c, worker, attempt):
